@@ -1,0 +1,71 @@
+# DB_Implementation
+
+Research code for write-optimized, approximately sorted indexing: data is
+grouped into buckets whose key ranges are nearly sorted, the buckets are
+written out as they fill, and an interval B-tree over the bucket ranges
+replaces the sort-merge phase of an LSM tree.
+
+## Papers
+
+| Paper | Venue | DOI |
+| --- | --- | --- |
+| PLI: Augmenting Live Databases with Custom Clustered Indexes | SSDBM 2017 | [10.1145/3085504.3085582](https://doi.org/10.1145/3085504.3085582) |
+| PLI+: Efficient Clustering of Cloud Databases | Distributed and Parallel Databases, 2018 | [10.1007/s10619-018-7252-2](https://doi.org/10.1007/s10619-018-7252-2) |
+| On Lowering Merge Costs of an LSM Tree (Min-Max) | SSDBM 2021 | [10.1145/3468791.3468820](https://doi.org/10.1145/3468791.3468820) |
+| LDI: Learned Distribution Index for Column Stores | IEEE BigData 2021 | [10.1109/BigData52589.2021.9671318](https://doi.org/10.1109/BigData52589.2021.9671318) |
+
+The publisher PDFs are not redistributable, so they are kept out of the
+repository (`/*.pdf` and `papers/` are ignored).
+
+## Layout
+
+| Folder | Contents |
+| --- | --- |
+| `cpp/` | C++ system used for the PLI+ and LDI experiments: `PLIDB` (`Put`/`Get`), the in-memory IB+-Tree, the on-disk IB-Tree, and the I/O handler (`Queries/`, `Threads/`, `Buffer/`). `tests/PLIPlus_test.cc` is the experiment driver. |
+| `python/pli/` | Python 2 prototype of the same structures: `IBTree`, `IBPlusTree` (including the interval tuning in `reShape`), `PLI`, an `LSMTree` baseline and a `BloomFilter`. |
+| `python/experiments/` | Evaluation and data-preparation scripts that drive `python/pli` against PostgreSQL. |
+| `simulation/` | Min-Max simulation: sort, window and interval eviction policies, data-distribution generators, and NYC taxi statistics tools. |
+| `data/` | Small index metadata and bucket files used by the experiments. See `data/README.md` for the datasets that are not stored here. |
+| `results/` | Raw output of the IB-Tree and IB+-Tree experiments. |
+
+## C++ (`cpp/`)
+
+Linux only. Needs `g++` with C++11, `libpq` and `libpqxx`.
+
+```bash
+cd cpp && make
+```
+
+This builds `cpp/build/pliplus_test`. The driver clears the page cache with
+`sudo`, so it prompts for the sudo password when it runs
+(`scripts/clearCache1.sh` and `scripts/clearCache2.sh` do the same by hand).
+
+Settings that used to be hardcoded are in `src/tools/Settings.h` and can be
+overridden through the environment:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PLI_PG_CONNINFO` | `dbname=nyc-taxi-data` | libpq connection string of the source database |
+| `PLI_DB_NAME` | `taxi146` | name of the PLI database folder |
+| `PLI_HISTORY_BUCKETS` | `./listBuckets_sorted_2.txt` | bucket list for the historical initialization of a new IB+-Tree |
+
+## Python (`python/`)
+
+The code is Python 2. The library modules import each other as top-level
+names, so `python/pli` has to be on `sys.path`; every script in
+`python/experiments` does that by importing `_setup_path` first.
+
+The scripts open their data files by bare name, so run them from the folder
+that holds the data:
+
+```bash
+cd data/pli && python2 ../../python/experiments/Evaluation_1.py
+```
+
+PostgreSQL settings are in `python/experiments/db_config.py`
+(`PLI_NYC_TAXI_DB`, `PLI_BIGDATA_DB`, `PLI_DB_USER`, `PLI_DB_HOST`).
+
+## Credentials
+
+No password is stored in the code. Both the C++ driver and the Python scripts
+go through libpq, which reads the password from `PGPASSWORD` or `~/.pgpass`.
