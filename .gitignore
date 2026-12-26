@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Editor backups and IDE project files
+*~
+.cproject
+.project
+.settings/
+.vscode/
+.idea/
+.DS_Store
+
+# C++ build output
+/cpp/build/
+*.o
+
+# Database folders and test inputs created by the C++ driver at run time
+/cpp/*-PLI/
+/cpp/TestFilesQ/
+/cpp/TestFilesQI/
+
+# Files written by the simulation scripts
+/simulation/*-disk.txt
+/simulation/*-mem.txt
+/simulation/bucket_intervals_*.txt
+
+# Papers: publisher copies are not redistributable, see README for DOIs
+/*.pdf
+/papers/
+
+# Local secrets
+.env
+.pgpass
