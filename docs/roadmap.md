@@ -1,0 +1,82 @@
+# Roadmap: two key-value stores built on PLI
+
+Status: plan only. Nothing in this document is built yet.
+Written 2026-12-26 from what Hai said that day.
+
+## The plan
+
+Build two versions of a database. Both are key-value stores, and both use the
+ideas from the PLI, PLI+, Min-Max and LDI papers: data goes into approximately
+sorted buckets, and an interval B-tree over the bucket ranges replaces the
+sort-merge phase of an LSM tree.
+
+1. **Portable (local) version.** A key-value store that runs on a single device.
+2. **Cloud (distributed) version.** A key-value store that runs across machines.
+
+The work starts from `main`. The reorganized layout was merged into `main` on
+2026-12-26 (pull request #2) as the starting point, before it was built or run.
+
+## How the work will be done
+
+Not in one go. Changes go through a guarded workflow kept in its own repository
+(`mini-factory`, private for now): one small issue at a time, each one built, tested and independently reviewed, with its pull request
+watched until a person merges it. This repository is its first customer.
+
+The first job through it: build and test the reorganized code on Linux in CI.
+That needs a working build and a first test suite here, because the workflow
+can only check what the project can check.
+
+## What the current code already gives us
+
+- `cpp/src/PLIDB.h` is already shaped like a key-value store: `Put(key, value)`
+  and `Get(interval, ...)`, with integer, double, float and string keys.
+  `Get` takes a key interval, so a point lookup and a range scan are the same call.
+- `cpp/src/` itself does not talk to PostgreSQL. Only the experiment driver
+  (`cpp/tests/PLIPlus_test.cc`) reads its input rows from PostgreSQL.
+- It is research code: Linux only, no tests, and not yet built or run since the
+  reorganization.
+- LDI's interval tuning (Algorithm 1) exists only in the Python prototype
+  (`python/pli/IBPlusTree.py`, `reShape`), not in C++.
+
+## Repository structure
+
+**Not decided.** The question on 2026-12-26 was: two repositories, or one?
+
+Recommendation (Claude's, not yet agreed): **one repository, with the cloud
+version built on top of the local one.**
+
+- A distributed key-value store is normally a layer over a single-node storage
+  engine: partitioning, replication and routing on top, the same engine on each
+  node. So the cloud version needs the local version as a library. It is not a
+  second copy of it.
+- Two repositories, or two long-lived branches that never merge, would each
+  carry their own copy of the engine. Every fix would then have to be made twice.
+- One repository with separate folders keeps one engine and lets both versions
+  be changed and tested together, for example:
+
+  ```
+  engine/   buckets, IB-Tree, IB+-Tree, file format (shared)
+  local/    the portable store: API, packaging
+  cloud/    the distributed layer, depends on engine/
+  ```
+
+- Splitting into two repositories later is cheap and keeps history. Merging two
+  diverged repositories back is not. So start with one, and split only when the
+  two versions need separate releases or separate owners.
+
+The earlier plan was one branch per version, split from `reorganize`. Branches
+still work for building each version, as long as they merge back into `main` and
+the engine is not forked.
+
+## Open questions
+
+- Is the store built in this repository next to the paper code, or does the
+  paper code stay frozen here and the store start in a new repository?
+- Language: keep C++, or something else?
+- What "portable" must cover: which devices and operating systems. The current
+  C++ is Linux only.
+- Store features the research code does not have: delete and update, crash
+  recovery, concurrent writers.
+- Design of the distributed version: partitioning, replication, consistency.
+- Whether LDI's interval tuning is ported into the engine.
+- Names of the branches.
