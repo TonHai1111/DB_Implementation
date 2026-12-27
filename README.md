@@ -23,7 +23,8 @@ repository (`/*.pdf` and `papers/` are ignored).
 | --- | --- |
 | `engine/` | Rust crate `pli-engine`, the storage engine of the key-value stores in the roadmap. So far it holds the key `Interval` type and the `Bucket`, where entries wait in memory in arrival order, up to a capacity, before they are written to disk, and the bucket file: `write_bucket_file` writes a bucket to a file once, and `read_bucket_file` reads it back or refuses a file that is damaged. The file has a marker, a format version, the entries and a CRC-32 checksum; the function `crc32` is public, so the stores use the same checksum for their own files. It also holds the `IntervalIndex`, which records the key interval of each bucket under its `BucketId` and lists the buckets whose interval overlaps a given one, in ascending order of id. Inside it is a plain list for now; the IB-Tree replaces it later. |
 | `local/` | Rust crate `pli-local`, the portable key-value store: `Store` with `open`, `open_with`, `put`, `get`, `scan` and `close`, its `Error`, and `Options` with `bucket_capacity`, the number of entries a bucket holds (1000 by default). Every entry gets the next sequence number and goes into an open bucket in memory. A full bucket is written into the store's folder as one bucket file named by its bucket id (`bucket-000001`, `bucket-000002`, ...), and its key range goes into an `IntervalIndex`. `get` looks in the open bucket and in the bucket files the index names for the key, and returns the value with the highest sequence number, so a key that is put again returns its newest value, wherever the old and the new one are. `scan` takes an `Interval` of keys, both ends included, and returns the entries whose keys are in it as pairs of key and value, sorted by key, one per key with its newest value; it reads the open bucket and the bucket files the index names for the range, and a range with no keys gives an empty list. The crate exports `Interval` from `pli-engine`, so a user of the store needs only `pli-local`. An old value stays on disk until buckets are merged in a later milestone. `close` writes the open bucket as a bucket file, if it holds entries, and then the file `store-list`: a marker, a format version, the next bucket id, the next sequence number, every bucket file with its id and key range, and a CRC-32 checksum, all numbers of fixed size and little-endian; the format is described at the top of `local/src/store_list.rs`. `open` on a folder with that list gives the closed store back: it builds the index from the list without reading a bucket file, and goes on with the bucket ids and sequence numbers where the store stopped. `open` on an empty or missing folder makes a new store. `open` returns an error and changes nothing in the folder when the folder holds bucket files but no list, when the list is damaged, cut short or of an unknown version (`StoreListError`), and when the list names a bucket file that is missing. Data is safe after `close` has returned; a store that is dropped, or whose program ends, without `close` loses what was written since it was opened. Crash recovery is a later milestone. |
-| `e2e/` | Rust crate `pli-e2e`, the end-to-end tests. So far it holds a smoke test of the engine, a test of the bucket, a test of the bucket file, a test of the range index, a put-and-get test of the portable store, a test of the store writing full buckets to disk, a test of keys that are put again, checked against a plain map, a test of scans of key ranges, each compared with the same range of a sorted map, and a test of reopening: write, close, reopen and read everything back, twice, and a damaged list is refused. |
+| `bench/` | Rust crate `pli-bench`, the performance program: a library with one function, `run`, which runs a workload on the portable store from a `Config` and returns a `Report`, and the program `pli-bench`, which reads the configuration from the command line and prints the report as one table. See [The performance program](#the-performance-program-bench). |
+| `e2e/` | Rust crate `pli-e2e`, the end-to-end tests. So far it holds a smoke test of the engine, a test of the bucket, a test of the bucket file, a test of the range index, a put-and-get test of the portable store, a test of the store writing full buckets to disk, a test of keys that are put again, checked against a plain map, a test of scans of key ranges, each compared with the same range of a sorted map, and a test of reopening: write, close, reopen and read everything back, twice, and a damaged list is refused, and a small run of the performance program for each load pattern, whose exact counts are checked against values worked out in the test. |
 | `cpp/` | C++ system used for the PLI+ and LDI experiments: `PLIDB` (`Put`/`Get`), the in-memory IB+-Tree, the on-disk IB-Tree, and the I/O handler (`Queries/`, `Threads/`, `Buffer/`). `tests/PLIPlus_test.cc` is the experiment driver. |
 | `python/pli/` | Python 2 prototype of the same structures: `IBTree`, `IBPlusTree` (including the interval tuning in `reShape`), `PLI`, an `LSMTree` baseline and a `BloomFilter`. |
 | `python/experiments/` | Evaluation and data-preparation scripts that drive `python/pli` against PostgreSQL. |
@@ -32,11 +33,11 @@ repository (`/*.pdf` and `papers/` are ignored).
 | `results/` | Raw output of the IB-Tree and IB+-Tree experiments. |
 | `docs/` | [`roadmap.md`](docs/roadmap.md): the plan for a key-value store and a columnar database built on this code, each in a portable and a cloud version. [`milestones.md`](docs/milestones.md): the milestones in order, and [`milestone-1.md`](docs/milestone-1.md): the first one in detail. [`code-layout.md`](docs/code-layout.md): where the Rust source and tests go. |
 
-## Rust (`engine/`, `local/`, `e2e/`)
+## Rust (`engine/`, `local/`, `bench/`, `e2e/`)
 
-The repository root is a Cargo workspace with three crates: `pli-engine` in
-`engine/`, `pli-local` in `local/`, and `pli-e2e` in `e2e/`, which holds only
-the end-to-end tests. It
+The repository root is a Cargo workspace with four crates: `pli-engine` in
+`engine/`, `pli-local` in `local/`, `pli-bench` in `bench/`, the performance
+program, and `pli-e2e` in `e2e/`, which holds only the end-to-end tests. It
 needs a stable Rust toolchain with `rustfmt` and `clippy`
 (install with [rustup](https://rustup.rs)). Run these from the repository
 root:
@@ -58,6 +59,88 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 [`docs/code-layout.md`](docs/code-layout.md) says where source and tests go.
+
+## The performance program (`bench/`)
+
+`pli-bench` uses the portable store the way a user would and reports how it
+did. One run: open a store on a folder, put the keys, close, reopen, run the
+point lookups, run the scans, close. Run it in a release build, from the
+repository root:
+
+```bash
+cargo run --release -p pli-bench -- --pattern drifting --keys 20000 --lookups 200
+cargo run --release -p pli-bench -- --help
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--keys` | 100000 | the number of keys to put; no key is put twice |
+| `--pattern` | `sequential` | the load pattern, see below |
+| `--seed` | 1 | the seed of the random numbers; the same seed gives the same keys, lookups and scans |
+| `--bucket-capacity` | 1000 | the number of entries a bucket of the store holds |
+| `--lookups` | 1000 | the number of point lookups; each looks for a key that was put, chosen at random |
+| `--scans` | 100 | the number of scans |
+| `--scan-width` | 100 | the width of a scan in keys: a scan goes from a key that was put, chosen at random, up to the key this many places above it in key order, so it returns this many entries (all entries when the store has fewer) |
+| `--folder` | a temporary folder | a missing or empty folder for the store; it is kept after the run. Without the option the store is in a temporary folder that is removed after the run |
+
+The three load patterns:
+
+- `sequential`: keys in ascending order, each one above the key before it.
+  The seed chooses the first key, below 2^32.
+- `random`: keys spread evenly over a fixed key range, the numbers below
+  2^40, in random order.
+- `drifting`: keys that move upward over time with a random spread around
+  the current position, like timestamps that arrive a little out of order.
+  The position moves up by 100 with every key, and a key is at its position
+  or less than 1600 above it.
+
+The random numbers come from a small generator in the crate (SplitMix64), so
+the same seed gives the same keys on every machine. The value of a key is
+the key itself, as 8 bytes.
+
+The program prints one table. This is the first command above:
+
+```text
+kind        measure                      value
+----------  ------------------  --------------
+setting     pattern                   drifting
+setting     keys                         20000
+setting     seed                             1
+setting     bucket capacity               1000
+setting     lookups                        200
+setting     scans                          100
+setting     scan width (keys)              100
+count       keys put                     20000
+count       lookups found                  200
+count       scan entries                 10000
+count       bucket files                    20
+count       bytes on disk               641000
+timing      puts per second            7615877
+timing      lookups per second            8095
+timing      average scan (us)            141.5
+```
+
+How to read it:
+
+- The `setting` rows repeat the configuration of the run.
+- The `count` rows are exact. They are the same on every machine and in
+  every run of the same configuration, and the end-to-end test
+  `e2e/tests/bench_small.rs` checks them at a small size.
+  - `keys put`: the number of keys that were put.
+  - `lookups found`: the lookups that found their key with its value. Every
+    lookup looks for a key that was put, so this equals `lookups`.
+  - `scan entries`: the entries returned by all scans together: `scans`
+    times `scan width`.
+  - `bucket files`: the bucket files in the folder after the run: `keys`
+    divided by `bucket capacity`, rounded up.
+  - `bytes on disk`: the bytes of all files in the folder after the run,
+    the bucket files and the store list.
+- The `timing` rows depend on the machine and change from run to run. They
+  are reported and never fail a test.
+  - `puts per second`: the keys put, divided by the time of all puts and of
+    the close after them, which writes the last bucket.
+  - `lookups per second`: the lookups, divided by the time they took.
+  - `average scan (us)`: the average time of one scan, in microseconds.
 
 ## C++ (`cpp/`)
 
