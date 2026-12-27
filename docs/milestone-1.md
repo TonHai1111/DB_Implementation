@@ -80,7 +80,7 @@ and the layout page kept current.
 ## How the run went
 
 The mini factory took the twelve issues one after another on 2026-12-27, in
-about two and a half hours. Every one passed the project's checks on the first
+about an hour and a quarter, where the plan had guessed two and a half hours. Every one passed the project's checks on the first
 try. Eleven were approved on the first review, and one (updates, #19) on the
 second, after the reviewer asked for changes. The factory merged issues 1 to
 11 itself, each after its checks, the agent review and both CI jobs had
