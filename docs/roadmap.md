@@ -100,11 +100,21 @@ The earlier plan was one branch per version, split from `reorganize`. Branches
 still work for building each version, as long as they merge back into `main` and
 the engine is not forked.
 
+## Milestones
+
+The order in which the stores are built is in [`milestones.md`](milestones.md):
+foundations (done), then three milestones for the portable store, then two for
+the cloud store. The first one is planned in detail in
+[`milestone-1.md`](milestone-1.md).
+
 ## Open questions
 
-- What "portable" must cover: which devices and operating systems.
-- Store features the research code does not have: delete and update, crash
-  recovery, concurrent writers.
-- Design of the distributed version: partitioning, replication, consistency.
-- Whether LDI's interval tuning is ported into the engine.
-- Names of the branches.
+Each is placed in a milestone, where it gets answered before the code.
+
+- What "portable" must cover: which devices and operating systems
+  (milestone 2).
+- Delete, crash recovery and concurrent readers (milestone 2). Updates are in
+  milestone 1.
+- How LDI's interval tuning is ported into the engine (milestone 3).
+- Design of the distributed version: partitioning, replication, consistency
+  (milestone 4).

@@ -40,6 +40,7 @@ engine/        crate pli-engine: key intervals now; buckets, IB-Tree,
 local/         crate pli-local: the portable store          (later)
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
+bench/         crate pli-bench: the performance program     (later)
 docs/          the roadmap and this file
 .github/       the CI workflow (workflows/ci.yml)
 cpp/ python/ simulation/ data/ results/    the papers' research code
@@ -66,6 +67,7 @@ So far `pli-e2e` uses `pli-engine` only, the one crate there is.
 - `pli-local` and `pli-cloud` use `pli-engine` through its public functions
   only. The engine never uses them.
 - Nothing uses `pli-e2e`.
+- `pli-bench` uses the stores the way a user would. Nothing uses it.
 
 ## Inside one crate
 
