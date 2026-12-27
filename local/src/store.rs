@@ -3,8 +3,10 @@
 //! Entries go into one open bucket in memory. A full bucket is written into
 //! the folder as one bucket file, `bucket-000001`, `bucket-000002` and so on,
 //! and its key range goes into the range index. A lookup reads the open
-//! bucket and the bucket files the index names for the key.
+//! bucket and the bucket files the index names for the key, and a scan
+//! reads the open bucket and the bucket files the index names for the range.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -119,6 +121,28 @@ impl Store {
         Ok(newest.map(|(value, _)| value))
     }
 
+    /// Returns the entries whose keys are in `range`, as pairs of key and
+    /// value, sorted by key, ascending. A key that was put several times is
+    /// there once, with its newest value. When no key is in the range the
+    /// list is empty.
+    ///
+    /// It reads the open bucket and the bucket files the index names for the
+    /// range, and no other file.
+    pub fn scan(&self, range: Interval) -> Result<Vec<(u64, Vec<u8>)>, Error> {
+        // For every key in the range, its newest value so far and the
+        // sequence number of that value. The map keeps the keys sorted.
+        let mut newest: BTreeMap<u64, (Vec<u8>, u64)> = BTreeMap::new();
+        collect_newest(&mut newest, &self.open, &range);
+        for id in self.index.search(&range) {
+            let bucket = read_bucket_file(self.bucket_path(id))?;
+            collect_newest(&mut newest, &bucket, &range);
+        }
+        Ok(newest
+            .into_iter()
+            .map(|(key, (value, _))| (key, value))
+            .collect())
+    }
+
     /// Closes the store. The open bucket is dropped, so its entries are lost.
     pub fn close(self) -> Result<(), Error> {
         Ok(())
@@ -141,6 +165,21 @@ impl Store {
     /// The path of the file of the bucket `id`.
     fn bucket_path(&self, id: BucketId) -> PathBuf {
         self.folder.join(format!("{BUCKET_FILE_PREFIX}{:06}", id.0))
+    }
+}
+
+/// Adds the entries of `bucket` whose keys are in `range` to `newest`. An
+/// entry replaces the one held for its key only when its sequence number is
+/// higher.
+fn collect_newest(newest: &mut BTreeMap<u64, (Vec<u8>, u64)>, bucket: &Bucket, range: &Interval) {
+    for entry in bucket.entries() {
+        if !range.contains(entry.key()) {
+            continue;
+        }
+        let held = newest.get(&entry.key());
+        if held.is_none_or(|&(_, sequence)| entry.sequence() > sequence) {
+            newest.insert(entry.key(), (entry.value().to_vec(), entry.sequence()));
+        }
     }
 }
 
@@ -514,6 +553,199 @@ mod tests {
         assert_eq!(store.get(7).expect("get"), Some(b"seven again".to_vec()));
         assert_eq!(store.get(3).expect("get"), Some(b"three".to_vec()));
         assert_eq!(store.get(5).expect("get"), None);
+    }
+
+    fn range(low: u64, high: u64) -> Interval {
+        Interval::new(low, high).expect("low <= high")
+    }
+
+    /// The pairs a scan must return, from keys and text values.
+    fn pairs(expected: &[(u64, &str)]) -> Vec<(u64, Vec<u8>)> {
+        expected
+            .iter()
+            .map(|&(key, value)| (key, value.as_bytes().to_vec()))
+            .collect()
+    }
+
+    /// A store with a capacity of 2: the keys 10, 30, 20 and 50 are in two
+    /// bucket files and the key 40 is in the open bucket.
+    fn store_for_scans(folder: &tempfile::TempDir) -> Store {
+        let mut store = open_with_capacity(folder, 2);
+        for key in [10u64, 30, 20, 50, 40] {
+            store.put(key, format!("v{key}").as_bytes()).expect("put");
+        }
+        assert_eq!(files(folder), ["bucket-000001", "bucket-000002"]);
+        assert_eq!(store.open.len(), 1);
+        store
+    }
+
+    #[test]
+    fn scan_of_an_empty_store_is_an_empty_list() {
+        let folder = folder();
+        let store = open(&folder);
+        assert_eq!(store.scan(range(0, u64::MAX)).expect("scan"), []);
+    }
+
+    #[test]
+    fn scan_of_a_range_with_no_keys_is_an_empty_list() {
+        let folder = folder();
+        let store = store_for_scans(&folder);
+        // Below all keys, above all keys, and between two keys.
+        assert_eq!(store.scan(range(0, 9)).expect("scan"), []);
+        assert_eq!(store.scan(range(51, u64::MAX)).expect("scan"), []);
+        assert_eq!(store.scan(range(21, 29)).expect("scan"), []);
+    }
+
+    #[test]
+    fn scan_of_a_range_of_one_key_returns_that_key() {
+        let folder = folder();
+        let store = store_for_scans(&folder);
+        // In a bucket file, in the open bucket, and a key that was never put.
+        assert_eq!(
+            store.scan(range(30, 30)).expect("scan"),
+            pairs(&[(30, "v30")])
+        );
+        assert_eq!(
+            store.scan(range(40, 40)).expect("scan"),
+            pairs(&[(40, "v40")])
+        );
+        assert_eq!(store.scan(range(35, 35)).expect("scan"), []);
+    }
+
+    #[test]
+    fn scan_of_a_range_that_covers_everything_returns_every_key_sorted() {
+        let folder = folder();
+        let store = store_for_scans(&folder);
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[
+                (10, "v10"),
+                (20, "v20"),
+                (30, "v30"),
+                (40, "v40"),
+                (50, "v50")
+            ])
+        );
+    }
+
+    #[test]
+    fn scan_includes_the_keys_at_both_ends_of_the_range() {
+        let folder = folder();
+        let store = store_for_scans(&folder);
+        assert_eq!(
+            store.scan(range(20, 40)).expect("scan"),
+            pairs(&[(20, "v20"), (30, "v30"), (40, "v40")])
+        );
+        // One past each end, the keys at the ends are left out.
+        assert_eq!(
+            store.scan(range(21, 39)).expect("scan"),
+            pairs(&[(30, "v30")])
+        );
+    }
+
+    #[test]
+    fn scan_includes_the_lowest_and_the_highest_key() {
+        let folder = folder();
+        let mut store = open(&folder);
+        store.put(0, b"lowest").expect("put");
+        store.put(u64::MAX, b"highest").expect("put");
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[(0, "lowest"), (u64::MAX, "highest")])
+        );
+    }
+
+    #[test]
+    fn scan_returns_an_overwritten_key_once_with_its_newest_value() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        // Key 1: old value in a file, new value in the open bucket.
+        // Key 2: old and new value in two files.
+        // Key 3: old and new value in the same file.
+        for (key, value) in [
+            (1u64, "old"),
+            (2, "old"),
+            (3, "old"),
+            (3, "new 3"),
+            (2, "new 2"),
+            (5, "five"),
+            (1, "new 1"),
+        ] {
+            store.put(key, value.as_bytes()).expect("put");
+        }
+        assert_eq!(files(&folder).len(), 3);
+        assert_eq!(store.open.len(), 1);
+
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[(1, "new 1"), (2, "new 2"), (3, "new 3"), (5, "five"),])
+        );
+    }
+
+    #[test]
+    fn scan_returns_the_newest_value_when_old_and_new_are_in_the_open_bucket() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 4);
+        store.put(4, b"old").expect("put");
+        store.put(2, b"two").expect("put");
+        store.put(4, b"new").expect("put");
+        assert_eq!(files(&folder), [] as [&str; 0]);
+        assert_eq!(
+            store.scan(range(0, 9)).expect("scan"),
+            pairs(&[(2, "two"), (4, "new")])
+        );
+    }
+
+    #[test]
+    fn scan_returns_the_newest_value_when_the_file_of_the_old_value_is_read_last() {
+        // The open bucket is read first and holds the newest value, and the
+        // files hold older ones: a later read must not replace a newer value.
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        store.put(5, b"oldest").expect("put");
+        store.put(9, b"nine").expect("put");
+        store.put(5, b"older").expect("put");
+        store.put(6, b"six").expect("put");
+        store.put(5, b"newest").expect("put");
+        assert_eq!(files(&folder).len(), 2);
+        assert_eq!(
+            store.scan(range(5, 5)).expect("scan"),
+            pairs(&[(5, "newest")])
+        );
+    }
+
+    #[test]
+    fn scan_reads_the_files_the_index_names_for_the_range_and_no_other_file() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        for key in [10u64, 20, 30, 40, 25] {
+            store.put(key, format!("v{key}").as_bytes()).expect("put");
+        }
+        // bucket-000001 holds 10 to 20, bucket-000002 holds 30 to 40, and 25
+        // is in the open bucket.
+        assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
+
+        // Without the second file, a scan that the index sends only to the
+        // first file and to the open bucket still works.
+        std::fs::remove_file(folder.path().join("bucket-000002")).expect("remove the file");
+        assert_eq!(
+            store.scan(range(0, 29)).expect("scan"),
+            pairs(&[(10, "v10"), (20, "v20"), (25, "v25")])
+        );
+        assert_eq!(
+            store.scan(range(21, 29)).expect("scan"),
+            pairs(&[(25, "v25")])
+        );
+        // A scan that reaches the range of the missing file is an error:
+        // flushed entries come from their file, not from memory.
+        assert!(matches!(
+            store.scan(range(0, 30)),
+            Err(Error::BucketFile(_))
+        ));
+        assert!(matches!(
+            store.scan(range(40, u64::MAX)),
+            Err(Error::BucketFile(_))
+        ));
     }
 
     #[test]
