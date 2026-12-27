@@ -43,13 +43,13 @@ impl Expected {
     /// The bytes of the files of a run with this many keys. The value of a
     /// key is 8 bytes.
     ///
-    /// A bucket file is a header of 20 bytes, 24 bytes and the value for
-    /// every entry, and a checksum of 4 bytes. The store list is a header
+    /// A bucket file is a header of 20 bytes, 25 bytes and the value for
+    /// every entry, which is a put, and a checksum of 4 bytes. The store list is a header
     /// of 36 bytes, 24 bytes for every bucket file, 8 bytes for the number
     /// of open buckets, 16 bytes for the owned range of each, and a
     /// checksum of 4 bytes.
     fn bytes_on_disk(&self, keys: u64) -> u64 {
-        let bucket_files = self.bucket_files * (20 + 4) + keys * (24 + 8);
+        let bucket_files = self.bucket_files * (20 + 4) + keys * (25 + 8);
         let store_list = 36 + self.bucket_files * 24 + 8 + self.open_buckets * 16 + 4;
         bucket_files + store_list
     }

@@ -42,7 +42,8 @@ fn a_store_fills_a_bucket_reads_its_interval_and_looks_keys_up() {
         if !range.contains(key) {
             return None;
         }
-        bucket.get(key).map(|(value, _)| value.to_vec())
+        let newest = bucket.get(key)?;
+        newest.value().map(|value| value.to_vec())
     };
     assert_eq!(lookup(120), Some(b"one hundred and twenty, again".to_vec()));
     assert_eq!(lookup(500), Some(b"five hundred, again".to_vec()));
@@ -50,7 +51,7 @@ fn a_store_fills_a_bucket_reads_its_interval_and_looks_keys_up() {
     assert_eq!(lookup(900), Some(b"nine hundred".to_vec()));
     assert_eq!(lookup(400), None);
     assert_eq!(lookup(7), None);
-    assert_eq!(bucket.get(500).map(|(_, sequence)| sequence), Some(6));
+    assert_eq!(bucket.get(500).map(|entry| entry.sequence()), Some(6));
 
     // What the store would write to disk: every entry, in arrival order.
     let written: Vec<(u64, u64)> = bucket

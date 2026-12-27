@@ -6,15 +6,15 @@ them, whether a person or an agent writes it.
 Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with four
 modules, `interval`, `bucket`, `bucket_file` and `interval_index`, the `local`
 crate with a `Store` that has several open buckets, each owning a part of the
-key space, writes full buckets to disk, scans a key range, counts the bucket
-files it reads and keeps its data across a clean close, its `Options` and its
-store list, and
+key space, writes full buckets to disk, deletes a key, scans a key range,
+counts the bucket files it reads and keeps its data across a clean close, its
+`Options` and its store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
 a test of the store writing full buckets to disk, a test of keys that are
 put again, a test of scans of a key range, a test of reopening a closed
-store, a small run of the performance program and a test of the several open
-buckets, and the `bench` crate
+store, a small run of the performance program, a test of the several open
+buckets and a test of keys that are deleted, and the `bench` crate
 with the performance program `pli-bench`.
 Everything else is marked "(later)".
 
@@ -50,8 +50,8 @@ engine/        crate pli-engine: key intervals, buckets, the bucket file
                and the range index, an IB-Tree, now; IB+-Tree (later)
 local/         crate pli-local: the portable store: several open buckets
                with their own key ranges, full buckets go to disk, a key
-               range is scanned, and a closed store is opened again with
-               its data
+               is deleted, a key range is scanned, and a closed store is
+               opened again with its data
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
@@ -102,10 +102,13 @@ engine/
   src/
     lib.rs         declares the modules and the public API; little logic
     interval.rs    one module per concept, one file per module
-    bucket.rs      Bucket: entries in arrival order, up to a capacity
+    bucket.rs      Bucket: entries in arrival order, up to a capacity; an
+                   entry is a put with a value or a delete with no value
     bucket_file.rs write a Bucket to a file and read it back; the file
-                   format is described at the top of the file; crc32, the
-                   checksum of the files, is public
+                   format, version 2, in which every entry says whether
+                   it is a put or a delete, is described at the top of
+                   the file, and version 1, with puts only, is still
+                   read; crc32, the checksum of the files, is public
     interval_index.rs  IntervalIndex and BucketId: which buckets can hold
                    keys in a range; inside it is the IB-Tree, an
                    interval B-tree in memory, with its nodes and the
@@ -133,13 +136,16 @@ local/
     lib.rs         declares the modules and the public API; exports
                    Interval from pli-engine, so a user of the store needs
                    only this crate
-    store.rs       Store: open, open_with, put, get, scan, counts, close;
+    store.rs       Store: open, open_with, put, delete, get, scan, counts,
+                   close;
                    several open buckets in memory, each owning a part of
                    the key space, and a key goes to the one that owns it;
                    full buckets as files in the folder, found through the
                    range index; the range a full bucket owned is split at
                    the median of its keys, up to a limit of open buckets;
-                   a key put again returns its newest value; scan returns
+                   a key put again returns its newest value; a delete is
+                   an entry like a put, and get and scan leave out a key
+                   whose newest entry is a delete; scan returns
                    the entries of a key range, sorted by key, one per key;
                    Counts: the bucket files read by get and by scan, and
                    the bucket files on disk; close writes the open buckets
@@ -167,6 +173,8 @@ local/
     store_routing.rs  several open buckets: a key goes to the bucket that
                    owns it, before and after a reopen; one open bucket
                    fills as before; the counts of bucket files read
+    store_delete.rs  a deleted key is gone from get and scan, wherever its
+                   entries are, and after a reopen; a put brings it back
 ```
 
 The `bench` crate is a library and a program. The library has one public
@@ -232,6 +240,10 @@ e2e/
                        scan reads at most a quarter of the bucket files,
                        with 1 at least nine tenths; results checked
                        against a sorted map, also after a reopen
+    store_delete.rs    the portable store with a small bucket capacity:
+                       a few thousand puts, deletes and puts again from a
+                       fixed seed, every get and several scans compared
+                       with a plain map, also after a reopen
 ```
 
 ## The three kinds of test

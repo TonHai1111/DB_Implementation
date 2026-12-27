@@ -6,15 +6,17 @@ use std::fmt;
 
 use crate::interval::Interval;
 
-/// One key with its value, and the sequence number that says how new it is.
+/// One key with the sequence number that says how new the entry is, and what
+/// happened to the key: a put with a value, or a delete with no value.
 ///
 /// Of two entries with the same key, the one with the higher sequence number
-/// is the newer one.
+/// is the newer one. When the newer one is a delete, the key is gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     key: u64,
     sequence: u64,
-    value: Vec<u8>,
+    /// The value of a put. `None` for a delete.
+    value: Option<Vec<u8>>,
 }
 
 impl Entry {
@@ -28,13 +30,19 @@ impl Entry {
         self.sequence
     }
 
-    /// The value of the entry.
-    pub fn value(&self) -> &[u8] {
-        &self.value
+    /// The value of a put. `None` when the entry is a delete.
+    pub fn value(&self) -> Option<&[u8]> {
+        self.value.as_deref()
+    }
+
+    /// True when the entry is a delete: it says that the key is gone.
+    pub fn is_delete(&self) -> bool {
+        self.value.is_none()
     }
 }
 
-/// The error of `Bucket::insert` on a bucket that is full.
+/// The error of `Bucket::insert` and `Bucket::delete` on a bucket that is
+/// full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BucketFull;
 
@@ -65,16 +73,30 @@ impl Bucket {
         }
     }
 
-    /// Adds an entry at the end. On a full bucket it returns an error and
-    /// changes nothing.
+    /// Adds a put entry at the end. On a full bucket it returns an error
+    /// and changes nothing.
     pub fn insert(&mut self, key: u64, sequence: u64, value: &[u8]) -> Result<(), BucketFull> {
+        self.push(key, sequence, Some(value.to_vec()))
+    }
+
+    /// Adds a delete entry at the end: an entry with no value that says the
+    /// key is gone. It counts toward the capacity and the interval like any
+    /// other entry. On a full bucket it returns an error and changes
+    /// nothing.
+    pub fn delete(&mut self, key: u64, sequence: u64) -> Result<(), BucketFull> {
+        self.push(key, sequence, None)
+    }
+
+    /// Adds an entry at the end, a put with `Some` value or a delete with
+    /// `None`.
+    fn push(&mut self, key: u64, sequence: u64, value: Option<Vec<u8>>) -> Result<(), BucketFull> {
         if self.is_full() {
             return Err(BucketFull);
         }
         self.entries.push(Entry {
             key,
             sequence,
-            value: value.to_vec(),
+            value,
         });
         self.interval = match self.interval {
             Some(held) => Interval::new(held.low().min(key), held.high().max(key)),
@@ -109,14 +131,14 @@ impl Bucket {
         self.interval
     }
 
-    /// The value and the sequence number of the entry with this key that has
-    /// the highest sequence number. `None` when no entry has this key.
-    pub fn get(&self, key: u64) -> Option<(&[u8], u64)> {
+    /// The newest entry with this key: the one with the highest sequence
+    /// number. `None` when no entry has this key. The entry says whether it
+    /// is a put, with its value, or a delete: see [`Entry::value`].
+    pub fn get(&self, key: u64) -> Option<&Entry> {
         self.entries
             .iter()
             .filter(|entry| entry.key == key)
             .max_by_key(|entry| entry.sequence)
-            .map(|entry| (entry.value(), entry.sequence))
     }
 
     /// All entries, in the order they arrived.
@@ -131,6 +153,14 @@ mod tests {
 
     fn interval(low: u64, high: u64) -> Interval {
         Interval::new(low, high).expect("low <= high")
+    }
+
+    /// The value and the sequence number of the newest entry of the key.
+    /// The value is `None` when that entry is a delete.
+    fn newest(bucket: &Bucket, key: u64) -> Option<(Option<&[u8]>, u64)> {
+        bucket
+            .get(key)
+            .map(|entry| (entry.value(), entry.sequence()))
     }
 
     #[test]
@@ -199,9 +229,90 @@ mod tests {
         bucket.insert(7, 30, b"newest").expect("room");
         bucket.insert(7, 10, b"oldest").expect("room");
 
-        assert_eq!(bucket.get(7), Some((&b"newest"[..], 30)));
-        assert_eq!(bucket.get(3), Some((&b"another key"[..], 99)));
+        assert_eq!(newest(&bucket, 7), Some((Some(&b"newest"[..]), 30)));
+        assert_eq!(newest(&bucket, 3), Some((Some(&b"another key"[..]), 99)));
         assert_eq!(bucket.get(8), None);
+    }
+
+    #[test]
+    fn a_delete_entry_has_a_key_and_a_sequence_number_and_no_value() {
+        let mut bucket = Bucket::new(4);
+        bucket.insert(5, 1, b"").expect("room");
+        assert_eq!(bucket.delete(5, 2), Ok(()));
+
+        let put = &bucket.entries()[0];
+        assert!(!put.is_delete());
+        assert_eq!(put.value(), Some(&b""[..]));
+        let delete = &bucket.entries()[1];
+        assert!(delete.is_delete());
+        assert_eq!((delete.key(), delete.sequence()), (5, 2));
+        assert_eq!(delete.value(), None);
+        // A delete is not a put of an empty value.
+        assert_ne!(put.value(), delete.value());
+    }
+
+    #[test]
+    fn a_delete_entry_counts_toward_the_capacity_and_the_interval() {
+        let mut bucket = Bucket::new(3);
+        bucket.delete(50, 1).expect("room");
+        assert_eq!(bucket.len(), 1);
+        assert!(!bucket.is_empty());
+        assert_eq!(bucket.interval(), Some(interval(50, 50)));
+        bucket.insert(40, 2, b"a").expect("room");
+        bucket.delete(90, 3).expect("room");
+        assert_eq!(bucket.len(), 3);
+        assert_eq!(bucket.interval(), Some(interval(40, 90)));
+        assert!(bucket.is_full());
+    }
+
+    #[test]
+    fn a_full_bucket_refuses_a_delete_and_is_not_changed() {
+        let mut bucket = Bucket::new(2);
+        bucket.insert(5, 1, b"a").expect("room");
+        bucket.delete(7, 2).expect("room");
+        assert!(bucket.is_full());
+
+        let before = bucket.clone();
+        assert_eq!(bucket.delete(100, 3), Err(BucketFull));
+        assert_eq!(bucket.insert(100, 3, b"b"), Err(BucketFull));
+        assert_eq!(bucket, before);
+        assert_eq!(bucket.interval(), Some(interval(5, 7)));
+
+        let mut none = Bucket::new(0);
+        assert_eq!(none.delete(1, 1), Err(BucketFull));
+        assert!(none.is_empty());
+        assert_eq!(none.interval(), None);
+    }
+
+    #[test]
+    fn get_tells_no_entry_a_put_and_a_delete_apart() {
+        let mut bucket = Bucket::new(16);
+        // Key 1: the newest entry is a put, and it arrived first.
+        bucket.insert(1, 30, b"back again").expect("room");
+        bucket.delete(1, 20).expect("room");
+        bucket.insert(1, 10, b"first").expect("room");
+        // Key 2: the newest entry is a delete, and it arrived in the middle.
+        bucket.insert(2, 11, b"old").expect("room");
+        bucket.delete(2, 31).expect("room");
+        bucket.insert(2, 21, b"newer").expect("room");
+        // Key 3: deleted twice, the older delete arrived last.
+        bucket.delete(3, 32).expect("room");
+        bucket.insert(3, 22, b"between").expect("room");
+        bucket.delete(3, 12).expect("room");
+        // Key 4: only a delete. Key 5: a put of an empty value.
+        bucket.delete(4, 40).expect("room");
+        bucket.insert(5, 41, b"").expect("room");
+
+        assert_eq!(newest(&bucket, 1), Some((Some(&b"back again"[..]), 30)));
+        assert_eq!(newest(&bucket, 2), Some((None, 31)));
+        assert_eq!(newest(&bucket, 3), Some((None, 32)));
+        assert_eq!(newest(&bucket, 4), Some((None, 40)));
+        assert_eq!(newest(&bucket, 5), Some((Some(&b""[..]), 41)));
+        assert_eq!(bucket.get(6), None);
+
+        assert!(!bucket.get(1).expect("an entry").is_delete());
+        assert!(bucket.get(2).expect("an entry").is_delete());
+        assert!(!bucket.get(5).expect("an entry").is_delete());
     }
 
     #[test]
@@ -210,8 +321,9 @@ mod tests {
         bucket.insert(9, 2, b"nine").expect("room");
         bucket.insert(1, 3, b"").expect("room");
         bucket.insert(9, 1, b"nine again").expect("room");
+        bucket.delete(1, 4).expect("room");
 
-        let entries: Vec<(u64, u64, &[u8])> = bucket
+        let entries: Vec<(u64, u64, Option<&[u8]>)> = bucket
             .entries()
             .iter()
             .map(|entry| (entry.key(), entry.sequence(), entry.value()))
@@ -219,9 +331,10 @@ mod tests {
         assert_eq!(
             entries,
             [
-                (9, 2, &b"nine"[..]),
-                (1, 3, &b""[..]),
-                (9, 1, &b"nine again"[..]),
+                (9, 2, Some(&b"nine"[..])),
+                (1, 3, Some(&b""[..])),
+                (9, 1, Some(&b"nine again"[..])),
+                (1, 4, None),
             ]
         );
     }

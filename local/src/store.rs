@@ -1,9 +1,10 @@
 //! The store a program opens on a folder.
 //!
-//! Entries go into open buckets in memory. Each open bucket owns a part of
-//! the key space, and a key goes to the open bucket that owns it. The owned
-//! ranges never overlap and together cover every key. A new store has one
-//! open bucket that owns every key.
+//! Entries go into open buckets in memory: a put is an entry with a value,
+//! and a delete is an entry that says the key is gone. Each open bucket owns
+//! a part of the key space, and a key goes to the open bucket that owns it.
+//! The owned ranges never overlap and together cover every key. A new store
+//! has one open bucket that owns every key.
 //!
 //! A full bucket is written into the folder as one bucket file,
 //! `bucket-000001`, `bucket-000002` and so on, and the range of the keys it
@@ -95,7 +96,8 @@ pub struct Store {
     /// Every bucket file with its key range, in ascending order of id. This
     /// is what the store list is written from.
     buckets: Vec<(BucketId, Interval)>,
-    /// The sequence number of the last entry put. The first entry gets 1.
+    /// The sequence number of the last entry, a put or a delete. The first
+    /// entry gets 1.
     last_sequence: u64,
     /// The bucket files `get` has read since the store was opened.
     files_read_by_get: AtomicU64,
@@ -197,6 +199,30 @@ impl Store {
     /// or in its bucket file on disk, until buckets are merged in a later
     /// milestone. It is never returned.
     pub fn put(&mut self, key: u64, value: &[u8]) -> Result<(), Error> {
+        self.add(key, Some(value))
+    }
+
+    /// Deletes `key`: from then on [`Store::get`] returns `None` for it and
+    /// [`Store::scan`] leaves it out, until the key is put again. Deleting a
+    /// key that was never put, or that is deleted already, is not an error.
+    ///
+    /// A delete is written like a put, as an entry that says "this key is
+    /// gone". The entry gets the next sequence number and goes into the open
+    /// bucket that owns the key, and it can fill that bucket, which is then
+    /// written to disk as after a put. No bucket file is changed.
+    ///
+    /// So a delete does not give space back. The delete entry takes a place
+    /// itself, and the values of the key stay where they are, in an open
+    /// bucket or in their bucket files on disk. The space of a deleted key
+    /// is not given back until buckets are merged in a later milestone.
+    pub fn delete(&mut self, key: u64) -> Result<(), Error> {
+        self.add(key, None)
+    }
+
+    /// Adds an entry for `key` with the next sequence number to the open
+    /// bucket that owns the key: a put with `Some` value, or a delete with
+    /// `None`. Writes the bucket to disk when that fills it.
+    fn add(&mut self, key: u64, value: Option<&[u8]>) -> Result<(), Error> {
         let mut at = self.owner(key);
         // Only after an earlier write of the full bucket failed.
         if self.open[at].bucket.is_full() {
@@ -204,10 +230,12 @@ impl Store {
             at = self.owner(key);
         }
         let sequence = self.last_sequence + 1;
-        self.open[at]
-            .bucket
-            .insert(key, sequence, value)
-            .expect("the open bucket has room");
+        let bucket = &mut self.open[at].bucket;
+        match value {
+            Some(value) => bucket.insert(key, sequence, value),
+            None => bucket.delete(key, sequence),
+        }
+        .expect("the open bucket has room");
         self.last_sequence = sequence;
         if self.open[at].bucket.is_full() {
             self.flush_full(at)?;
@@ -216,40 +244,46 @@ impl Store {
     }
 
     /// Returns the value stored under `key`, or `None` when the key was
-    /// never put.
+    /// never put or its newest entry is a delete.
     ///
     /// It looks in the open bucket that owns the key and in the bucket files
-    /// the index names for the key, and returns the value with the highest
-    /// sequence number.
+    /// the index names for the key, and takes the entry with the highest
+    /// sequence number: the value of a put, or `None` for a delete.
     pub fn get(&self, key: u64) -> Result<Option<Vec<u8>>, Error> {
-        let mut newest: Option<(Vec<u8>, u64)> = self.open[self.owner(key)]
-            .bucket
-            .get(key)
-            .map(|(value, sequence)| (value.to_vec(), sequence));
+        // The value of the newest entry so far, `None` for a delete, and
+        // its sequence number.
+        let mut newest: Option<(Option<Vec<u8>>, u64)> = None;
+        let mut take = |bucket: &Bucket| {
+            if let Some(entry) = bucket.get(key) {
+                if newest
+                    .as_ref()
+                    .is_none_or(|&(_, held)| entry.sequence() > held)
+                {
+                    newest = Some((entry.value().map(<[u8]>::to_vec), entry.sequence()));
+                }
+            }
+        };
+        take(&self.open[self.owner(key)].bucket);
         let point = Interval::new(key, key).expect("a key is not above itself");
         for id in self.index.search(&point) {
             self.files_read_by_get.fetch_add(1, Ordering::Relaxed);
-            let bucket = read_bucket_file(self.bucket_path(id))?;
-            if let Some((value, sequence)) = bucket.get(key) {
-                if newest.as_ref().is_none_or(|&(_, held)| sequence > held) {
-                    newest = Some((value.to_vec(), sequence));
-                }
-            }
+            take(&read_bucket_file(self.bucket_path(id))?);
         }
-        Ok(newest.map(|(value, _)| value))
+        Ok(newest.and_then(|(value, _)| value))
     }
 
     /// Returns the entries whose keys are in `range`, as pairs of key and
     /// value, sorted by key, ascending. A key that was put several times is
-    /// there once, with its newest value. When no key is in the range the
-    /// list is empty.
+    /// there once, with its newest value. A key whose newest entry is a
+    /// delete is left out. When no key is in the range the list is empty.
     ///
     /// It reads the open buckets whose ranges reach into the range and the
     /// bucket files the index names for the range, and no other file.
     pub fn scan(&self, range: Interval) -> Result<Vec<(u64, Vec<u8>)>, Error> {
-        // For every key in the range, its newest value so far and the
-        // sequence number of that value. The map keeps the keys sorted.
-        let mut newest: BTreeMap<u64, (Vec<u8>, u64)> = BTreeMap::new();
+        // For every key in the range, the value of its newest entry so far,
+        // `None` for a delete, and the sequence number of that entry. The
+        // map keeps the keys sorted.
+        let mut newest: BTreeMap<u64, (Option<Vec<u8>>, u64)> = BTreeMap::new();
         for open in &self.open {
             if open.range.overlaps(&range) {
                 collect_newest(&mut newest, &open.bucket, &range);
@@ -262,7 +296,7 @@ impl Store {
         }
         Ok(newest
             .into_iter()
-            .map(|(key, (value, _))| (key, value))
+            .filter_map(|(key, (value, _))| Some((key, value?)))
             .collect())
     }
 
@@ -399,17 +433,22 @@ fn bucket_file_name(id: BucketId) -> String {
     format!("{BUCKET_FILE_PREFIX}{:06}", id.0)
 }
 
-/// Adds the entries of `bucket` whose keys are in `range` to `newest`. An
-/// entry replaces the one held for its key only when its sequence number is
-/// higher.
-fn collect_newest(newest: &mut BTreeMap<u64, (Vec<u8>, u64)>, bucket: &Bucket, range: &Interval) {
+/// Adds the entries of `bucket` whose keys are in `range` to `newest`, a
+/// delete with `None` as its value. An entry replaces the one held for its
+/// key only when its sequence number is higher.
+fn collect_newest(
+    newest: &mut BTreeMap<u64, (Option<Vec<u8>>, u64)>,
+    bucket: &Bucket,
+    range: &Interval,
+) {
     for entry in bucket.entries() {
         if !range.contains(entry.key()) {
             continue;
         }
         let held = newest.get(&entry.key());
         if held.is_none_or(|&(_, sequence)| entry.sequence() > sequence) {
-            newest.insert(entry.key(), (entry.value().to_vec(), entry.sequence()));
+            let value = entry.value().map(<[u8]>::to_vec);
+            newest.insert(entry.key(), (value, entry.sequence()));
         }
     }
 }
@@ -916,7 +955,7 @@ mod tests {
             .entries()
             .iter()
             .filter(|entry| entry.key() == key)
-            .map(|entry| entry.value().to_vec())
+            .map(|entry| entry.value().expect("a put").to_vec())
             .collect()
     }
 
@@ -942,7 +981,8 @@ mod tests {
         store.put(1, b"new").expect("put");
         assert_eq!(files(&folder), ["bucket-000001"]);
         assert_eq!(values_in_file(&folder, "bucket-000001", 1), [b"old"]);
-        assert_eq!(store.open[0].bucket.get(1), Some((&b"new"[..], 3)));
+        let newest = store.open[0].bucket.get(1).expect("an entry");
+        assert_eq!((newest.value(), newest.sequence()), (Some(&b"new"[..]), 3));
         assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
     }
 
@@ -1651,6 +1691,174 @@ mod tests {
         assert_eq!(counts(&store), (0, 0, 3));
         store.get(25).expect("get");
         assert_eq!(counts(&store), (2, 0, 3));
+    }
+
+    /// Whether every entry of a bucket file is a delete, in arrival order.
+    fn deletes_of(folder: &tempfile::TempDir, name: &str) -> Vec<bool> {
+        read_bucket_file(folder.path().join(name))
+            .expect("read the bucket file")
+            .entries()
+            .iter()
+            .map(|entry| entry.is_delete())
+            .collect()
+    }
+
+    #[test]
+    fn a_delete_gets_the_next_sequence_number_and_goes_into_the_owning_bucket() {
+        let folder = folder();
+        let mut store = open_with_buckets(&folder, 4, 2);
+        // Four puts fill the first bucket, and its range is split at 30.
+        for key in [10u64, 20, 30, 40] {
+            store.put(key, b"value").expect("put");
+        }
+        assert_eq!(store.open.len(), 2);
+        assert_eq!(store.open[1].range.low(), 30);
+
+        store.delete(40).expect("delete");
+        store.delete(10).expect("delete");
+        assert_eq!(store.last_sequence, 6);
+        let lower = store.open[0].bucket.entries();
+        assert_eq!(lower.len(), 1);
+        assert_eq!((lower[0].key(), lower[0].sequence()), (10, 6));
+        assert!(lower[0].is_delete());
+        let upper = store.open[1].bucket.entries();
+        assert_eq!(upper.len(), 1);
+        assert_eq!((upper[0].key(), upper[0].sequence()), (40, 5));
+        assert!(upper[0].is_delete());
+
+        // A put after the deletes goes on with the sequence numbers.
+        store.put(10, b"again").expect("put");
+        assert_eq!(store.open[0].bucket.entries()[1].sequence(), 7);
+    }
+
+    #[test]
+    fn a_delete_fills_and_flushes_the_bucket_and_changes_no_file() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        store.put(1, b"one").expect("put");
+        store.put(2, b"two").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001"]);
+        let first = std::fs::read(folder.path().join("bucket-000001")).expect("read");
+
+        // The delete of a key in a file goes into the open bucket.
+        store.delete(1).expect("delete");
+        assert_eq!(files(&folder), ["bucket-000001"]);
+        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(store.get(1).expect("get"), None);
+
+        // A second delete fills the bucket, and it is written.
+        store.delete(7).expect("delete");
+        assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
+        assert!(store.open[0].bucket.is_empty());
+        assert_eq!(entries_of(&folder, "bucket-000002"), [(1, 3), (7, 4)]);
+        assert_eq!(deletes_of(&folder, "bucket-000002"), [true, true]);
+        assert_eq!(deletes_of(&folder, "bucket-000001"), [false, false]);
+        // The range of the deleted keys is in the index.
+        assert_eq!(store.buckets[1].1, range(1, 7));
+
+        // The file with the old value is as it was.
+        let after = std::fs::read(folder.path().join("bucket-000001")).expect("read");
+        assert_eq!(after, first);
+        assert_eq!(store.get(1).expect("get"), None);
+        assert_eq!(store.get(2).expect("get"), Some(b"two".to_vec()));
+        assert_eq!(store.get(7).expect("get"), None);
+    }
+
+    #[test]
+    fn a_deleted_key_is_gone_wherever_the_put_and_the_delete_are() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 3);
+        let all = range(0, u64::MAX);
+
+        // Put and delete are both in the open bucket.
+        store.put(1, b"one").expect("put");
+        store.delete(1).expect("delete");
+        assert_eq!(files(&folder), [] as [&str; 0]);
+        assert_eq!(store.get(1).expect("get"), None);
+        assert_eq!(store.scan(all).expect("scan"), []);
+
+        // Put and delete are in the same file.
+        store.put(2, b"two").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001"]);
+        assert_eq!(store.get(1).expect("get"), None);
+        assert_eq!(store.scan(all).expect("scan"), [(2, b"two".to_vec())]);
+
+        // The put is in a file, the delete in the open bucket.
+        store.delete(2).expect("delete");
+        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(store.get(2).expect("get"), None);
+        assert_eq!(store.scan(all).expect("scan"), []);
+
+        // The put and the delete are in different files.
+        store.put(3, b"three").expect("put");
+        store.put(4, b"four").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
+        assert!(store.open[0].bucket.is_empty());
+        assert_eq!(store.get(2).expect("get"), None);
+        assert_eq!(
+            store.scan(all).expect("scan"),
+            [(3, b"three".to_vec()), (4, b"four".to_vec())]
+        );
+
+        // The delete is in a file, a newer put in the open bucket.
+        store.put(2, b"two again").expect("put");
+        assert_eq!(store.get(2).expect("get"), Some(b"two again".to_vec()));
+        assert_eq!(store.scan(range(2, 2)).expect("scan").len(), 1);
+
+        // After close and open all entries are in files.
+        store.close().expect("close");
+        let store = open(&folder);
+        assert_eq!(store.get(1).expect("get"), None);
+        assert_eq!(store.get(2).expect("get"), Some(b"two again".to_vec()));
+        assert_eq!(
+            store.scan(all).expect("scan"),
+            [
+                (2, b"two again".to_vec()),
+                (3, b"three".to_vec()),
+                (4, b"four".to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    fn deleting_a_key_never_put_or_twice_is_not_an_error_and_adds_an_entry() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 8);
+        store.delete(5).expect("delete a key that was never put");
+        store.put(6, b"six").expect("put");
+        store.delete(6).expect("delete");
+        store.delete(6).expect("delete again");
+        assert_eq!(store.open[0].bucket.len(), 4);
+        assert_eq!(store.last_sequence, 4);
+        assert_eq!(store.get(5).expect("get"), None);
+        assert_eq!(store.get(6).expect("get"), None);
+        assert_eq!(store.scan(range(0, u64::MAX)).expect("scan"), []);
+    }
+
+    #[test]
+    fn a_bucket_of_deletes_only_is_written_on_close_and_read_after_open() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        store.put(1, b"one").expect("put");
+        store.put(2, b"two").expect("put");
+        store.delete(2).expect("delete");
+        store.close().expect("close");
+        assert_eq!(
+            files(&folder),
+            ["bucket-000001", "bucket-000002", store_list::FILE_NAME]
+        );
+        assert_eq!(deletes_of(&folder, "bucket-000002"), [true]);
+
+        let mut store = open(&folder);
+        assert_eq!(store.get(2).expect("get"), None);
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            [(1, b"one".to_vec())]
+        );
+        // The sequence numbers go on after the delete.
+        store.put(2, b"two again").expect("put");
+        assert_eq!(store.last_sequence, 4);
+        assert_eq!(store.get(2).expect("get"), Some(b"two again".to_vec()));
     }
 
     #[test]
