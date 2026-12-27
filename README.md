@@ -21,9 +21,9 @@ repository (`/*.pdf` and `papers/` are ignored).
 
 | Folder | Contents |
 | --- | --- |
-| `engine/` | Rust crate `pli-engine`, the storage engine of the key-value stores in the roadmap. So far it holds the key `Interval` type. |
+| `engine/` | Rust crate `pli-engine`, the storage engine of the key-value stores in the roadmap. So far it holds the key `Interval` type and the `Bucket`, where entries wait in memory in arrival order, up to a capacity, before they are written to disk. |
 | `local/` | Rust crate `pli-local`, the portable key-value store: `Store` with `open`, `put`, `get` and `close`. So far it keeps the data in memory only, so a store that is closed and opened again is empty. |
-| `e2e/` | Rust crate `pli-e2e`, the end-to-end tests. So far it holds a smoke test of the engine and a put-and-get test of the portable store. |
+| `e2e/` | Rust crate `pli-e2e`, the end-to-end tests. So far it holds a smoke test of the engine, a test of the bucket and a put-and-get test of the portable store. |
 | `cpp/` | C++ system used for the PLI+ and LDI experiments: `PLIDB` (`Put`/`Get`), the in-memory IB+-Tree, the on-disk IB-Tree, and the I/O handler (`Queries/`, `Threads/`, `Buffer/`). `tests/PLIPlus_test.cc` is the experiment driver. |
 | `python/pli/` | Python 2 prototype of the same structures: `IBTree`, `IBPlusTree` (including the interval tuning in `reShape`), `PLI`, an `LSMTree` baseline and a `BloomFilter`. |
 | `python/experiments/` | Evaluation and data-preparation scripts that drive `python/pli` against PostgreSQL. |

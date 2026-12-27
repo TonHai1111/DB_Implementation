@@ -3,10 +3,10 @@
 These are the rules for the Rust code in this repository. Every change follows
 them, whether a person or an agent writes it.
 
-Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with one
-module, `interval`, the `local` crate with a `Store` that keeps its data in
-memory, and the `e2e` crate with a smoke test of the engine and a put-and-get
-test of the store.
+Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with two
+modules, `interval` and `bucket`, the `local` crate with a `Store` that keeps
+its data in memory, and the `e2e` crate with a smoke test of the engine, a
+test of the bucket and a put-and-get test of the store.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -37,7 +37,7 @@ One repository, one Cargo workspace at the root.
 ```
 Cargo.toml     the workspace file: lists the member crates, nothing else
 Cargo.lock     exact dependency versions, shared by all crates, committed
-engine/        crate pli-engine: key intervals now; buckets, IB-Tree,
+engine/        crate pli-engine: key intervals and buckets now; IB-Tree,
                IB+-Tree and file format (later)
 local/         crate pli-local: the portable store, in memory now; on
                disk (later)
@@ -82,10 +82,11 @@ engine/
   src/
     lib.rs         declares the modules and the public API; little logic
     interval.rs    one module per concept, one file per module
-    bucket.rs      (later)
+    bucket.rs      Bucket: entries in arrival order, up to a capacity
     ib_tree.rs     (later)
   tests/
     interval.rs    integration tests, one file per behaviour
+    bucket.rs      the bucket through the public API
     put_get.rs     (later)
     data/          small test inputs (later)
   benches/         performance measurements (later)
@@ -115,6 +116,7 @@ e2e/
   Cargo.toml
   tests/
     smoke.rs           end-to-end tests, one file per behaviour
+    bucket.rs          the bucket as a store will use it: fill, range, lookup
     store_put_get.rs   the portable store: put keys, get them back
 ```
 
