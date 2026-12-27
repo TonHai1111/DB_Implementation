@@ -1,0 +1,8 @@
+[package]
+name = "pli-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Buckets, IB-Tree, IB+-Tree and file format of the PLI key-value stores"
+publish = false
+
+[dependencies]
