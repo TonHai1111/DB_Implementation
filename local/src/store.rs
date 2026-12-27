@@ -500,15 +500,23 @@ fn bucket_file_name(id: BucketId) -> String {
 }
 
 /// Whether `name` is a temporary name this store uses: the temporary name
-/// of the store list, or the name of a bucket file, `bucket-` and decimal
-/// digits, with the temporary suffix at its end.
+/// of the store list, or a name [`bucket_file_name`] gives, with the
+/// temporary suffix at its end. A name with too few digits, with a zero
+/// more than the padding needs, or with a number too large for an
+/// identifier is not one: this store never writes it.
 fn is_temporary_name(name: &str) -> bool {
     if name == store_list::TEMPORARY_FILE_NAME {
         return true;
     }
     name.strip_prefix(BUCKET_FILE_PREFIX)
         .and_then(|rest| rest.strip_suffix(BUCKET_FILE_TEMPORARY_SUFFIX))
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .is_some_and(|id| {
+            name == format!(
+                "{}{BUCKET_FILE_TEMPORARY_SUFFIX}",
+                bucket_file_name(BucketId(id))
+            )
+        })
 }
 
 /// Removes the temporary files a write that did not finish left in
@@ -1994,6 +2002,12 @@ mod tests {
             "bucket-000001",
             "bucket-.tmp",
             "bucket-00000x.tmp",
+            "bucket-1.tmp",
+            "bucket-00001.tmp",
+            "bucket-0000001.tmp",
+            "bucket-0123456789.tmp",
+            "bucket-+00001.tmp",
+            "bucket-99999999999999999999999.tmp",
             "bucket-000001.tmp.tmp",
             "bucket-000001.tmp2",
             "other-000001.tmp",
@@ -2013,12 +2027,23 @@ mod tests {
         for name in ["store-list.tmp", "bucket-000002.tmp", "bucket-000003.tmp"] {
             fs::write(folder.path().join(name), b"half").expect("a leftover");
         }
-        fs::write(folder.path().join("notes.tmp"), b"mine").expect("write a file");
+        // Names close to the temporary names, which this store never uses.
+        let not_ours = [
+            "notes.tmp",
+            "bucket-1.tmp",
+            "bucket-0000001.tmp",
+            "bucket-99999999999999999999999.tmp",
+        ];
+        for name in not_ours {
+            fs::write(folder.path().join(name), b"mine").expect("write a file");
+        }
         fs::create_dir(folder.path().join("bucket-000009.tmp")).expect("create a folder");
 
         let store = open(&folder);
         let mut expected = before;
-        expected.push(("notes.tmp".to_string(), b"mine".to_vec()));
+        for name in not_ours {
+            expected.push((name.to_string(), b"mine".to_vec()));
+        }
         expected.sort();
         let mut names: Vec<String> = expected.iter().map(|(name, _)| name.clone()).collect();
         names.push("bucket-000009.tmp".to_string());
