@@ -3,8 +3,19 @@
 These are the rules for the Rust code in this repository. Every change follows
 them, whether a person or an agent writes it.
 
-Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with one
-module, `interval`, and the `e2e` crate with one smoke test of the engine.
+Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with four
+modules, `interval`, `bucket`, `bucket_file` and `interval_index`, the `local`
+crate with a `Store` that has several open buckets, each owning a part of the
+key space, writes full buckets to disk, scans a key range, counts the bucket
+files it reads and keeps its data across a clean close, its `Options` and its
+store list, and
+the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
+of the bucket file, a test of the range index, a put-and-get test of the store,
+a test of the store writing full buckets to disk, a test of keys that are
+put again, a test of scans of a key range, a test of reopening a closed
+store, a small run of the performance program and a test of the several open
+buckets, and the `bench` crate
+with the performance program `pli-bench`.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -35,19 +46,23 @@ One repository, one Cargo workspace at the root.
 ```
 Cargo.toml     the workspace file: lists the member crates, nothing else
 Cargo.lock     exact dependency versions, shared by all crates, committed
-engine/        crate pli-engine: key intervals now; buckets, IB-Tree,
-               IB+-Tree and file format (later)
-local/         crate pli-local: the portable store          (later)
+engine/        crate pli-engine: key intervals, buckets, the bucket file
+               and the range index, an IB-Tree, now; IB+-Tree (later)
+local/         crate pli-local: the portable store: several open buckets
+               with their own key ranges, full buckets go to disk, a key
+               range is scanned, and a closed store is opened again with
+               its data
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
-bench/         crate pli-bench: the performance program     (later)
+bench/         crate pli-bench: the performance program, a library
+               with one run and a program that prints its table
 docs/          the roadmap and this file
 .github/       the CI workflow (workflows/ci.yml)
 cpp/ python/ simulation/ data/ results/    the papers' research code
 ```
 
 - A crate is added only by the issue that first needs it. The workspace has
-  two members so far, `engine/` and `e2e/`.
+  four members so far, `engine/`, `local/`, `bench/` and `e2e/`.
 - The research code is reference material. Rust work does not change anything
   under `cpp/`, `python/`, `simulation/`, `data/` or `results/`.
 - `/target/` (Cargo's build output) is never committed.
@@ -58,16 +73,26 @@ cpp/ python/ simulation/ data/ results/    the papers' research code
 pli-local  ─┐
             ├─>  pli-engine
 pli-cloud  ─┘
+pli-bench  ──>  pli-local, and pli-cloud (later)
 pli-e2e    ──>  all of the above
 ```
 
-So far `pli-e2e` uses `pli-engine` only, the one crate there is.
+So far `pli-e2e` uses `pli-engine`, `pli-local` and `pli-bench`, the three
+crates there are. `pli-local` uses `pli-engine` for its buckets, bucket files
+and range index. `pli-bench` uses `pli-local` only.
+Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
+all four so far. No crate has any other dependency from
+outside the workspace; the CRC-32 of the bucket file is written in
+`pli-engine` itself, and `pli-local` uses that same function, `crc32`, for
+its store list.
 
 - `pli-engine` uses no other crate of this workspace, and has no network code.
 - `pli-local` and `pli-cloud` use `pli-engine` through its public functions
   only. The engine never uses them.
 - Nothing uses `pli-e2e`.
-- `pli-bench` uses the stores the way a user would. Nothing uses it.
+- `pli-bench` uses the stores the way a user would, through their public
+  functions only. Nothing uses it except `pli-e2e`, which runs it at a small
+  size. Its random numbers come from a small generator written in the crate.
 
 ## Inside one crate
 
@@ -77,10 +102,19 @@ engine/
   src/
     lib.rs         declares the modules and the public API; little logic
     interval.rs    one module per concept, one file per module
-    bucket.rs      (later)
-    ib_tree.rs     (later)
+    bucket.rs      Bucket: entries in arrival order, up to a capacity
+    bucket_file.rs write a Bucket to a file and read it back; the file
+                   format is described at the top of the file; crc32, the
+                   checksum of the files, is public
+    interval_index.rs  IntervalIndex and BucketId: which buckets can hold
+                   keys in a range; inside it is the IB-Tree, an
+                   interval B-tree in memory, with its nodes and the
+                   constant NODE_CAPACITY in this same file
   tests/
     interval.rs    integration tests, one file per behaviour
+    bucket.rs      the bucket through the public API
+    bucket_file.rs the bucket file through the public API
+    interval_index.rs  the range index through the public API
     put_get.rs     (later)
     data/          small test inputs (later)
   benches/         performance measurements (later)
@@ -90,13 +124,114 @@ engine/
   sitting, it becomes a folder (`ib_tree/mod.rs` plus parts).
 - Only what another crate needs is marked `pub`. Everything else stays private.
 
+The `local` crate has the same shape:
+
+```
+local/
+  Cargo.toml
+  src/
+    lib.rs         declares the modules and the public API; exports
+                   Interval from pli-engine, so a user of the store needs
+                   only this crate
+    store.rs       Store: open, open_with, put, get, scan, counts, close;
+                   several open buckets in memory, each owning a part of
+                   the key space, and a key goes to the one that owns it;
+                   full buckets as files in the folder, found through the
+                   range index; the range a full bucket owned is split at
+                   the median of its keys, up to a limit of open buckets;
+                   a key put again returns its newest value; scan returns
+                   the entries of a key range, sorted by key, one per key;
+                   Counts: the bucket files read by get and by scan, and
+                   the bucket files on disk; close writes the open buckets
+                   and the store list, and open loads the list of a closed
+                   store
+    store_list.rs  the store list, the file `store-list` in the folder:
+                   every bucket file with its id and key range, the owned
+                   ranges of the open buckets, the next bucket id and the
+                   next sequence number; the file format, version 2, is
+                   described at the top of the file, and version 1, with
+                   no owned ranges, is still read; StoreListError
+    options.rs     Options: the bucket capacity and the highest number of
+                   open buckets
+    error.rs       Error, the error type of every Store function
+  tests/
+    store.rs       integration test of the public API
+    store_flush.rs full buckets become files, and the keys are still found
+    store_update.rs  a key put again: the newest value comes back, wherever
+                   the old and the new one are
+    store_scan.rs  scan a key range: sorted, one entry per key with its
+                   newest value, from memory and from bucket files
+    store_reopen.rs  a closed store is opened again with its data; a
+                   folder with bucket files and no list, a damaged list
+                   and a missing bucket file are refused
+    store_routing.rs  several open buckets: a key goes to the bucket that
+                   owns it, before and after a reopen; one open bucket
+                   fills as before; the counts of bucket files read
+```
+
+The `bench` crate is a library and a program. The library has one public
+function, `run`, and the types it takes and returns:
+
+```
+bench/
+  Cargo.toml
+  src/
+    lib.rs         declares the modules and the public API
+    main.rs        the program pli-bench: reads the configuration from the
+                   command line, calls run and prints the report
+    config.rs      Config, the configuration of one run, and Pattern, the
+                   three load patterns: sequential, random, drifting
+    keys.rs        the keys of each pattern for a seed, each key once
+    rng.rs         the generator of the random numbers (SplitMix64)
+    workload.rs    run: open a store on a folder, put the keys, close,
+                   reopen, run the lookups, run the scans, close, and
+                   count the files and the bytes in the folder and the
+                   bucket files a lookup and a scan read, on average
+    report.rs      Report: the exact counts and the timings of a run, and
+                   the table it is printed as
+    error.rs       Error, the error type of run
+  tests/
+    run.rs         integration test of the public API: a run, its counts
+                   and its table
+```
+
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
 
 ```
 e2e/
   Cargo.toml
   tests/
-    smoke.rs       end-to-end tests, one file per behaviour
+    smoke.rs           end-to-end tests, one file per behaviour
+    bucket.rs          the bucket as a store will use it: fill, range, lookup
+    bucket_file.rs     the bucket file: write, read back, refuse a damaged file
+    interval_index.rs  the range index: a few hundred bucket ranges, and
+                       100,000 of them from a fixed seed, searches checked
+                       against a direct comparison of every range
+    store_put_get.rs   the portable store: put keys, get them back
+    store_flush.rs     the portable store with a small bucket capacity:
+                       10,000 keys, bucket files in the folder, every key
+                       found
+    store_update.rs    the portable store with keys put again and again: old
+                       and new values in memory and on disk in every
+                       combination, every key checked against a plain map
+    store_scan.rs      the portable store with a small bucket capacity and
+                       keys put again: scans of many ranges, each compared
+                       with the same range of a sorted map
+    store_reopen.rs    the portable store across a clean close: write,
+                       close, reopen, read everything back with get and
+                       scan; write more, overwrite, close, reopen again;
+                       a damaged list is refused
+    bench_small.rs     the performance program at a small size: one run of
+                       each load pattern, its exact counts checked against
+                       values worked out in the test, the bucket files
+                       with a model of the open buckets; no timing is
+                       checked
+    store_routing.rs   the portable store with several open buckets:
+                       100,000 evenly spread random keys, scans of a
+                       hundredth of the key range; with 16 open buckets a
+                       scan reads at most a quarter of the bucket files,
+                       with 1 at least nine tenths; results checked
+                       against a sorted map, also after a reopen
 ```
 
 ## The three kinds of test
@@ -147,9 +282,15 @@ job check    cargo fmt --all -- --check
 job e2e      cargo test -p pli-e2e
 ```
 
+The performance program is run by hand, in a release build. `README.md` says
+how to read its table:
+
+```
+cargo run --release -p pli-bench -- --help
+```
+
 ## Not settled yet
 
-- The crate names `pli-local` and `pli-cloud` are proposed. They can still
-  change before the first issue uses them. `pli-engine` and `pli-e2e` are in
-  use.
+- The crate name `pli-cloud` is proposed. It can still change before the
+  first issue uses it. `pli-engine`, `pli-local`, `pli-bench` and `pli-e2e` are in use.
 - Where benchmarks against the research code live, and how they are run.

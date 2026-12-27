@@ -16,6 +16,21 @@ impl Interval {
         Some(Interval { low, high })
     }
 
+    /// The smallest key of the interval.
+    pub fn low(&self) -> u64 {
+        self.low
+    }
+
+    /// The largest key of the interval.
+    pub fn high(&self) -> u64 {
+        self.high
+    }
+
+    /// True when `key` is in the interval.
+    pub fn contains(&self, key: u64) -> bool {
+        self.low <= key && key <= self.high
+    }
+
     /// True when the two intervals share at least one key.
     pub fn overlaps(&self, other: &Interval) -> bool {
         self.low <= other.high && other.low <= self.high
@@ -33,6 +48,24 @@ mod tests {
     #[test]
     fn new_rejects_low_above_high() {
         assert_eq!(Interval::new(5, 4), None);
+    }
+
+    #[test]
+    fn low_and_high_give_the_two_ends() {
+        let range = interval(3, 9);
+        assert_eq!(range.low(), 3);
+        assert_eq!(range.high(), 9);
+    }
+
+    #[test]
+    fn contains_the_keys_from_low_to_high_and_no_others() {
+        let range = interval(10, 20);
+        assert!(range.contains(10));
+        assert!(range.contains(15));
+        assert!(range.contains(20));
+        assert!(!range.contains(9));
+        assert!(!range.contains(21));
+        assert!(interval(0, u64::MAX).contains(u64::MAX));
     }
 
     #[test]
