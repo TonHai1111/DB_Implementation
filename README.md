@@ -22,9 +22,9 @@ repository (`/*.pdf` and `papers/` are ignored).
 | Folder | Contents |
 | --- | --- |
 | `engine/` | Rust crate `pli-engine`, the storage engine of the key-value stores in the roadmap. So far it holds the key `Interval` type and the `Bucket`, where entries wait in memory in arrival order, up to a capacity, before they are written to disk, and the bucket file: `write_bucket_file` writes a bucket to a file once, and `read_bucket_file` reads it back or refuses a file that is damaged. The file has a marker, a format version, the entries and a CRC-32 checksum; the function `crc32` is public, so the stores use the same checksum for their own files. It also holds the `IntervalIndex`, which records the key interval of each bucket under its `BucketId` and lists the buckets whose interval overlaps a given one, in ascending order of id. Inside it is a plain list for now; the IB-Tree replaces it later. |
-| `local/` | Rust crate `pli-local`, the portable key-value store: `Store` with `open`, `open_with`, `put`, `get`, `scan` and `close`, its `Error`, and `Options` with `bucket_capacity`, the number of entries a bucket holds (1000 by default). Every entry gets the next sequence number and goes into an open bucket in memory. A full bucket is written into the store's folder as one bucket file named by its bucket id (`bucket-000001`, `bucket-000002`, ...), and its key range goes into an `IntervalIndex`. `get` looks in the open bucket and in the bucket files the index names for the key, and returns the value with the highest sequence number, so a key that is put again returns its newest value, wherever the old and the new one are. `scan` takes an `Interval` of keys, both ends included, and returns the entries whose keys are in it as pairs of key and value, sorted by key, one per key with its newest value; it reads the open bucket and the bucket files the index names for the range, and a range with no keys gives an empty list. The crate exports `Interval` from `pli-engine`, so a user of the store needs only `pli-local`. An old value stays on disk until buckets are merged in a later milestone. `close` writes the open bucket as a bucket file, if it holds entries, and then the file `store-list`: a marker, a format version, the next bucket id, the next sequence number, every bucket file with its id and key range, and a CRC-32 checksum, all numbers of fixed size and little-endian; the format is described at the top of `local/src/store_list.rs`. `open` on a folder with that list gives the closed store back: it builds the index from the list without reading a bucket file, and goes on with the bucket ids and sequence numbers where the store stopped. `open` on an empty or missing folder makes a new store. `open` returns an error and changes nothing in the folder when the folder holds bucket files but no list, when the list is damaged, cut short or of an unknown version (`StoreListError`), and when the list names a bucket file that is missing. Data is safe after `close` has returned; a store that is dropped, or whose program ends, without `close` loses what was written since it was opened. Crash recovery is a later milestone. |
+| `local/` | Rust crate `pli-local`, the portable key-value store: `Store` with `open`, `open_with`, `put`, `get`, `scan`, `counts` and `close`, its `Error`, and `Options` with `bucket_capacity`, the number of entries a bucket holds (1000 by default), and `max_open_buckets`, the highest number of open buckets (16 by default). The store has several open buckets in memory, and each owns a part of the key space: the owned ranges never overlap and together cover every key. A new store has one open bucket that owns every key, from `0` to `u64::MAX`. Every entry gets the next sequence number and goes into the open bucket that owns its key. A full bucket is written into the store's folder as one bucket file named by its bucket id (`bucket-000001`, `bucket-000002`, ...), and the range of the keys it really holds, not the range it owned, goes into an `IntervalIndex`. Then, while the store has fewer open buckets than `max_open_buckets`, the owned range is split in two at the median of the keys the bucket held, and two empty open buckets take the halves; the upper half starts at the median, the upper of the two middle keys when their number is even, or at the next key above it when the median is the lowest key, and a bucket whose keys were all equal is not split. At the limit the bucket starts empty again with the same range. So the bucket files get narrow key ranges, and a lookup reads few of them. With `max_open_buckets` set to 1 there is one open bucket and the buckets fill one after the other. `get` looks in the open bucket that owns the key and in the bucket files the index names for the key, and returns the value with the highest sequence number, so a key that is put again returns its newest value, wherever the old and the new one are. `scan` takes an `Interval` of keys, both ends included, and returns the entries whose keys are in it as pairs of key and value, sorted by key, one per key with its newest value; it reads the open buckets and the bucket files the index names for the range, and a range with no keys gives an empty list. `counts` returns a `Counts` with counts since the store was opened: the bucket files read by `get`, the bucket files read by `scan`, and the bucket files on disk. The crate exports `Interval` from `pli-engine`, so a user of the store needs only `pli-local`. An old value stays on disk until buckets are merged in a later milestone. `close` writes every open bucket that holds entries as a bucket file, and then the file `store-list`: a marker, a format version, the next bucket id, the next sequence number, every bucket file with its id and key range, the owned range of every open bucket, and a CRC-32 checksum, all numbers of fixed size and little-endian; the format is described at the top of `local/src/store_list.rs`. `open` on a folder with that list gives the closed store back: it builds the index from the list without reading a bucket file, gives its open buckets the owned ranges in the list, so keys are routed as before, and goes on with the bucket ids and sequence numbers where the store stopped. The owned ranges of a closed store are kept also when there are more of them than `max_open_buckets` allows at the reopen; then none is split further. A list written before the store had several open buckets (format version 1) still opens, as one open bucket that owns every key. A `max_open_buckets` of 0 is an error, as a `bucket_capacity` of 0 is. `open` on an empty or missing folder makes a new store. `open` returns an error and changes nothing in the folder when the folder holds bucket files but no list, when the list is damaged, cut short or of an unknown version (`StoreListError`), and when the list names a bucket file that is missing. Data is safe after `close` has returned; a store that is dropped, or whose program ends, without `close` loses what was written since it was opened. Crash recovery is a later milestone. |
 | `bench/` | Rust crate `pli-bench`, the performance program: a library with one function, `run`, which runs a workload on the portable store from a `Config` and returns a `Report`, and the program `pli-bench`, which reads the configuration from the command line and prints the report as one table. See [The performance program](#the-performance-program-bench). |
-| `e2e/` | Rust crate `pli-e2e`, the end-to-end tests. So far it holds a smoke test of the engine, a test of the bucket, a test of the bucket file, a test of the range index, a put-and-get test of the portable store, a test of the store writing full buckets to disk, a test of keys that are put again, checked against a plain map, a test of scans of key ranges, each compared with the same range of a sorted map, and a test of reopening: write, close, reopen and read everything back, twice, and a damaged list is refused, and a small run of the performance program for each load pattern, whose exact counts are checked against values worked out in the test. |
+| `e2e/` | Rust crate `pli-e2e`, the end-to-end tests. So far it holds a smoke test of the engine, a test of the bucket, a test of the bucket file, a test of the range index, a put-and-get test of the portable store, a test of the store writing full buckets to disk, a test of keys that are put again, checked against a plain map, a test of scans of key ranges, each compared with the same range of a sorted map, and a test of reopening: write, close, reopen and read everything back, twice, and a damaged list is refused, and a small run of the performance program for each load pattern, whose exact counts are checked against values worked out in the test, the number of bucket files with a small model of the open buckets, and a test of the several open buckets: 100,000 evenly spread random keys, where a narrow scan reads at most a quarter of the bucket files with 16 open buckets and at least nine tenths of them with one. |
 | `cpp/` | C++ system used for the PLI+ and LDI experiments: `PLIDB` (`Put`/`Get`), the in-memory IB+-Tree, the on-disk IB-Tree, and the I/O handler (`Queries/`, `Threads/`, `Buffer/`). `tests/PLIPlus_test.cc` is the experiment driver. |
 | `python/pli/` | Python 2 prototype of the same structures: `IBTree`, `IBPlusTree` (including the interval tuning in `reShape`), `PLI`, an `LSMTree` baseline and a `BloomFilter`. |
 | `python/experiments/` | Evaluation and data-preparation scripts that drive `python/pli` against PostgreSQL. |
@@ -64,7 +64,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 `pli-bench` uses the portable store the way a user would and reports how it
 did. One run: open a store on a folder, put the keys, close, reopen, run the
-point lookups, run the scans, close. Run it in a release build, from the
+point lookups, run the scans, close. The store has the default number of open
+buckets, 16. Run it in a release build, from the
 repository root:
 
 ```bash
@@ -114,10 +115,12 @@ count       keys put                     20000
 count       lookups found                  200
 count       scan entries                 10000
 count       bucket files                    20
-count       bytes on disk               641000
-timing      puts per second            7615877
-timing      lookups per second            8095
-timing      average scan (us)            141.5
+count       bytes on disk               641264
+count       files per lookup             1.015
+count       files per scan               1.100
+timing      puts per second            7406357
+timing      lookups per second            8155
+timing      average scan (us)            146.6
 ```
 
 How to read it:
@@ -131,10 +134,20 @@ How to read it:
     lookup looks for a key that was put, so this equals `lookups`.
   - `scan entries`: the entries returned by all scans together: `scans`
     times `scan width`.
-  - `bucket files`: the bucket files in the folder after the run: `keys`
-    divided by `bucket capacity`, rounded up.
+  - `bucket files`: the bucket files in the folder after the run. A full
+    bucket is one file, and the close after the puts writes every open
+    bucket that holds entries, so there are at least `keys` divided by
+    `bucket capacity`, rounded up, and at most 16 more than `keys` divided
+    by `bucket capacity`, one for each open bucket. Keys in ascending order
+    fill one bucket after the other and give the lowest number.
   - `bytes on disk`: the bytes of all files in the folder after the run,
     the bucket files and the store list.
+  - `files per lookup`: the bucket files one lookup read, on average: the
+    files all lookups read, as the store counts them, divided by `lookups`.
+    This is the measure the papers use. The lowest it can be is 1, the
+    file that holds the key.
+  - `files per scan`: the bucket files one scan read, on average: the files
+    all scans read, divided by `scans`.
 - The `timing` rows depend on the machine and change from run to run. They
   are reported and never fail a test.
   - `puts per second`: the keys put, divided by the time of all puts and of

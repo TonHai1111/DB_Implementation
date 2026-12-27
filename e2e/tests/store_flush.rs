@@ -36,6 +36,8 @@ fn ten_thousand_keys_are_flushed_to_bucket_files_and_all_come_back() {
     let path = folder.path().join("store");
     let options = Options {
         bucket_capacity: BUCKET_CAPACITY,
+        // One open bucket: the buckets fill one after the other.
+        max_open_buckets: 1,
     };
     let mut store = Store::open_with(&path, options).expect("open the store");
 

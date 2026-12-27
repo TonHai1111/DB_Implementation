@@ -18,12 +18,15 @@ const BUCKET_FILE_PREFIX: &str = "bucket-";
 /// what it counted and how long it took.
 ///
 /// One run: open a store on the folder, put the keys, close, reopen, run
-/// the lookups, run the scans, close. The value of a key is the key itself,
+/// the lookups, run the scans, close. The store has the bucket capacity of
+/// the configuration and the default number of open buckets. The value of a key is the key itself,
 /// as eight bytes. Every lookup looks for a key that was put, chosen at
 /// random. Every scan covers `scan_width` of the keys that were put, from a
 /// key chosen at random up to the key that many places above it in key
 /// order, so it returns that many entries; with fewer keys than that it
-/// covers all of them.
+/// covers all of them. The bucket files the lookups and the scans read
+/// are counted by the store, and reported as an average for one lookup and
+/// for one scan.
 ///
 /// The folder must be missing or empty. It holds the closed store when the
 /// run is over. A bucket capacity of 0 is an error of the store.
@@ -39,6 +42,7 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
     }
     let options = Options {
         bucket_capacity: config.bucket_capacity,
+        ..Options::default()
     };
     let keys = keys(config.pattern, config.keys, config.seed);
 
@@ -66,6 +70,7 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
         }
     }
     let lookup_time = started.elapsed();
+    let files_read_by_lookups = store.counts().files_read_by_get;
 
     let mut sorted = keys.clone();
     sorted.sort_unstable();
@@ -80,6 +85,7 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
         scan_entries += store.scan(range)?.len() as u64;
     }
     let scan_time = started.elapsed();
+    let files_read_by_scans = store.counts().files_read_by_scan;
     store.close()?;
 
     let mut bucket_files = 0;
@@ -103,6 +109,8 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
         scan_entries,
         bucket_files,
         bytes_on_disk,
+        files_read_per_lookup: average(files_read_by_lookups, lookups),
+        files_read_per_scan: average(files_read_by_scans, scans),
         puts_per_second: per_second(keys.len(), put_time),
         lookups_per_second: per_second(lookups, lookup_time),
         average_scan_time: if scans == 0 {
@@ -116,6 +124,15 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
 /// The value that is put for `key`.
 fn value_of(key: u64) -> [u8; 8] {
     key.to_le_bytes()
+}
+
+/// The average of `total` over `count` things. 0 when there was nothing.
+fn average(total: u64, count: usize) -> f64 {
+    if count == 0 {
+        0.0
+    } else {
+        total as f64 / count as f64
+    }
 }
 
 /// How many of `count` things were done in one second, when all of them
@@ -159,9 +176,83 @@ mod tests {
             assert_eq!(report.keys_put, 250);
             assert_eq!(report.lookups_found, 40);
             assert_eq!(report.scan_entries, 6 * 9);
-            // 15 full buckets of 16 and one with the last 10 keys.
-            assert_eq!(report.bucket_files, 16);
+            // 250 keys in buckets of 16: at most 15 buckets get full, and
+            // the last close writes every open bucket that holds entries,
+            // at most 16 of them. No fewer than 16 files hold 250 keys.
+            assert_eq!(report.bucket_files, bucket_files_in(folder.path()));
+            assert!((16..=31).contains(&report.bucket_files), "{pattern}");
+            // Every key is in a file, and no lookup or scan reads more
+            // files than there are.
+            let files = report.bucket_files as f64;
+            assert!((1.0..=files).contains(&report.files_read_per_lookup));
+            assert!((1.0..=files).contains(&report.files_read_per_scan));
         }
+    }
+
+    /// The bucket files in the folder.
+    fn bucket_files_in(folder: &Path) -> u64 {
+        fs::read_dir(folder)
+            .expect("read the folder")
+            .map(|entry| entry.expect("an entry").file_name())
+            .filter(|name| name.to_string_lossy().starts_with(BUCKET_FILE_PREFIX))
+            .count() as u64
+    }
+
+    #[test]
+    fn ascending_keys_fill_one_bucket_after_the_other() {
+        // The keys of a full bucket are all below the keys that follow, so
+        // after every split the next keys all go to the upper half: 15 full
+        // buckets of 16 and one with the last 10 keys.
+        let folder = folder();
+        let report = run(&config(Pattern::Sequential), folder.path()).expect("run");
+        assert_eq!(report.bucket_files, 16);
+        // No two files hold keys in the same range, so a lookup reads the
+        // one file that holds its key.
+        assert_eq!(report.files_read_per_lookup, 1.0);
+        // A scan of 9 keys next to each other reads one file, or two when
+        // it crosses from one file to the next.
+        assert!((1.0..=2.0).contains(&report.files_read_per_scan));
+    }
+
+    #[test]
+    fn the_files_read_are_the_ones_the_store_counts() {
+        // The same lookups and scans again, on the store the run left.
+        let folder = folder();
+        let config = config(Pattern::Random);
+        let report = run(&config, folder.path()).expect("run");
+
+        let keys = keys(config.pattern, config.keys, config.seed);
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        let store = Store::open(folder.path()).expect("open the store of the run");
+        let mut rng = Rng::new(!config.seed);
+        for _ in 0..config.lookups {
+            let key = keys[rng.below(keys.len() as u64) as usize];
+            store.get(key).expect("get");
+        }
+        for _ in 0..config.scans {
+            let first = rng.below((sorted.len() - config.scan_width + 1) as u64) as usize;
+            let last = sorted[first + config.scan_width - 1];
+            let range = Interval::new(sorted[first], last).expect("the keys are sorted");
+            store.scan(range).expect("scan");
+        }
+        let counts = store.counts();
+        assert_eq!(
+            report.files_read_per_lookup,
+            counts.files_read_by_get as f64 / 40.0
+        );
+        assert_eq!(
+            report.files_read_per_scan,
+            counts.files_read_by_scan as f64 / 6.0
+        );
+        assert_eq!(report.bucket_files, counts.bucket_files);
+    }
+
+    #[test]
+    fn average_is_zero_when_there_was_nothing() {
+        assert_eq!(average(7, 0), 0.0);
+        assert_eq!(average(7, 2), 3.5);
+        assert_eq!(average(0, 2), 0.0);
     }
 
     #[test]
@@ -196,6 +287,9 @@ mod tests {
         assert_eq!(one.bytes_on_disk, two.bytes_on_disk);
         assert_eq!(one.scan_entries, two.scan_entries);
         assert_eq!(one.lookups_found, two.lookups_found);
+        assert_eq!(one.bucket_files, two.bucket_files);
+        assert_eq!(one.files_read_per_lookup, two.files_read_per_lookup);
+        assert_eq!(one.files_read_per_scan, two.files_read_per_scan);
     }
 
     #[test]
@@ -217,6 +311,8 @@ mod tests {
         assert_eq!(report.lookups_found, 0);
         assert_eq!(report.scan_entries, 0);
         assert_eq!(report.bucket_files, 0);
+        assert_eq!(report.files_read_per_lookup, 0.0);
+        assert_eq!(report.files_read_per_scan, 0.0);
         assert_eq!(report.lookups_per_second, 0.0);
         assert_eq!(report.average_scan_time, Duration::ZERO);
     }
@@ -231,6 +327,8 @@ mod tests {
         assert_eq!(report.lookups_found, 0);
         assert_eq!(report.scan_entries, 0);
         assert_eq!(report.bucket_files, 16);
+        assert_eq!(report.files_read_per_lookup, 0.0);
+        assert_eq!(report.files_read_per_scan, 0.0);
     }
 
     #[test]

@@ -26,6 +26,12 @@ pub struct Report {
     /// Count: the bytes of all files in the folder after the run, the bucket
     /// files and the store list.
     pub bytes_on_disk: u64,
+    /// Count: the bucket files one lookup read, on average: the files all
+    /// lookups read, as the store counted them, divided by the lookups.
+    pub files_read_per_lookup: f64,
+    /// Count: the bucket files one scan read, on average: the files all
+    /// scans read, as the store counted them, divided by the scans.
+    pub files_read_per_scan: f64,
 
     /// Timing: puts per second. The time is that of all puts and of the
     /// close after them, which writes the last bucket.
@@ -41,7 +47,7 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let config = &self.config;
         let microseconds = self.average_scan_time.as_secs_f64() * 1_000_000.0;
-        let rows: [(&str, String); 15] = [
+        let rows: [(&str, String); 17] = [
             ("pattern", config.pattern.to_string()),
             ("keys", config.keys.to_string()),
             ("seed", config.seed.to_string()),
@@ -54,6 +60,11 @@ impl fmt::Display for Report {
             ("scan entries", self.scan_entries.to_string()),
             ("bucket files", self.bucket_files.to_string()),
             ("bytes on disk", self.bytes_on_disk.to_string()),
+            (
+                "files per lookup",
+                format!("{:.3}", self.files_read_per_lookup),
+            ),
+            ("files per scan", format!("{:.3}", self.files_read_per_scan)),
             ("puts per second", format!("{:.0}", self.puts_per_second)),
             (
                 "lookups per second",
@@ -66,7 +77,7 @@ impl fmt::Display for Report {
         for (number, (measure, value)) in rows.iter().enumerate() {
             let kind = match number {
                 0..=6 => "setting",
-                7..=11 => "count",
+                7..=13 => "count",
                 _ => "timing",
             };
             writeln!(f, "{kind:<10}  {measure:<18}  {value:>14}")?;
@@ -97,6 +108,8 @@ mod tests {
             scan_entries: 200,
             bucket_files: 16,
             bytes_on_disk: 32_808,
+            files_read_per_lookup: 1.25,
+            files_read_per_scan: 2.0,
             puts_per_second: 123_456.7,
             lookups_per_second: 2_345.2,
             average_scan_time: Duration::from_nanos(1_234_560),
@@ -116,6 +129,8 @@ count       lookups found                  200
 count       scan entries                   200
 count       bucket files                    16
 count       bytes on disk                32808
+count       files per lookup             1.250
+count       files per scan               2.000
 timing      puts per second             123457
 timing      lookups per second            2345
 timing      average scan (us)           1234.6

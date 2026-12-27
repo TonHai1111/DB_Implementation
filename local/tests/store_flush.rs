@@ -2,6 +2,15 @@
 
 use pli_local::{Error, Options, Store};
 
+/// The options of a store with this bucket capacity and one open bucket,
+/// which owns every key: the buckets fill one after the other.
+fn one_open_bucket(bucket_capacity: usize) -> Options {
+    Options {
+        bucket_capacity,
+        max_open_buckets: 1,
+    }
+}
+
 fn files_in(folder: &std::path::Path) -> usize {
     std::fs::read_dir(folder).expect("read the folder").count()
 }
@@ -14,7 +23,7 @@ fn the_default_bucket_capacity_is_1000() {
 #[test]
 fn full_buckets_become_files_and_every_key_is_still_found() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let options = Options { bucket_capacity: 4 };
+    let options = one_open_bucket(4);
     let mut store = Store::open_with(folder.path(), options)?;
 
     // Ten entries: two full buckets on disk, two entries in memory.

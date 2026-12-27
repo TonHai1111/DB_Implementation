@@ -5,13 +5,16 @@ them, whether a person or an agent writes it.
 
 Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with four
 modules, `interval`, `bucket`, `bucket_file` and `interval_index`, the `local`
-crate with a `Store` that writes full buckets to disk, scans a key range and
-keeps its data across a clean close, its `Options` and its store list, and
+crate with a `Store` that has several open buckets, each owning a part of the
+key space, writes full buckets to disk, scans a key range, counts the bucket
+files it reads and keeps its data across a clean close, its `Options` and its
+store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
 a test of the store writing full buckets to disk, a test of keys that are
 put again, a test of scans of a key range, a test of reopening a closed
-store and a small run of the performance program, and the `bench` crate
+store, a small run of the performance program and a test of the several open
+buckets, and the `bench` crate
 with the performance program `pli-bench`.
 Everything else is marked "(later)".
 
@@ -45,9 +48,10 @@ Cargo.toml     the workspace file: lists the member crates, nothing else
 Cargo.lock     exact dependency versions, shared by all crates, committed
 engine/        crate pli-engine: key intervals, buckets, the bucket file
                and a simple range index now; IB-Tree and IB+-Tree (later)
-local/         crate pli-local: the portable store: full buckets go to
-               disk, a key range is scanned, and a closed store is
-               opened again with its data
+local/         crate pli-local: the portable store: several open buckets
+               with their own key ranges, full buckets go to disk, a key
+               range is scanned, and a closed store is opened again with
+               its data
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
@@ -128,18 +132,26 @@ local/
     lib.rs         declares the modules and the public API; exports
                    Interval from pli-engine, so a user of the store needs
                    only this crate
-    store.rs       Store: open, open_with, put, get, scan, close; an open
-                   bucket in memory, full buckets as files in the folder,
-                   found through the range index; a key put again returns
-                   its newest value; scan returns the entries of a key
-                   range, sorted by key, one per key; close writes the
-                   open bucket and the store list, and open loads the
-                   list of a closed store
+    store.rs       Store: open, open_with, put, get, scan, counts, close;
+                   several open buckets in memory, each owning a part of
+                   the key space, and a key goes to the one that owns it;
+                   full buckets as files in the folder, found through the
+                   range index; the range a full bucket owned is split at
+                   the median of its keys, up to a limit of open buckets;
+                   a key put again returns its newest value; scan returns
+                   the entries of a key range, sorted by key, one per key;
+                   Counts: the bucket files read by get and by scan, and
+                   the bucket files on disk; close writes the open buckets
+                   and the store list, and open loads the list of a closed
+                   store
     store_list.rs  the store list, the file `store-list` in the folder:
-                   every bucket file with its id and key range, the next
-                   bucket id and the next sequence number; the file format
-                   is described at the top of the file; StoreListError
-    options.rs     Options: the bucket capacity
+                   every bucket file with its id and key range, the owned
+                   ranges of the open buckets, the next bucket id and the
+                   next sequence number; the file format, version 2, is
+                   described at the top of the file, and version 1, with
+                   no owned ranges, is still read; StoreListError
+    options.rs     Options: the bucket capacity and the highest number of
+                   open buckets
     error.rs       Error, the error type of every Store function
   tests/
     store.rs       integration test of the public API
@@ -151,6 +163,9 @@ local/
     store_reopen.rs  a closed store is opened again with its data; a
                    folder with bucket files and no list, a damaged list
                    and a missing bucket file are refused
+    store_routing.rs  several open buckets: a key goes to the bucket that
+                   owns it, before and after a reopen; one open bucket
+                   fills as before; the counts of bucket files read
 ```
 
 The `bench` crate is a library and a program. The library has one public
@@ -169,7 +184,8 @@ bench/
     rng.rs         the generator of the random numbers (SplitMix64)
     workload.rs    run: open a store on a folder, put the keys, close,
                    reopen, run the lookups, run the scans, close, and
-                   count the files and the bytes in the folder
+                   count the files and the bytes in the folder and the
+                   bucket files a lookup and a scan read, on average
     report.rs      Report: the exact counts and the timings of a run, and
                    the table it is printed as
     error.rs       Error, the error type of run
@@ -205,7 +221,15 @@ e2e/
                        a damaged list is refused
     bench_small.rs     the performance program at a small size: one run of
                        each load pattern, its exact counts checked against
-                       values worked out in the test; no timing is checked
+                       values worked out in the test, the bucket files
+                       with a model of the open buckets; no timing is
+                       checked
+    store_routing.rs   the portable store with several open buckets:
+                       100,000 evenly spread random keys, scans of a
+                       hundredth of the key range; with 16 open buckets a
+                       scan reads at most a quarter of the bucket files,
+                       with 1 at least nine tenths; results checked
+                       against a sorted map, also after a reopen
 ```
 
 ## The three kinds of test

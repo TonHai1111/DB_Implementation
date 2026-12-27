@@ -6,6 +6,15 @@ use std::path::Path;
 
 use pli_local::{Error, Interval, Options, Store, StoreListError};
 
+/// The options of a store with this bucket capacity and one open bucket,
+/// which owns every key: the buckets fill one after the other.
+fn one_open_bucket(bucket_capacity: usize) -> Options {
+    Options {
+        bucket_capacity,
+        max_open_buckets: 1,
+    }
+}
+
 /// The name of the file `close` writes the list of the store's state to.
 const LIST: &str = "store-list";
 
@@ -28,7 +37,7 @@ fn contents(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 /// A closed store with a capacity of 2 that holds the keys 1, 2 and 3: two
 /// bucket files and the list.
 fn closed_store(folder: &Path) -> Result<(), Error> {
-    let mut store = Store::open_with(folder, Options { bucket_capacity: 2 })?;
+    let mut store = Store::open_with(folder, one_open_bucket(2))?;
     store.put(1, b"one")?;
     store.put(2, b"two")?;
     store.put(3, b"three")?;
@@ -50,7 +59,7 @@ fn refused(folder: &Path) -> Error {
 #[test]
 fn a_closed_store_gives_its_data_back_when_it_is_opened_again() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let options = Options { bucket_capacity: 4 };
+    let options = one_open_bucket(4);
 
     // Ten entries: two full buckets, and two entries in the open bucket.
     let mut store = Store::open_with(folder.path(), options)?;
@@ -95,13 +104,13 @@ fn a_store_that_is_dropped_without_close_loses_what_it_wrote_since_open() -> Res
     closed_store(folder.path())?;
 
     // Three more entries, two of them in a bucket file, and no close.
-    let mut store = Store::open_with(folder.path(), Options { bucket_capacity: 2 })?;
+    let mut store = Store::open_with(folder.path(), one_open_bucket(2))?;
     store.put(1, b"lost")?;
     store.put(7, b"lost")?;
     store.put(8, b"lost")?;
     drop(store);
 
-    let mut store = Store::open_with(folder.path(), Options { bucket_capacity: 2 })?;
+    let mut store = Store::open_with(folder.path(), one_open_bucket(2))?;
     let expected = [
         (1u64, b"one".to_vec()),
         (2, b"two".to_vec()),
@@ -171,13 +180,13 @@ fn open_refuses_a_list_with_an_unknown_version() -> Result<(), Error> {
     let list = folder.path().join(LIST);
     let mut bytes = fs::read(&list).expect("read the list");
     // The version is the four bytes after the marker of eight bytes.
-    bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
     fs::write(&list, &bytes).expect("write the list");
 
     let error = refused(folder.path());
     assert!(matches!(
         error,
-        Error::StoreList(StoreListError::UnknownVersion(2))
+        Error::StoreList(StoreListError::UnknownVersion(3))
     ));
     Ok(())
 }
