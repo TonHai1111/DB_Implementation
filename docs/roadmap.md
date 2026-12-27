@@ -16,6 +16,17 @@ sort-merge phase of an LSM tree.
 The work starts from `main`. The reorganized layout was merged into `main` on
 2026-12-26 (pull request #2) as the starting point, before it was built or run.
 
+## Decisions (2026-12-26)
+
+- **Language: Rust.** The two key-value stores are written in Rust. Hai's
+  reasons: Rust is new to him and he wants to learn it on a real project, and
+  his C++ dates from a long time ago. So the stores are new code. The C++ and
+  Python in this repository stay as the papers' research code and as the
+  reference for the design.
+- **Workflow tool: Sandcastle.** The mini-factory is built with Sandcastle
+  (`@ai-hero/sandcastle`), which runs coding agents in isolated containers,
+  working through a backlog of issues on branches.
+
 ## How the work will be done
 
 Not in one go. Changes go through a guarded workflow kept in its own repository
@@ -27,6 +38,8 @@ That needs a working build and a first test suite here, because the workflow
 can only check what the project can check.
 
 ## What the current code already gives us
+
+With Rust chosen, this is a design reference, not code to extend.
 
 - `cpp/src/PLIDB.h` is already shaped like a key-value store: `Put(key, value)`
   and `Get(interval, ...)`, with integer, double, float and string keys.
@@ -60,6 +73,8 @@ version built on top of the local one.**
   cloud/    the distributed layer, depends on engine/
   ```
 
+  In Rust this is one Cargo workspace with a crate for each.
+
 - Splitting into two repositories later is cheap and keeps history. Merging two
   diverged repositories back is not. So start with one, and split only when the
   two versions need separate releases or separate owners.
@@ -72,9 +87,9 @@ the engine is not forked.
 
 - Is the store built in this repository next to the paper code, or does the
   paper code stay frozen here and the store start in a new repository?
-- Language: keep C++, or something else?
-- What "portable" must cover: which devices and operating systems. The current
-  C++ is Linux only.
+- What "portable" must cover: which devices and operating systems.
+- Whether building and testing the existing C++ is still the first job, now
+  that the stores are written in Rust.
 - Store features the research code does not have: delete and update, crash
   recovery, concurrent writers.
 - Design of the distributed version: partitioning, replication, consistency.
