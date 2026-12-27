@@ -1,0 +1,5 @@
+# Written by Sandcastle while the factory runs. Not part of the project.
+.env
+locks/
+logs/
+worktrees/
