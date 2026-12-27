@@ -3,8 +3,8 @@
 These are the rules for the Rust code in this repository. Every change follows
 them, whether a person or an agent writes it.
 
-Agreed 2026-12-27. Nothing here is built yet; the first issue creates the
-workspace and the `engine` crate.
+Agreed 2026-12-27. Built so far: the workspace and the `engine` crate, with
+one module, `interval`. Everything else is marked "(later)".
 
 ## Keeping this page current
 
@@ -34,11 +34,13 @@ One repository, one Cargo workspace at the root.
 ```
 Cargo.toml     the workspace file: lists the member crates, nothing else
 Cargo.lock     exact dependency versions, shared by all crates, committed
-engine/        crate pli-engine: buckets, IB-Tree, IB+-Tree, file format
+engine/        crate pli-engine: key intervals now; buckets, IB-Tree,
+               IB+-Tree and file format (later)
 local/         crate pli-local: the portable store          (later)
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only          (later)
 docs/          the roadmap and this file
+.github/       the CI workflow (workflows/ci.yml)
 cpp/ python/ simulation/ data/ results/    the papers' research code
 ```
 
@@ -69,11 +71,13 @@ engine/
   Cargo.toml
   src/
     lib.rs         declares the modules and the public API; little logic
-    bucket.rs      one module per concept, one file per module
-    ib_tree.rs
+    interval.rs    one module per concept, one file per module
+    bucket.rs      (later)
+    ib_tree.rs     (later)
   tests/
-    put_get.rs     integration tests, one file per behaviour
-    data/          small test inputs
+    interval.rs    integration tests, one file per behaviour
+    put_get.rs     (later)
+    data/          small test inputs (later)
   benches/         performance measurements (later)
 ```
 
@@ -103,7 +107,9 @@ Rules for all of them:
 
 ## Commands
 
-The fast checks, run on every change by the factory and by CI (job `check`):
+The fast checks, run on every change by the factory and by CI (job `check`
+in `.github/workflows/ci.yml`, on every pull request and every push to
+`main`):
 
 ```
 cargo fmt --all -- --check
@@ -121,6 +127,6 @@ cargo test -p pli-e2e                        the end-to-end job
 
 ## Not settled yet
 
-- The crate names (`pli-engine`, `pli-local`, `pli-cloud`, `pli-e2e`) are
-  proposed. They can still change before the first issue uses them.
+- The crate names `pli-local`, `pli-cloud` and `pli-e2e` are proposed. They
+  can still change before the first issue uses them. `pli-engine` is in use.
 - Where benchmarks against the research code live, and how they are run.

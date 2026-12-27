@@ -21,6 +21,7 @@ repository (`/*.pdf` and `papers/` are ignored).
 
 | Folder | Contents |
 | --- | --- |
+| `engine/` | Rust crate `pli-engine`, the storage engine of the key-value stores in the roadmap. So far it holds the key `Interval` type. |
 | `cpp/` | C++ system used for the PLI+ and LDI experiments: `PLIDB` (`Put`/`Get`), the in-memory IB+-Tree, the on-disk IB-Tree, and the I/O handler (`Queries/`, `Threads/`, `Buffer/`). `tests/PLIPlus_test.cc` is the experiment driver. |
 | `python/pli/` | Python 2 prototype of the same structures: `IBTree`, `IBPlusTree` (including the interval tuning in `reShape`), `PLI`, an `LSMTree` baseline and a `BloomFilter`. |
 | `python/experiments/` | Evaluation and data-preparation scripts that drive `python/pli` against PostgreSQL. |
@@ -28,6 +29,28 @@ repository (`/*.pdf` and `papers/` are ignored).
 | `data/` | Small index metadata and bucket files used by the experiments. See `data/README.md` for the datasets that are not stored here. |
 | `results/` | Raw output of the IB-Tree and IB+-Tree experiments. |
 | `docs/` | [`roadmap.md`](docs/roadmap.md): the plan for a portable and a distributed key-value store built on this code. [`code-layout.md`](docs/code-layout.md): where the Rust source and tests go. |
+
+## Rust (`engine/`)
+
+The repository root is a Cargo workspace with one crate, `pli-engine`, in
+`engine/`. It needs a stable Rust toolchain with `rustfmt` and `clippy`
+(install with [rustup](https://rustup.rs)). Run these from the repository
+root:
+
+```bash
+cargo build --workspace     # build
+cargo test --workspace      # unit and integration tests
+```
+
+Every change must also pass the format and lint checks, which CI runs along
+with the tests:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+[`docs/code-layout.md`](docs/code-layout.md) says where source and tests go.
 
 ## C++ (`cpp/`)
 
