@@ -127,7 +127,9 @@ engine/
                    record as LogContents, with whether the file ended
                    with a damaged or half-written part and how many of
                    its bytes are good; LogError; the writer cuts a
-                   damaged end off when it opens a log; the file format,
+                   damaged end off when it opens a log, and cuts off
+                   what a failed write left, or else refuses every
+                   later list of records; the file format,
                    version 1, in which every record has its length and a
                    CRC-32 checksum, is described at the top of the file;
                    the store does not use the log yet

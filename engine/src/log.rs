@@ -13,6 +13,15 @@
 //! cuts such a file back to its good length, so new records follow the last
 //! complete one.
 //!
+//! A write to the file can fail after a part of its bytes are in the file:
+//! when the disk is full, for example. [`LogWriter::append`] then returns
+//! the error and cuts the file back to the end of the last list it added,
+//! so nothing of the failed list stays and a later list follows the last
+//! complete record. When the file cannot be cut back either, the writer
+//! refuses every later list with an error, because a record behind the
+//! half-written one would never be read back. The log must then be opened
+//! again, which cuts the half-written part off.
+//!
 //! # The file format, version 1
 //!
 //! Every number has a fixed size and is in little-endian byte order.
@@ -177,6 +186,19 @@ pub fn read_log(path: impl AsRef<Path>) -> Result<LogContents, LogError> {
 #[derive(Debug)]
 pub struct LogWriter {
     file: File,
+    /// How many bytes of the file are good: the header and every list
+    /// added without an error. The next list is written here.
+    good_len: u64,
+    /// Whether a write failed and the file could not be cut back to
+    /// `good_len`. Nothing is added after that.
+    broken: bool,
+    /// Makes the next write fail after this many of its bytes are in the
+    /// file, like a disk that gets full.
+    #[cfg(test)]
+    fail_next_write_after: Option<usize>,
+    /// Makes cutting the file back after a failed write fail too.
+    #[cfg(test)]
+    fail_cut_back: bool,
 }
 
 impl LogWriter {
@@ -200,13 +222,23 @@ impl LogWriter {
             file.set_len(contents.good_len)?;
         }
         file.seek(SeekFrom::Start(contents.good_len))?;
-        if contents.good_len == 0 {
+        let mut good_len = contents.good_len;
+        if good_len == 0 {
             let mut header = Vec::with_capacity(HEADER_LEN);
             header.extend_from_slice(&MARKER);
             header.extend_from_slice(&VERSION.to_le_bytes());
             file.write_all(&header)?;
+            good_len = HEADER_LEN as u64;
         }
-        Ok(LogWriter { file })
+        Ok(LogWriter {
+            file,
+            good_len,
+            broken: false,
+            #[cfg(test)]
+            fail_next_write_after: None,
+            #[cfg(test)]
+            fail_cut_back: false,
+        })
     }
 
     /// Adds `records` to the end of the log, in order, with one write to the
@@ -215,12 +247,55 @@ impl LogWriter {
     /// The records are not forced to disk: that is [`LogWriter::sync`].
     /// A value of 4 GiB or more does not fit a record and is an error, and
     /// then nothing is written.
+    ///
+    /// When the write to the file fails, the error is returned and the file
+    /// is cut back to where it ended before, so nothing of `records` stays
+    /// in the log and the next list follows the last complete record. When
+    /// the file cannot be cut back either, this and every later call
+    /// returns an error and writes nothing, until the log is opened again.
     pub fn append(&mut self, records: &[LogRecord]) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other(
+                "an earlier write to the log failed and could not be cut off: \
+                 open the log again",
+            ));
+        }
         let mut bytes = Vec::new();
         for record in records {
             encode(record, &mut bytes)?;
         }
-        self.file.write_all(&bytes)
+        match self.write(&bytes) {
+            Ok(()) => {
+                self.good_len += bytes.len() as u64;
+                Ok(())
+            }
+            Err(error) => {
+                self.broken = self.cut_back().is_err();
+                Err(error)
+            }
+        }
+    }
+
+    /// Cuts the file back to its good length after a failed write, and
+    /// moves to its end.
+    fn cut_back(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_cut_back {
+            return Err(io::Error::other("the test made the cut fail"));
+        }
+        self.file.set_len(self.good_len)?;
+        self.file.seek(SeekFrom::Start(self.good_len))?;
+        Ok(())
+    }
+
+    /// Writes `bytes` at the end of the file with one write.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(written) = self.fail_next_write_after.take() {
+            self.file.write_all(&bytes[..written.min(bytes.len())])?;
+            return Err(io::Error::other("the test made the write fail"));
+        }
+        self.file.write_all(bytes)
     }
 
     /// Forces everything added so far to disk.
@@ -678,6 +753,122 @@ mod tests {
             let file_len = fs::metadata(&path).expect("the log is there").len();
             assert_eq!(contents.good_len, file_len);
         }
+    }
+
+    #[test]
+    fn records_added_after_a_failed_write_follow_the_last_whole_one() {
+        let records = small_records();
+        let failed = [put(50, 6, b"this record is cut short"), delete(50, 7)];
+        let more = [put(100, 8, b"more"), delete(100, 9)];
+        let mut failed_bytes = Vec::new();
+        for record in &failed {
+            encode(record, &mut failed_bytes).expect("the record fits");
+        }
+
+        // The write fails with none, a part, one whole record and a part of
+        // the next, and all of its bytes in the file.
+        for written in [0, 1, 20, failed_bytes.len() - 3, failed_bytes.len()] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let path = folder.path().join("log");
+            let mut writer = LogWriter::open(&path).expect("the log is created");
+            writer.append(&records).expect("added");
+            let good = fs::read(&path).expect("the log is there");
+
+            writer.fail_next_write_after = Some(written);
+            writer
+                .append(&failed)
+                .expect_err("the write fails, so the append fails");
+            // None of the failed list stays, not even a whole record of it.
+            assert_eq!(fs::read(&path).expect("the log is there"), good);
+
+            writer.append(&more).expect("added after the failed write");
+            writer.sync().expect("forced to disk");
+
+            let mut expected = records.clone();
+            expected.extend_from_slice(&more);
+            let contents = read_log(&path).expect("the log is read");
+            assert_eq!(contents.records, expected, "{written} bytes written");
+            assert!(!contents.damaged_end);
+            let file_len = fs::metadata(&path).expect("the log is there").len();
+            assert_eq!(contents.good_len, file_len);
+
+            // Opening the log again cuts nothing off.
+            drop(writer);
+            LogWriter::open(&path).expect("the log is opened");
+            assert_eq!(read_log(&path).expect("read").records, expected);
+        }
+    }
+
+    #[test]
+    fn a_failed_write_after_a_reopen_and_a_damaged_end_is_cut_back() {
+        // The good length the writer keeps is right after every way to
+        // open a log: a new one, a whole one and one with a damaged end.
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("log");
+        let records = small_records();
+        let bytes = write_log(&path, &records);
+        let more = [put(100, 6, b"more")];
+
+        for (start, whole) in [
+            (bytes.clone(), 5),
+            (bytes[..bytes.len() - 3].to_vec(), 4),
+            (bytes[..5].to_vec(), 0),
+            (Vec::new(), 0),
+        ] {
+            fs::write(&path, &start).expect("the log is written");
+            let mut writer = LogWriter::open(&path).expect("the log is opened");
+            writer.fail_next_write_after = Some(10);
+            writer.append(&more).expect_err("the write fails");
+            writer.append(&more).expect("added after the failed write");
+
+            let mut expected = records[..whole].to_vec();
+            expected.extend_from_slice(&more);
+            let contents = read_log(&path).expect("the log is read");
+            assert_eq!(contents.records, expected);
+            assert!(!contents.damaged_end);
+        }
+    }
+
+    #[test]
+    fn a_writer_that_cannot_cut_a_failed_write_off_refuses_every_later_append() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("log");
+        let records = small_records();
+        let mut writer = LogWriter::open(&path).expect("the log is created");
+        writer.append(&records).expect("added");
+
+        writer.fail_next_write_after = Some(10);
+        writer.fail_cut_back = true;
+        writer
+            .append(&[put(50, 6, b"cut short")])
+            .expect_err("the write fails");
+        writer.fail_cut_back = false;
+        let half_written = fs::read(&path).expect("the log is there");
+
+        // Nothing is added behind the half-written record, not even an
+        // empty list is accepted, and the file is not changed.
+        for _ in 0..2 {
+            let error = writer
+                .append(&[put(100, 7, b"more")])
+                .expect_err("the writer is closed");
+            assert!(error.to_string().contains("open the log again"), "{error}");
+        }
+        writer.append(&[]).expect_err("the writer is closed");
+        assert_eq!(fs::read(&path).expect("the log is there"), half_written);
+
+        let contents = read_log(&path).expect("the log is read");
+        assert_eq!(contents.records, records);
+        assert!(contents.damaged_end);
+
+        // Opening the log again cuts the half-written record off.
+        drop(writer);
+        let mut writer = LogWriter::open(&path).expect("the log is opened");
+        writer.append(&[put(100, 7, b"more")]).expect("added");
+        let mut expected = records.clone();
+        expected.push(put(100, 7, b"more"));
+        let contents = read_log(&path).expect("the log is read");
+        assert_eq!(contents.records, expected);
+        assert!(!contents.damaged_end);
     }
 
     #[test]
