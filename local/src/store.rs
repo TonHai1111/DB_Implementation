@@ -21,17 +21,36 @@
 //! list: every bucket file with its key range, the owned ranges of the open
 //! buckets, the next bucket id and the next sequence number. Opening the
 //! folder again loads that list. Its format is described in `store_list.rs`.
+//!
+//! # The files in the folder, and their temporary names
+//!
+//! ```text
+//! real name        temporary name       what
+//! bucket-000001    bucket-000001.tmp    the bucket file of the bucket 1
+//! store-list       store-list.tmp       the list of the store's state
+//! ```
+//!
+//! The name of a bucket file is `bucket-` and the bucket id in decimal
+//! digits, at least six of them. Its temporary name is that name with
+//! `.tmp` at the end. Every file is written under its temporary name, in
+//! the store's folder, and renamed to its real name when it is complete, so
+//! a crash never leaves a half-written file under a real name. It can leave
+//! a file under a temporary name. [`Store::open`] removes the files with
+//! these temporary names, and no other file.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pli_engine::{read_bucket_file, write_bucket_file, Bucket, BucketId, Interval, IntervalIndex};
+use pli_engine::{
+    read_bucket_file, write_bucket_file, Bucket, BucketId, Interval, IntervalIndex,
+    BUCKET_FILE_TEMPORARY_SUFFIX,
+};
 
-use crate::store_list::{read_store_list, write_store_list, StoreList};
+use crate::store_list::{self, read_store_list, write_store_list, StoreList};
 use crate::{Error, Options};
 
 /// What the name of every bucket file starts with. The bucket id follows.
@@ -71,8 +90,12 @@ struct OpenBucket {
 /// # What is safe
 ///
 /// Data is safe after [`Store::close`] has returned: `close` writes the open
-/// buckets and the list of the store's state into the folder, and
-/// [`Store::open`] on that folder gives the same data back.
+/// buckets and the list of the store's state into the folder and forces
+/// them to disk, and [`Store::open`] on that folder gives the same data
+/// back.
+///
+/// No file of the store is ever half-written under its real name: every file
+/// is written under a temporary name and renamed when it is complete.
 ///
 /// Nothing else is safe yet. A store that is dropped, or whose program ends,
 /// without `close` loses everything that was written since it was opened,
@@ -96,6 +119,10 @@ pub struct Store {
     /// Every bucket file with its key range, in ascending order of id. This
     /// is what the store list is written from.
     buckets: Vec<(BucketId, Interval)>,
+    /// The number of bucket files the store had when it was opened. The
+    /// files in `buckets` after them were written since then, and `close`
+    /// forces those to disk.
+    buckets_at_open: usize,
     /// The sequence number of the last entry, a put or a delete. The first
     /// entry gets 1.
     last_sequence: u64,
@@ -116,6 +143,13 @@ impl Store {
     /// numbers go on where the store stopped. No bucket file is read for
     /// this. A list written before the store had several open buckets gives
     /// one open bucket that owns every key.
+    ///
+    /// Temporary files left in the folder by a write that did not finish are
+    /// removed: the file `store-list.tmp`, and every file named as a bucket
+    /// file with `.tmp` at the end, `bucket-000001.tmp` for example. No
+    /// other file is removed or changed. A temporary file is not a bucket
+    /// file, so a folder that holds nothing else of a store gets a new,
+    /// empty store.
     ///
     /// It is an error, and nothing in the folder is changed, when the folder
     /// holds bucket files but no list, when the list is damaged, cut short
@@ -146,7 +180,8 @@ impl Store {
             None => {
                 for entry in fs::read_dir(folder)? {
                     let name = entry?.file_name();
-                    if name.to_string_lossy().starts_with(BUCKET_FILE_PREFIX) {
+                    let name = name.to_string_lossy();
+                    if name.starts_with(BUCKET_FILE_PREFIX) && !is_temporary_name(&name) {
                         return Err(Error::MissingList);
                     }
                 }
@@ -166,6 +201,7 @@ impl Store {
             }
             index.insert(interval, id);
         }
+        remove_temporary_files(folder)?;
         Ok(Store {
             folder: folder.to_path_buf(),
             bucket_capacity: options.bucket_capacity,
@@ -180,6 +216,7 @@ impl Store {
                 .collect(),
             next_bucket_id: list.next_bucket_id,
             index,
+            buckets_at_open: list.buckets.len(),
             buckets: list.buckets,
             last_sequence: list.next_sequence - 1,
             files_read_by_get: AtomicU64::new(0),
@@ -308,18 +345,47 @@ impl Store {
     /// the owned ranges, in place of the list of an earlier close. When
     /// `close` has returned without an error, [`Store::open`] on the folder
     /// gives the data back, and routes keys as this store did.
+    ///
+    /// # What is forced to disk
+    ///
+    /// Before `close` returns it forces to disk, in this order:
+    ///
+    /// 1. every bucket file written since the store was opened, the ones
+    ///    written when a bucket was full and the ones `close` wrote itself;
+    /// 2. the list of the store's state, before it gets its real name;
+    /// 3. the folder itself, which is what makes the new names of the files
+    ///    last.
+    ///
+    /// The third step is left out on Windows: a folder cannot be forced to
+    /// disk there. On Linux and macOS it is done.
+    ///
+    /// When forcing fails, `close` returns the error, and the data is not
+    /// safe.
     pub fn close(mut self) -> Result<(), Error> {
         for at in 0..self.open.len() {
             self.write(at)?;
         }
+        for path in self.written_since_open() {
+            // Opened for writing: Windows forces a file to disk only then.
+            OpenOptions::new().write(true).open(path)?.sync_all()?;
+        }
         let list = StoreList {
-            buckets: self.buckets,
             open_ranges: self.open.iter().map(|open| open.range).collect(),
             next_bucket_id: self.next_bucket_id,
             next_sequence: self.last_sequence + 1,
+            buckets: self.buckets,
         };
         write_store_list(&self.folder, &list)?;
+        sync_folder(&self.folder)?;
         Ok(())
+    }
+
+    /// The paths of the bucket files written since the store was opened.
+    fn written_since_open(&self) -> Vec<PathBuf> {
+        self.buckets[self.buckets_at_open..]
+            .iter()
+            .map(|&(id, _)| self.bucket_path(id))
+            .collect()
     }
 
     /// Returns the counts of this store since it was opened: the bucket
@@ -431,6 +497,53 @@ fn split(range: Interval, bucket: &Bucket) -> Option<(Interval, Interval)> {
 /// The name of the file of the bucket `id`.
 fn bucket_file_name(id: BucketId) -> String {
     format!("{BUCKET_FILE_PREFIX}{:06}", id.0)
+}
+
+/// Whether `name` is a temporary name this store uses: the temporary name
+/// of the store list, or a name [`bucket_file_name`] gives, with the
+/// temporary suffix at its end. A name with too few digits, with a zero
+/// more than the padding needs, or with a number too large for an
+/// identifier is not one: this store never writes it.
+fn is_temporary_name(name: &str) -> bool {
+    if name == store_list::TEMPORARY_FILE_NAME {
+        return true;
+    }
+    name.strip_prefix(BUCKET_FILE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(BUCKET_FILE_TEMPORARY_SUFFIX))
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .is_some_and(|id| {
+            name == format!(
+                "{}{BUCKET_FILE_TEMPORARY_SUFFIX}",
+                bucket_file_name(BucketId(id))
+            )
+        })
+}
+
+/// Removes the temporary files a write that did not finish left in
+/// `folder`: the files with a temporary name this store uses. Nothing else
+/// is removed, and a folder with such a name is left alone.
+fn remove_temporary_files(folder: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let is_temporary = entry.file_name().to_str().is_some_and(is_temporary_name);
+        if is_temporary && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Forces `folder` itself to disk, so that the files created in it and
+/// renamed in it keep their names after a power loss.
+#[cfg(not(windows))]
+fn sync_folder(folder: &Path) -> io::Result<()> {
+    fs::File::open(folder)?.sync_all()
+}
+
+/// Does nothing: on Windows a folder cannot be forced to disk.
+#[cfg(windows)]
+fn sync_folder(_folder: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Adds the entries of `bucket` whose keys are in `range` to `newest`, a
@@ -1859,6 +1972,149 @@ mod tests {
         store.put(2, b"two again").expect("put");
         assert_eq!(store.last_sequence, 4);
         assert_eq!(store.get(2).expect("get"), Some(b"two again".to_vec()));
+    }
+
+    #[test]
+    fn a_bucket_file_is_written_under_its_real_name_and_no_temporary_name_stays() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 1);
+        store.put(1, b"one").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001"]);
+        store.put(2, b"two").expect("put");
+        store.close().expect("close");
+        assert_eq!(
+            files(&folder),
+            ["bucket-000001", "bucket-000002", store_list::FILE_NAME]
+        );
+    }
+
+    #[test]
+    fn only_the_temporary_names_of_this_store_are_temporary_names() {
+        for name in [
+            "store-list.tmp",
+            "bucket-000001.tmp",
+            "bucket-123456789.tmp",
+        ] {
+            assert!(is_temporary_name(name), "{name}");
+        }
+        for name in [
+            "store-list",
+            "bucket-000001",
+            "bucket-.tmp",
+            "bucket-00000x.tmp",
+            "bucket-1.tmp",
+            "bucket-00001.tmp",
+            "bucket-0000001.tmp",
+            "bucket-0123456789.tmp",
+            "bucket-+00001.tmp",
+            "bucket-99999999999999999999999.tmp",
+            "bucket-000001.tmp.tmp",
+            "bucket-000001.tmp2",
+            "other-000001.tmp",
+            "store-list.tmp.old",
+            "notes.tmp",
+            ".tmp",
+        ] {
+            assert!(!is_temporary_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn open_removes_leftover_temporary_files_and_nothing_else() {
+        let folder = folder();
+        closed_store(&folder);
+        let before = contents(&folder);
+        for name in ["store-list.tmp", "bucket-000002.tmp", "bucket-000003.tmp"] {
+            fs::write(folder.path().join(name), b"half").expect("a leftover");
+        }
+        // Names close to the temporary names, which this store never uses.
+        let not_ours = [
+            "notes.tmp",
+            "bucket-1.tmp",
+            "bucket-0000001.tmp",
+            "bucket-99999999999999999999999.tmp",
+        ];
+        for name in not_ours {
+            fs::write(folder.path().join(name), b"mine").expect("write a file");
+        }
+        fs::create_dir(folder.path().join("bucket-000009.tmp")).expect("create a folder");
+
+        let store = open(&folder);
+        let mut expected = before;
+        for name in not_ours {
+            expected.push((name.to_string(), b"mine".to_vec()));
+        }
+        expected.sort();
+        let mut names: Vec<String> = expected.iter().map(|(name, _)| name.clone()).collect();
+        names.push("bucket-000009.tmp".to_string());
+        names.sort();
+        assert_eq!(files(&folder), names);
+        fs::remove_dir(folder.path().join("bucket-000009.tmp")).expect("remove the folder");
+        assert_eq!(contents(&folder), expected);
+        assert_eq!(store.get(10).expect("get"), Some(b"v10".to_vec()));
+    }
+
+    #[test]
+    fn open_of_a_folder_with_leftover_temporary_files_only_gives_a_new_store() {
+        // A store that crashed while it wrote its first bucket file.
+        let folder = folder();
+        fs::write(folder.path().join("bucket-000001.tmp"), b"half").expect("a leftover");
+        let mut store = open_with_capacity(&folder, 1);
+        assert_eq!(files(&folder), [] as [&str; 0]);
+        store.put(1, b"one").expect("put");
+        assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
+    }
+
+    #[test]
+    fn open_that_fails_keeps_the_leftover_temporary_files() {
+        let folder = folder();
+        closed_store(&folder);
+        fs::write(folder.path().join("bucket-000002.tmp"), b"half").expect("a leftover");
+        fs::remove_file(folder.path().join(store_list::FILE_NAME)).expect("remove the list");
+        assert!(matches!(refused(&folder), Error::MissingList));
+    }
+
+    #[test]
+    fn a_leftover_temporary_file_does_not_stop_the_write_of_its_bucket_file() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 1);
+        // Left after the store was opened, so `open` did not remove it.
+        fs::write(folder.path().join("bucket-000001.tmp"), b"half").expect("a leftover");
+        fs::write(folder.path().join("store-list.tmp"), b"half").expect("a leftover");
+        store.put(1, b"one").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001", "store-list.tmp"]);
+        assert_eq!(entries_of(&folder, "bucket-000001"), [(1, 1)]);
+        store.close().expect("close");
+        assert_eq!(files(&folder), ["bucket-000001", store_list::FILE_NAME]);
+    }
+
+    #[test]
+    fn close_forces_the_bucket_files_written_since_open_and_no_older_one() {
+        // A file that is gone cannot be forced to disk, so `close` fails
+        // exactly when it forces a file that was removed.
+        let folder = folder();
+        closed_store(&folder);
+        let mut store = open_with_capacity(&folder, 1);
+        assert!(store.written_since_open().is_empty());
+        store.put(40, b"forty").expect("put");
+        store.put(50, b"fifty").expect("put");
+        assert_eq!(
+            store.written_since_open(),
+            [
+                folder.path().join("bucket-000003"),
+                folder.path().join("bucket-000004")
+            ]
+        );
+        // An older file is not touched by `close`.
+        fs::remove_file(folder.path().join("bucket-000001")).expect("remove a file");
+        store.close().expect("close");
+
+        let folder = self::folder();
+        closed_store(&folder);
+        let mut store = open_with_capacity(&folder, 1);
+        store.put(60, b"sixty").expect("put");
+        fs::remove_file(folder.path().join("bucket-000003")).expect("remove a file");
+        assert!(matches!(store.close(), Err(Error::Io(_))));
     }
 
     #[test]

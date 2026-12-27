@@ -7,14 +7,17 @@ Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with four
 modules, `interval`, `bucket`, `bucket_file` and `interval_index`, the `local`
 crate with a `Store` that has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
-counts the bucket files it reads and keeps its data across a clean close, its
+counts the bucket files it reads, keeps its data across a clean close, writes
+every file under a temporary name first and removes leftover temporary files
+when it is opened, its
 `Options` and its store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
 a test of the store writing full buckets to disk, a test of keys that are
 put again, a test of scans of a key range, a test of reopening a closed
 store, a small run of the performance program, a test of the several open
-buckets and a test of keys that are deleted, and the `bench` crate
+buckets, a test of keys that are deleted and a test of leftover temporary
+files, and the `bench` crate
 with the performance program `pli-bench`.
 Everything else is marked "(later)".
 
@@ -51,7 +54,8 @@ engine/        crate pli-engine: key intervals, buckets, the bucket file
 local/         crate pli-local: the portable store: several open buckets
                with their own key ranges, full buckets go to disk, a key
                is deleted, a key range is scanned, and a closed store is
-               opened again with its data
+               opened again with its data; files are written under a
+               temporary name and renamed when complete
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
@@ -108,7 +112,9 @@ engine/
                    format, version 2, in which every entry says whether
                    it is a put or a delete, is described at the top of
                    the file, and version 1, with puts only, is still
-                   read; crc32, the checksum of the files, is public
+                   read; crc32, the checksum of the files, is public;
+                   a file is written under a temporary name, its name
+                   with `.tmp` at the end, and renamed when complete
     interval_index.rs  IntervalIndex and BucketId: which buckets can hold
                    keys in a range; inside it is the IB-Tree, an
                    interval B-tree in memory, with its nodes and the
@@ -150,13 +156,20 @@ local/
                    Counts: the bucket files read by get and by scan, and
                    the bucket files on disk; close writes the open buckets
                    and the store list, and open loads the list of a closed
-                   store
+                   store; close forces the bucket files written since the
+                   open, the list and, except on Windows, the folder to
+                   disk; open removes leftover temporary files, the names
+                   `store-list.tmp` and `bucket-000001.tmp`, and no other
+                   file; the names of the files and their temporary names
+                   are listed at the top of the file
     store_list.rs  the store list, the file `store-list` in the folder:
                    every bucket file with its id and key range, the owned
                    ranges of the open buckets, the next bucket id and the
                    next sequence number; the file format, version 2, is
                    described at the top of the file, and version 1, with
-                   no owned ranges, is still read; StoreListError
+                   no owned ranges, is still read; StoreListError; the
+                   list is written as `store-list.tmp`, forced to disk,
+                   closed and renamed to `store-list`
     options.rs     Options: the bucket capacity and the highest number of
                    open buckets
     error.rs       Error, the error type of every Store function
@@ -175,6 +188,9 @@ local/
                    fills as before; the counts of bucket files read
     store_delete.rs  a deleted key is gone from get and scan, wherever its
                    entries are, and after a reopen; a put brings it back
+    store_leftovers.rs  a folder with leftover temporary files of a bucket
+                   file and of the list opens, the leftovers are gone and
+                   every other file is untouched
 ```
 
 The `bench` crate is a library and a program. The library has one public
@@ -244,6 +260,11 @@ e2e/
                        a few thousand puts, deletes and puts again from a
                        fixed seed, every get and several scans compared
                        with a plain map, also after a reopen
+    store_leftovers.rs the portable store with leftover temporary files:
+                       write, close, add temporary files that hold damaged
+                       bytes, reopen; the leftovers are gone, no other
+                       file is changed, and every key is read back with
+                       get and scan
 ```
 
 ## The three kinds of test

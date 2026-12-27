@@ -3,6 +3,16 @@
 //! A bucket file is written once and never changed. [`write_bucket_file`]
 //! refuses to write over a file that is already there.
 //!
+//! # The names
+//!
+//! The caller chooses the name of a bucket file. While the file is written
+//! it has a temporary name in the same folder: its name with `.tmp` at the
+//! end, so the file `bucket-000001` is written as `bucket-000001.tmp`. When
+//! the file is complete it is closed and renamed to its real name. A crash
+//! or a failure on the way can leave a file under the temporary name, and
+//! never a half-written file under the real name. A later write of the same
+//! file replaces what was left.
+//!
 //! The format has two versions. New files are written as version 2. A
 //! version 1 file is still read.
 //!
@@ -64,9 +74,9 @@
 //! has the number of its entries as its capacity, so it is full.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::Path;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::bucket::Bucket;
 
@@ -84,6 +94,10 @@ const KIND_PUT: u8 = 0;
 
 /// The kind of an entry that is a delete, in a version 2 file.
 const KIND_DELETE: u8 = 1;
+
+/// What follows the name of a bucket file in its temporary name: the file
+/// `bucket` is written as `bucket.tmp` and then renamed.
+pub const BUCKET_FILE_TEMPORARY_SUFFIX: &str = ".tmp";
 
 /// The bytes before the entries: marker, version and number of entries.
 const HEADER_LEN: usize = MARKER.len() + 4 + 8;
@@ -138,12 +152,43 @@ impl std::error::Error for BucketFileError {
 
 /// Writes the bucket to a new file at `path`.
 ///
-/// It fails when a file is already there, because a bucket file is never
+/// The file is written under its temporary name, the name with
+/// [`BUCKET_FILE_TEMPORARY_SUFFIX`] at its end, in the same folder. When it
+/// is complete it is closed and renamed to `path`. So `path` never names a
+/// half-written file, and a failure on the way leaves no file at `path`. A
+/// file left under the temporary name by an earlier write that did not
+/// finish is replaced.
+///
+/// It fails when a file is already at `path`, because a bucket file is never
 /// changed, and when the file cannot be written.
+///
+/// The file is not forced to disk. The caller does that when it needs it.
 pub fn write_bucket_file(path: impl AsRef<Path>, bucket: &Bucket) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(&encode(bucket))?;
-    file.flush()
+    let path = path.as_ref();
+    if path.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "a file with the name of the bucket file is already there",
+        ));
+    }
+    let temporary = temporary_path(path);
+    // The file is closed when `fs::write` returns, before it is renamed:
+    // Windows does not rename a file that is open.
+    let written = fs::write(&temporary, encode(bucket)).and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        // Nothing useful is under the temporary name now. Removing it is
+        // only tidying up, so an error of it does not hide the first one.
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// The temporary name of the bucket file at `path`: the same name with
+/// [`BUCKET_FILE_TEMPORARY_SUFFIX`] at its end, in the same folder.
+fn temporary_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(BUCKET_FILE_TEMPORARY_SUFFIX);
+    PathBuf::from(name)
 }
 
 /// Reads the bucket file at `path` and returns its bucket.
@@ -560,6 +605,69 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         let read = read_bucket_file(&path).expect("the file is read");
         assert_eq!(read.entries(), sample().entries());
+    }
+
+    /// The names of the files in the folder, sorted.
+    fn names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(folder)
+            .expect("read the folder")
+            .map(|entry| entry.expect("a folder entry").file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_temporary_path_is_the_name_with_the_suffix_in_the_same_folder() {
+        let path = Path::new("folder").join("bucket-000001");
+        assert_eq!(
+            temporary_path(&path),
+            Path::new("folder").join("bucket-000001.tmp")
+        );
+        assert_eq!(BUCKET_FILE_TEMPORARY_SUFFIX, ".tmp");
+    }
+
+    #[test]
+    fn after_a_write_the_folder_holds_the_real_name_and_no_temporary_name() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("bucket");
+        write_bucket_file(&path, &sample()).expect("the file is written");
+        assert_eq!(names(folder.path()), ["bucket"]);
+    }
+
+    #[test]
+    fn a_leftover_temporary_file_does_not_stop_a_later_write_of_the_same_file() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("bucket");
+        // Longer than the file, so bytes of it would stay if it were not
+        // replaced as a whole.
+        fs::write(folder.path().join("bucket.tmp"), vec![0xAB; 4096]).expect("a leftover");
+
+        write_bucket_file(&path, &sample()).expect("the file is written");
+        assert_eq!(names(folder.path()), ["bucket"]);
+        let read = read_bucket_file(&path).expect("the file is read");
+        assert_eq!(read.entries(), sample().entries());
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_no_file_under_the_real_name() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("bucket");
+        // A folder under the temporary name: the file cannot be written.
+        fs::create_dir(folder.path().join("bucket.tmp")).expect("create a folder");
+
+        write_bucket_file(&path, &sample()).expect_err("the write fails");
+        assert_eq!(names(folder.path()), ["bucket.tmp"]);
+    }
+
+    #[test]
+    fn a_refused_write_over_a_file_leaves_no_temporary_file() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("bucket");
+        write_bucket_file(&path, &sample()).expect("the file is written");
+        write_bucket_file(&path, &Bucket::new(1)).expect_err("the file is there");
+        assert_eq!(names(folder.path()), ["bucket"]);
     }
 
     #[test]

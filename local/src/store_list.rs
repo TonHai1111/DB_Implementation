@@ -57,13 +57,18 @@
 //! open bucket, and it is read as a list with one owned range that covers
 //! every key. Version 1 is read and never written.
 //!
-//! The list is written to `store-list.tmp` first, and that file is then
-//! renamed to `store-list`, so a list from an earlier close is replaced as a
-//! whole.
+//! # The names
+//!
+//! The list is the file `store-list`. It is written under the temporary name
+//! `store-list.tmp` first, in the same folder, and forced to disk. That file
+//! is then closed and renamed to `store-list`, so a list from an earlier
+//! close is replaced as a whole, and a crash never leaves a half-written
+//! list under the real name. A crash can leave a file `store-list.tmp`:
+//! [`Store::open`](crate::Store::open) removes it.
 
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::Path;
 
 use pli_engine::{crc32, BucketId, Interval};
@@ -72,7 +77,7 @@ use pli_engine::{crc32, BucketId, Interval};
 pub(crate) const FILE_NAME: &str = "store-list";
 
 /// The name the list is written under before it gets its own.
-const TEMPORARY_FILE_NAME: &str = "store-list.tmp";
+pub(crate) const TEMPORARY_FILE_NAME: &str = "store-list.tmp";
 
 /// The first bytes of every store list.
 const MARKER: [u8; 8] = *b"PLISTORE";
@@ -140,10 +145,22 @@ impl fmt::Display for StoreListError {
 
 impl std::error::Error for StoreListError {}
 
-/// Writes the list into `folder`, in place of the list that may be there.
+/// Writes the list into `folder`, in place of the list that may be there,
+/// and forces it to disk.
+///
+/// The list is written under its temporary name and forced to disk, the file
+/// is closed, and then it is renamed to its real name. The rename replaces
+/// the list of an earlier close as a whole, and a file left under the
+/// temporary name by a write that did not finish is replaced too. Forcing
+/// the folder to disk, which makes the rename safe, is left to the caller.
 pub(crate) fn write_store_list(folder: &Path, list: &StoreList) -> io::Result<()> {
     let temporary = folder.join(TEMPORARY_FILE_NAME);
-    fs::write(&temporary, encode(list))?;
+    let mut file = File::create(&temporary)?;
+    file.write_all(&encode(list))?;
+    file.sync_all()?;
+    // The file is closed before it is renamed: Windows does not rename a
+    // file that is open.
+    drop(file);
     fs::rename(temporary, folder.join(FILE_NAME))
 }
 
@@ -354,6 +371,23 @@ mod tests {
 
         let read = read_store_list(folder.path()).expect("read the list");
         assert_eq!(read, Some(list));
+        let names: Vec<_> = fs::read_dir(folder.path())
+            .expect("read the folder")
+            .map(|entry| entry.expect("a folder entry").file_name())
+            .collect();
+        assert_eq!(names, [FILE_NAME]);
+    }
+
+    #[test]
+    fn a_leftover_temporary_file_does_not_stop_a_later_write_of_the_list() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        // Longer than the list, so bytes of it would stay if it were not
+        // replaced as a whole.
+        fs::write(folder.path().join(TEMPORARY_FILE_NAME), vec![0xAB; 4096]).expect("a leftover");
+
+        write_store_list(folder.path(), &sample()).expect("write the list");
+        let read = read_store_list(folder.path()).expect("read the list");
+        assert_eq!(read, Some(sample()));
         let names: Vec<_> = fs::read_dir(folder.path())
             .expect("read the folder")
             .map(|entry| entry.expect("a folder entry").file_name())
