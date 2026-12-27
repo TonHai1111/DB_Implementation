@@ -5,12 +5,14 @@
   "checks": [
     "cargo fmt --all -- --check",
     "cargo clippy --workspace --all-targets -- -D warnings",
-    "cargo test --workspace"
+    "cargo test --workspace --exclude pli-e2e"
   ],
-  "e2e": [],
+  "e2e": [
+    "cargo test -p pli-e2e"
+  ],
   "merge": "factory",
   "ci": {
-    "endToEnd": [],
+    "endToEnd": ["e2e"],
     "deploy": []
   }
 }
