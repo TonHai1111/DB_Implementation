@@ -1,7 +1,8 @@
-# Roadmap: two key-value stores built on PLI
+# Roadmap: a key-value store and a columnar database built on PLI
 
-Status: plan only. Nothing in this document is built yet.
-Written 2026-12-26 from what Hai said that day.
+Status: the foundations are built (the Rust workspace, tests, CI and the
+factory's settings). The stores themselves are not built yet.
+Written 2026-12-26 from what Hai said that day, and extended on 2026-12-27.
 
 ## The plan
 
@@ -12,6 +13,11 @@ sort-merge phase of an LSM tree.
 
 1. **Portable (local) version.** A key-value store that runs on a single device.
 2. **Cloud (distributed) version.** A key-value store that runs across machines.
+
+Added by Hai on 2026-12-27: next to the key-value store, also a **columnar
+database**, in both versions, local and cloud. It uses the same ideas and the
+same engine. So there are four things to build: a key-value store and a
+columnar database, each portable and cloud.
 
 The work starts from `main`. The reorganized layout was merged into `main` on
 2026-12-26 (pull request #2) as the starting point, before it was built or run.
@@ -103,8 +109,8 @@ the engine is not forked.
 ## Milestones
 
 The order in which the stores are built is in [`milestones.md`](milestones.md):
-foundations (done), then three milestones for the portable store, then two for
-the cloud store. The first one is planned in detail in
+foundations (done), three milestones for the portable key-value store, one for
+the portable columnar database, then the cloud versions. The first one is planned in detail in
 [`milestone-1.md`](milestone-1.md).
 
 ## Open questions
@@ -116,5 +122,7 @@ Each is placed in a milestone, where it gets answered before the code.
 - Delete, crash recovery and concurrent readers (milestone 2). Updates are in
   milestone 1.
 - How LDI's interval tuning is ported into the engine (milestone 3).
+- What the columnar database covers: which column types and which queries,
+  and where it comes in the order (milestone 4 as proposed).
 - Design of the distributed version: partitioning, replication, consistency
-  (milestone 4).
+  (milestone 5).

@@ -1,14 +1,23 @@
 # Milestones: the big picture
 
-The [roadmap](roadmap.md) says what is being built and why: two key-value
-stores on the PLI ideas, a portable one and a cloud one. This page breaks that
-into milestones, in the order they are built. Each milestone ends with
-something a person can use and measure.
+The [roadmap](roadmap.md) says what is being built and why: a key-value store
+and a columnar database on the PLI ideas, each in a portable version and a
+cloud version. This page breaks that into milestones, in the order they are
+built. Each milestone ends with something a person can use and measure.
 
 Written 2026-12-27. Milestone 1 is planned in detail in
-[`milestone-1.md`](milestone-1.md). Milestones 2 to 5 are sketches: their
+[`milestone-1.md`](milestone-1.md). Milestones 2 to 7 are sketches: their
 content and order can still change, and each gets its own detailed page before
 its first issue is written.
+
+## The four things being built
+
+|                    | Portable (one device) | Cloud (many machines) |
+| ------------------ | --------------------- | --------------------- |
+| **Key-value store** | Milestones 1 to 3     | Milestones 5 and 6    |
+| **Columnar database** | Milestone 4         | Milestone 7           |
+
+All four share one engine: buckets, bucket files and the IB-Tree.
 
 ## At a glance
 
@@ -18,11 +27,19 @@ its first issue is written.
 | 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Planned |
 | 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Sketch |
 | 3 | Portable store, tuned | See it keep up with changing data, and compare it with an LSM tree as in the papers | Sketch |
-| 4 | Cloud store, one node | Talk to the store over the network | Sketch |
-| 5 | Cloud store, many nodes | Spread the data over several machines and lose one without losing data | Sketch |
+| 4 | Portable columnar database | Keep a table with typed columns on one device, and query it by a range on an indexed column | Sketch |
+| 5 | Cloud key-value store, one node | Talk to the store over the network | Sketch |
+| 6 | Cloud key-value store, many nodes | Spread the data over several machines and lose one without losing data | Sketch |
+| 7 | Cloud columnar database | Run the columnar database over several machines | Sketch |
 
-The portable store comes first because the cloud store is built on it: every
-node of the cloud store runs the same engine.
+The portable versions come first because the cloud versions are built on them:
+every node of a cloud store runs the same engine. The key-value store comes
+before the columnar database because it is the smaller of the two and proves
+the engine.
+
+The order of milestones 4 to 7 is a first proposal (Claude's). Hai added the
+columnar database to the plan on 2026-12-27 and has not yet said where it
+comes in the order.
 
 ## Milestone 0: foundations (done)
 
@@ -69,7 +86,23 @@ This is where the later papers come in.
 - **More key types** than `u64`: signed integers, floating point, strings.
 - **The index on disk**, for stores whose index does not fit in memory.
 
-## Milestone 4: cloud store, one node (sketch)
+## Milestone 4: portable columnar database (sketch)
+
+The PLI paper is about clustered indexes for databases, and the LDI paper is
+about column stores, so this is the papers' own setting.
+
+- **Tables with typed columns**, stored column by column, not row by row.
+- **A PLI index on a chosen column.** Rows are grouped into buckets by that
+  column's value, approximately sorted, so a query with a range on it reads
+  few buckets.
+- **Queries**: select some columns of the rows where the indexed column is in
+  a range, and simple sums and counts over them.
+- **The same engine** as the key-value store. What the engine must learn for
+  columns (several values per row, a column file format) is designed at the
+  start of this milestone.
+- **The performance program** gets a columnar workload.
+
+## Milestone 5: cloud key-value store, one node (sketch)
 
 - A server program that wraps the portable store and answers put, get and scan
   over the network.
@@ -78,12 +111,19 @@ This is where the later papers come in.
   code: how data is partitioned, how it is replicated, and what consistency a
   reader gets.
 
-## Milestone 5: cloud store, many nodes (sketch)
+## Milestone 6: cloud key-value store, many nodes (sketch)
 
 - Data partitioned over several nodes by key range.
 - Each partition kept on more than one node.
 - A node can fail and come back without losing data.
 - End-to-end tests that run several nodes and stop one.
+
+## Milestone 7: cloud columnar database (sketch)
+
+- The columnar database on the partitioning and replication built in
+  milestone 6.
+- A query that runs on several nodes and puts the answers together.
+- End-to-end tests with a table spread over several nodes.
 
 ## How a milestone is run
 
