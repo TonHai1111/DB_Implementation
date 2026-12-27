@@ -22,7 +22,8 @@ repository (`/*.pdf` and `papers/` are ignored).
 | Folder | Contents |
 | --- | --- |
 | `engine/` | Rust crate `pli-engine`, the storage engine of the key-value stores in the roadmap. So far it holds the key `Interval` type. |
-| `e2e/` | Rust crate `pli-e2e`, the end-to-end tests. So far it holds one smoke test of the engine. |
+| `local/` | Rust crate `pli-local`, the portable key-value store: `Store` with `open`, `put`, `get` and `close`. So far it keeps the data in memory only, so a store that is closed and opened again is empty. |
+| `e2e/` | Rust crate `pli-e2e`, the end-to-end tests. So far it holds a smoke test of the engine and a put-and-get test of the portable store. |
 | `cpp/` | C++ system used for the PLI+ and LDI experiments: `PLIDB` (`Put`/`Get`), the in-memory IB+-Tree, the on-disk IB-Tree, and the I/O handler (`Queries/`, `Threads/`, `Buffer/`). `tests/PLIPlus_test.cc` is the experiment driver. |
 | `python/pli/` | Python 2 prototype of the same structures: `IBTree`, `IBPlusTree` (including the interval tuning in `reShape`), `PLI`, an `LSMTree` baseline and a `BloomFilter`. |
 | `python/experiments/` | Evaluation and data-preparation scripts that drive `python/pli` against PostgreSQL. |
@@ -31,10 +32,11 @@ repository (`/*.pdf` and `papers/` are ignored).
 | `results/` | Raw output of the IB-Tree and IB+-Tree experiments. |
 | `docs/` | [`roadmap.md`](docs/roadmap.md): the plan for a key-value store and a columnar database built on this code, each in a portable and a cloud version. [`milestones.md`](docs/milestones.md): the milestones in order, and [`milestone-1.md`](docs/milestone-1.md): the first one in detail. [`code-layout.md`](docs/code-layout.md): where the Rust source and tests go. |
 
-## Rust (`engine/`, `e2e/`)
+## Rust (`engine/`, `local/`, `e2e/`)
 
-The repository root is a Cargo workspace with two crates: `pli-engine` in
-`engine/`, and `pli-e2e` in `e2e/`, which holds only the end-to-end tests. It
+The repository root is a Cargo workspace with three crates: `pli-engine` in
+`engine/`, `pli-local` in `local/`, and `pli-e2e` in `e2e/`, which holds only
+the end-to-end tests. It
 needs a stable Rust toolchain with `rustfmt` and `clippy`
 (install with [rustup](https://rustup.rs)). Run these from the repository
 root:

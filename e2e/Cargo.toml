@@ -7,3 +7,7 @@ publish = false
 
 [dependencies]
 pli-engine = { path = "../engine" }
+pli-local = { path = "../local" }
+
+[dev-dependencies]
+tempfile = "3"
