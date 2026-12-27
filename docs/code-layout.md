@@ -47,7 +47,7 @@ One repository, one Cargo workspace at the root.
 Cargo.toml     the workspace file: lists the member crates, nothing else
 Cargo.lock     exact dependency versions, shared by all crates, committed
 engine/        crate pli-engine: key intervals, buckets, the bucket file
-               and a simple range index now; IB-Tree and IB+-Tree (later)
+               and the range index, an IB-Tree, now; IB+-Tree (later)
 local/         crate pli-local: the portable store: several open buckets
                with their own key ranges, full buckets go to disk, a key
                range is scanned, and a closed store is opened again with
@@ -107,8 +107,9 @@ engine/
                    format is described at the top of the file; crc32, the
                    checksum of the files, is public
     interval_index.rs  IntervalIndex and BucketId: which buckets can hold
-                   keys in a range; a plain list inside for now
-    ib_tree.rs     (later)
+                   keys in a range; inside it is the IB-Tree, an
+                   interval B-tree in memory, with its nodes and the
+                   constant NODE_CAPACITY in this same file
   tests/
     interval.rs    integration tests, one file per behaviour
     bucket.rs      the bucket through the public API
@@ -203,8 +204,9 @@ e2e/
     smoke.rs           end-to-end tests, one file per behaviour
     bucket.rs          the bucket as a store will use it: fill, range, lookup
     bucket_file.rs     the bucket file: write, read back, refuse a damaged file
-    interval_index.rs  the range index: a few hundred bucket ranges, searches
-                       checked against a direct comparison of every range
+    interval_index.rs  the range index: a few hundred bucket ranges, and
+                       100,000 of them from a fixed seed, searches checked
+                       against a direct comparison of every range
     store_put_get.rs   the portable store: put keys, get them back
     store_flush.rs     the portable store with a small bucket capacity:
                        10,000 keys, bucket files in the folder, every key
