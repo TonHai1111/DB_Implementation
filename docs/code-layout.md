@@ -3,8 +3,9 @@
 These are the rules for the Rust code in this repository. Every change follows
 them, whether a person or an agent writes it.
 
-Agreed 2026-12-27. Built so far: the workspace and the `engine` crate, with
-one module, `interval`. Everything else is marked "(later)".
+Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with one
+module, `interval`, and the `e2e` crate with one smoke test of the engine.
+Everything else is marked "(later)".
 
 ## Keeping this page current
 
@@ -38,14 +39,14 @@ engine/        crate pli-engine: key intervals now; buckets, IB-Tree,
                IB+-Tree and file format (later)
 local/         crate pli-local: the portable store          (later)
 cloud/         crate pli-cloud: the distributed layer       (later)
-e2e/           crate pli-e2e: end-to-end tests only          (later)
+e2e/           crate pli-e2e: end-to-end tests only
 docs/          the roadmap and this file
 .github/       the CI workflow (workflows/ci.yml)
 cpp/ python/ simulation/ data/ results/    the papers' research code
 ```
 
-- A crate is added only by the issue that first needs it. Until then the
-  workspace has one member, `engine/`.
+- A crate is added only by the issue that first needs it. The workspace has
+  two members so far, `engine/` and `e2e/`.
 - The research code is reference material. Rust work does not change anything
   under `cpp/`, `python/`, `simulation/`, `data/` or `results/`.
 - `/target/` (Cargo's build output) is never committed.
@@ -58,6 +59,8 @@ pli-local  ─┐
 pli-cloud  ─┘
 pli-e2e    ──>  all of the above
 ```
+
+So far `pli-e2e` uses `pli-engine` only, the one crate there is.
 
 - `pli-engine` uses no other crate of this workspace, and has no network code.
 - `pli-local` and `pli-cloud` use `pli-engine` through its public functions
@@ -85,6 +88,15 @@ engine/
   sitting, it becomes a folder (`ib_tree/mod.rs` plus parts).
 - Only what another crate needs is marked `pub`. Everything else stays private.
 
+The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
+
+```
+e2e/
+  Cargo.toml
+  tests/
+    smoke.rs       end-to-end tests, one file per behaviour
+```
+
 ## The three kinds of test
 
 | Kind | Where it lives | What it may use | What it proves |
@@ -107,9 +119,8 @@ Rules for all of them:
 
 ## Commands
 
-The fast checks, run on every change by the factory and by CI (job `check`
-in `.github/workflows/ci.yml`, on every pull request and every push to
-`main`):
+The factory runs these on every change. They cover the whole workspace, the
+end-to-end tests included:
 
 ```
 cargo fmt --all -- --check
@@ -117,16 +128,20 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Once `e2e/` exists, the end-to-end tests run apart from the fast checks, in
-their own CI job named `e2e`:
+CI (`.github/workflows/ci.yml`) runs two jobs on every pull request and every
+push to `main`. The end-to-end tests run apart from the fast checks, in their
+own job:
 
 ```
-cargo test --workspace --exclude pli-e2e     the fast checks
-cargo test -p pli-e2e                        the end-to-end job
+job check    cargo fmt --all -- --check
+             cargo clippy --workspace --all-targets -- -D warnings
+             cargo test --workspace --exclude pli-e2e
+job e2e      cargo test -p pli-e2e
 ```
 
 ## Not settled yet
 
-- The crate names `pli-local`, `pli-cloud` and `pli-e2e` are proposed. They
-  can still change before the first issue uses them. `pli-engine` is in use.
+- The crate names `pli-local` and `pli-cloud` are proposed. They can still
+  change before the first issue uses them. `pli-engine` and `pli-e2e` are in
+  use.
 - Where benchmarks against the research code live, and how they are run.

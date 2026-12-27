@@ -22,6 +22,7 @@ repository (`/*.pdf` and `papers/` are ignored).
 | Folder | Contents |
 | --- | --- |
 | `engine/` | Rust crate `pli-engine`, the storage engine of the key-value stores in the roadmap. So far it holds the key `Interval` type. |
+| `e2e/` | Rust crate `pli-e2e`, the end-to-end tests. So far it holds one smoke test of the engine. |
 | `cpp/` | C++ system used for the PLI+ and LDI experiments: `PLIDB` (`Put`/`Get`), the in-memory IB+-Tree, the on-disk IB-Tree, and the I/O handler (`Queries/`, `Threads/`, `Buffer/`). `tests/PLIPlus_test.cc` is the experiment driver. |
 | `python/pli/` | Python 2 prototype of the same structures: `IBTree`, `IBPlusTree` (including the interval tuning in `reShape`), `PLI`, an `LSMTree` baseline and a `BloomFilter`. |
 | `python/experiments/` | Evaluation and data-preparation scripts that drive `python/pli` against PostgreSQL. |
@@ -30,20 +31,24 @@ repository (`/*.pdf` and `papers/` are ignored).
 | `results/` | Raw output of the IB-Tree and IB+-Tree experiments. |
 | `docs/` | [`roadmap.md`](docs/roadmap.md): the plan for a portable and a distributed key-value store built on this code. [`code-layout.md`](docs/code-layout.md): where the Rust source and tests go. |
 
-## Rust (`engine/`)
+## Rust (`engine/`, `e2e/`)
 
-The repository root is a Cargo workspace with one crate, `pli-engine`, in
-`engine/`. It needs a stable Rust toolchain with `rustfmt` and `clippy`
+The repository root is a Cargo workspace with two crates: `pli-engine` in
+`engine/`, and `pli-e2e` in `e2e/`, which holds only the end-to-end tests. It
+needs a stable Rust toolchain with `rustfmt` and `clippy`
 (install with [rustup](https://rustup.rs)). Run these from the repository
 root:
 
 ```bash
-cargo build --workspace     # build
-cargo test --workspace      # unit and integration tests
+cargo build --workspace                      # build
+cargo test --workspace --exclude pli-e2e     # unit and integration tests
+cargo test -p pli-e2e                        # end-to-end tests
+cargo test --workspace                       # all of the tests
 ```
 
-Every change must also pass the format and lint checks, which CI runs along
-with the tests:
+Every change must also pass the format and lint checks. CI runs them with the
+unit and integration tests in the job `check`, and runs the end-to-end tests
+in a job of their own, `e2e`:
 
 ```bash
 cargo fmt --all -- --check
