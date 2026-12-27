@@ -3,17 +3,32 @@
 use std::fmt;
 use std::io;
 
+use pli_engine::BucketFileError;
+
 /// The error of every `Store` function.
 #[derive(Debug)]
 pub enum Error {
     /// Reading or writing the store's folder failed.
     Io(io::Error),
+    /// A bucket file of the store could not be read back.
+    BucketFile(BucketFileError),
+    /// The folder already holds bucket files. Opening a store on its old
+    /// data is not supported yet.
+    ReopenNotSupported,
+    /// The options ask for buckets that hold no entry.
+    ZeroBucketCapacity,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(error) => write!(f, "the store's folder: {error}"),
+            Error::BucketFile(error) => write!(f, "a bucket file of the store: {error}"),
+            Error::ReopenNotSupported => write!(
+                f,
+                "the folder already holds bucket files: reopening a store is not supported yet"
+            ),
+            Error::ZeroBucketCapacity => write!(f, "the bucket capacity must be at least 1"),
         }
     }
 }
@@ -22,6 +37,8 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(error) => Some(error),
+            Error::BucketFile(error) => Some(error),
+            Error::ReopenNotSupported | Error::ZeroBucketCapacity => None,
         }
     }
 }
@@ -29,6 +46,12 @@ impl std::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Error {
         Error::Io(error)
+    }
+}
+
+impl From<BucketFileError> for Error {
+    fn from(error: BucketFileError) -> Error {
+        Error::BucketFile(error)
     }
 }
 
@@ -42,5 +65,30 @@ mod tests {
         let error = Error::from(io::Error::new(io::ErrorKind::NotFound, "no such folder"));
         assert!(error.to_string().contains("no such folder"));
         assert!(error.source().is_some());
+    }
+
+    #[test]
+    fn a_bucket_file_error_keeps_its_cause_and_names_it() {
+        let error = Error::from(BucketFileError::Truncated);
+        assert!(matches!(error, Error::BucketFile(_)));
+        assert!(error.to_string().contains("the bucket file is cut short"));
+        assert!(error.source().is_some());
+    }
+
+    #[test]
+    fn the_reopen_error_says_that_reopening_is_not_supported_yet() {
+        let error = Error::ReopenNotSupported;
+        assert!(error
+            .to_string()
+            .contains("reopening a store is not supported yet"));
+        assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn the_capacity_error_says_what_is_wrong() {
+        assert_eq!(
+            Error::ZeroBucketCapacity.to_string(),
+            "the bucket capacity must be at least 1"
+        );
     }
 }

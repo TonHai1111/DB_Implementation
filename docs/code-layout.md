@@ -5,9 +5,10 @@ them, whether a person or an agent writes it.
 
 Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with four
 modules, `interval`, `bucket`, `bucket_file` and `interval_index`, the `local`
-crate with a `Store` that keeps its data in memory, and the `e2e` crate with a
-smoke test of the engine, a test of the bucket, a test of the bucket file, a
-test of the range index and a put-and-get test of the store.
+crate with a `Store` that writes full buckets to disk and its `Options`, and
+the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
+of the bucket file, a test of the range index, a put-and-get test of the store
+and a test of the store writing full buckets to disk.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -40,8 +41,8 @@ Cargo.toml     the workspace file: lists the member crates, nothing else
 Cargo.lock     exact dependency versions, shared by all crates, committed
 engine/        crate pli-engine: key intervals, buckets, the bucket file
                and a simple range index now; IB-Tree and IB+-Tree (later)
-local/         crate pli-local: the portable store, in memory now; on
-               disk (later)
+local/         crate pli-local: the portable store: full buckets go to
+               disk now; scan and reopen (later)
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program     (later)
@@ -66,9 +67,9 @@ pli-e2e    ──>  all of the above
 ```
 
 So far `pli-e2e` uses `pli-engine` and `pli-local`, the two crates there are.
-`pli-local` does not use `pli-engine` yet: its store is still in memory. Each
-crate that writes files in its tests uses `tempfile` as a dev-dependency:
-`pli-engine` and `pli-e2e` so far. No crate has any other dependency from
+`pli-local` uses `pli-engine` for its buckets, bucket files and range index.
+Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
+all three so far. No crate has any other dependency from
 outside the workspace; the CRC-32 of the bucket file is written in
 `pli-engine` itself.
 
@@ -113,10 +114,14 @@ local/
   Cargo.toml
   src/
     lib.rs         declares the modules and the public API
-    store.rs       Store: open, put, get, close; in memory only for now
+    store.rs       Store: open, open_with, put, get, close; an open bucket
+                   in memory, full buckets as files in the folder, found
+                   through the range index; no reopen yet
+    options.rs     Options: the bucket capacity
     error.rs       Error, the error type of every Store function
   tests/
     store.rs       integration test of the public API
+    store_flush.rs full buckets become files, and the keys are still found
 ```
 
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
@@ -131,6 +136,9 @@ e2e/
     interval_index.rs  the range index: a few hundred bucket ranges, searches
                        checked against a direct comparison of every range
     store_put_get.rs   the portable store: put keys, get them back
+    store_flush.rs     the portable store with a small bucket capacity:
+                       10,000 keys, bucket files in the folder, every key
+                       found
 ```
 
 ## The three kinds of test
