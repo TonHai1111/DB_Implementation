@@ -51,7 +51,10 @@ cargo test --workspace                       # all of the tests
 
 Every change must also pass the format and lint checks. CI runs them with the
 unit and integration tests in the job `check`, and runs the end-to-end tests
-in a job of their own, `e2e`:
+in a job of their own, `e2e`. Both run on Linux. CI runs the lint check and
+all of the tests on macOS and Windows too, in the jobs `check-macos`,
+`check-windows`, `e2e-macos` and `e2e-windows`, so every pull request is
+tested on the three systems:
 
 ```bash
 cargo fmt --all -- --check

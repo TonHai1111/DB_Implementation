@@ -274,12 +274,12 @@ checks       cargo fmt --all -- --check
 e2e          cargo test -p pli-e2e
 ```
 
-CI (`.github/workflows/ci.yml`) runs three jobs on every pull request and
+CI (`.github/workflows/ci.yml`) runs seven jobs on every pull request and
 every push to `main`. The end-to-end tests run apart from the fast checks, in
 their own job. The factory knows that job by its name, `e2e`, and does not
 accept a pull request on which it did not run. The third job, `perf`, runs
 the performance program once for each load pattern, with the same size and
-seed every time:
+seed every time. These three jobs run on Linux (`ubuntu-latest`):
 
 ```
 job check    cargo fmt --all -- --check
@@ -291,6 +291,23 @@ job perf     cargo build --release -p pli-bench
                  --keys 100000 --seed 1 --bucket-capacity 1000
                  --lookups 1000 --scans 100 --scan-width 100
 ```
+
+The other four jobs run the tests on macOS (`macos-latest`) and on Windows
+(`windows-latest`), because the store is meant to be portable. They do not
+run `cargo fmt`; the job `check` does that. Each of the four has a time
+limit:
+
+```
+job check-macos      cargo clippy --workspace --all-targets -- -D warnings
+                     cargo test --workspace --exclude pli-e2e
+job check-windows    the same two commands
+job e2e-macos        cargo test -p pli-e2e
+job e2e-windows      the same command
+```
+
+Code and tests must be right on all three systems: paths are built with
+`Path::join`, nothing depends on the path separator or on line endings, and
+no test renames or removes a file that is still open.
 
 The job `perf` writes the three tables to its summary page and saves them
 with the run, as the file `perf-table.txt` in the artifact `perf-table`. It
