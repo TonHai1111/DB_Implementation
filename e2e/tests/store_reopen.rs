@@ -32,6 +32,8 @@ fn value_of(key: u64, round: u32) -> Vec<u8> {
 fn options() -> Options {
     Options {
         bucket_capacity: BUCKET_CAPACITY,
+        // One open bucket: the buckets fill one after the other.
+        max_open_buckets: 1,
     }
 }
 

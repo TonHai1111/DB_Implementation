@@ -24,6 +24,8 @@ pub enum Error {
     MissingBucketFile(String),
     /// The options ask for buckets that hold no entry.
     ZeroBucketCapacity,
+    /// The options ask for a store with no open bucket.
+    ZeroMaxOpenBuckets,
 }
 
 impl fmt::Display for Error {
@@ -41,6 +43,9 @@ impl fmt::Display for Error {
                 "the list of the store's state names the bucket file {name}, which is missing"
             ),
             Error::ZeroBucketCapacity => write!(f, "the bucket capacity must be at least 1"),
+            Error::ZeroMaxOpenBuckets => {
+                write!(f, "the number of open buckets must be at least 1")
+            }
         }
     }
 }
@@ -51,7 +56,10 @@ impl std::error::Error for Error {
             Error::Io(error) => Some(error),
             Error::BucketFile(error) => Some(error),
             Error::StoreList(error) => Some(error),
-            Error::MissingList | Error::MissingBucketFile(_) | Error::ZeroBucketCapacity => None,
+            Error::MissingList
+            | Error::MissingBucketFile(_)
+            | Error::ZeroBucketCapacity
+            | Error::ZeroMaxOpenBuckets => None,
         }
     }
 }
@@ -122,5 +130,15 @@ mod tests {
             Error::ZeroBucketCapacity.to_string(),
             "the bucket capacity must be at least 1"
         );
+    }
+
+    #[test]
+    fn the_open_buckets_error_says_what_is_wrong() {
+        let error = Error::ZeroMaxOpenBuckets;
+        assert_eq!(
+            error.to_string(),
+            "the number of open buckets must be at least 1"
+        );
+        assert!(error.source().is_none());
     }
 }
