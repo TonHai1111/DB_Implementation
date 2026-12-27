@@ -121,8 +121,8 @@ Each is placed in a milestone, where it gets answered before the code.
 
 - What "portable" must cover: which devices and operating systems
   (milestone 2).
-- Delete, crash recovery and concurrent readers (milestone 2). Updates are in
-  milestone 1.
+- Delete, crash recovery, and several threads reading and writing
+  (milestone 2). Updates are in milestone 1.
 - Which databases the store is compared with (milestone 3).
 - How LDI's interval tuning is ported into the engine (milestone 4).
 - What the columnar database covers: which column types and which queries,

@@ -68,7 +68,8 @@ Detail: [`milestone-1.md`](milestone-1.md).
 
 ## Milestone 2: portable store you can rely on (drafted)
 
-Detail: [`milestone-2.md`](milestone-2.md). Its choices are not agreed yet.
+Detail: [`milestone-2.md`](milestone-2.md). One of its five choices is decided;
+the others are not agreed yet.
 
 - **Delete.** Removing a key, and what a scan shows afterwards.
 - **Crash recovery.** A log of writes on disk, so a crash loses nothing that
@@ -77,7 +78,8 @@ Detail: [`milestone-2.md`](milestone-2.md). Its choices are not agreed yet.
   terminal. End-to-end tests then run the real program.
 - **Portable in fact.** CI on Linux, macOS and Windows, and a file format that
   is the same on all of them.
-- **Readers while writing.** One writer and several readers at once.
+- **Several threads at once.** Several threads read and write at the same
+  time. Writes are lined up and applied one at a time (Hai, 2026-12-27).
 
 ## Milestone 3: comparison with other databases (sketch)
 
