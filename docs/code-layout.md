@@ -3,8 +3,8 @@
 These are the rules for the Rust code in this repository. Every change follows
 them, whether a person or an agent writes it.
 
-Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with four
-modules, `interval`, `bucket`, `bucket_file` and `interval_index`, the `local`
+Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with five
+modules, `interval`, `bucket`, `bucket_file`, `interval_index` and `log`, the `local`
 crate with a `Store` that has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 counts the bucket files it reads, keeps its data across a clean close, writes
@@ -16,8 +16,8 @@ of the bucket file, a test of the range index, a put-and-get test of the store,
 a test of the store writing full buckets to disk, a test of keys that are
 put again, a test of scans of a key range, a test of reopening a closed
 store, a small run of the performance program, a test of the several open
-buckets, a test of keys that are deleted and a test of leftover temporary
-files, and the `bench` crate
+buckets, a test of keys that are deleted, a test of leftover temporary
+files and a test of the engine's log, and the `bench` crate
 with the performance program `pli-bench`.
 Everything else is marked "(later)".
 
@@ -49,8 +49,9 @@ One repository, one Cargo workspace at the root.
 ```
 Cargo.toml     the workspace file: lists the member crates, nothing else
 Cargo.lock     exact dependency versions, shared by all crates, committed
-engine/        crate pli-engine: key intervals, buckets, the bucket file
-               and the range index, an IB-Tree, now; IB+-Tree (later)
+engine/        crate pli-engine: key intervals, buckets, the bucket file,
+               the range index, an IB-Tree, and the log, now; IB+-Tree
+               (later)
 local/         crate pli-local: the portable store: several open buckets
                with their own key ranges, full buckets go to disk, a key
                is deleted, a key range is scanned, and a closed store is
@@ -87,8 +88,8 @@ and range index. `pli-bench` uses `pli-local` only.
 Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
 all four so far. No crate has any other dependency from
 outside the workspace; the CRC-32 of the bucket file is written in
-`pli-engine` itself, and `pli-local` uses that same function, `crc32`, for
-its store list.
+`pli-engine` itself, the log of `pli-engine` uses it for its records, and
+`pli-local` uses that same function, `crc32`, for its store list.
 
 - `pli-engine` uses no other crate of this workspace, and has no network code.
 - `pli-local` and `pli-cloud` use `pli-engine` through its public functions
@@ -119,11 +120,23 @@ engine/
                    keys in a range; inside it is the IB-Tree, an
                    interval B-tree in memory, with its nodes and the
                    constant NODE_CAPACITY in this same file
+    log.rs         the log: LogRecord, a put or a delete; LogWriter creates
+                   a log file or opens one to add to it, adds a list of
+                   records with one write, and forces the file to disk
+                   with its own function; read_log returns every complete
+                   record as LogContents, with whether the file ended
+                   with a damaged or half-written part and how many of
+                   its bytes are good; LogError; the writer cuts a
+                   damaged end off when it opens a log; the file format,
+                   version 1, in which every record has its length and a
+                   CRC-32 checksum, is described at the top of the file;
+                   the store does not use the log yet
   tests/
     interval.rs    integration tests, one file per behaviour
     bucket.rs      the bucket through the public API
     bucket_file.rs the bucket file through the public API
     interval_index.rs  the range index through the public API
+    log.rs         the log through the public API
     put_get.rs     (later)
     data/          small test inputs (later)
   benches/         performance measurements (later)
@@ -265,6 +278,10 @@ e2e/
                        bytes, reopen; the leftovers are gone, no other
                        file is changed, and every key is read back with
                        get and scan
+    log.rs             the log of the engine as a store will use it: add
+                       records in several writes, read them back, cut the
+                       file in the middle of the last record, read all but
+                       the last, add more and read everything
 ```
 
 ## The three kinds of test

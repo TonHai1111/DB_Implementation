@@ -4,6 +4,7 @@ mod bucket;
 mod bucket_file;
 mod interval;
 mod interval_index;
+mod log;
 
 pub use bucket::{Bucket, BucketFull, Entry};
 pub use bucket_file::{
@@ -11,3 +12,4 @@ pub use bucket_file::{
 };
 pub use interval::Interval;
 pub use interval_index::{BucketId, IntervalIndex};
+pub use log::{read_log, LogContents, LogError, LogRecord, LogWriter};
