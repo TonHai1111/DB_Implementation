@@ -109,8 +109,9 @@ the engine is not forked.
 ## Milestones
 
 The order in which the stores are built is in [`milestones.md`](milestones.md):
-foundations (done), three milestones for the portable key-value store, one for
-the portable columnar database, then the cloud versions. The first one is planned in detail in
+foundations (done), the portable key-value store in three milestones with a
+comparison against other databases between them, the portable columnar
+database, then the cloud versions. The first one is planned in detail in
 [`milestone-1.md`](milestone-1.md).
 
 ## Open questions
@@ -121,8 +122,9 @@ Each is placed in a milestone, where it gets answered before the code.
   (milestone 2).
 - Delete, crash recovery and concurrent readers (milestone 2). Updates are in
   milestone 1.
-- How LDI's interval tuning is ported into the engine (milestone 3).
+- Which databases the store is compared with (milestone 3).
+- How LDI's interval tuning is ported into the engine (milestone 4).
 - What the columnar database covers: which column types and which queries,
-  and where it comes in the order (milestone 4 as proposed).
+  and where it comes in the order (milestone 5 as proposed).
 - Design of the distributed version: partitioning, replication, consistency
-  (milestone 5).
+  (milestone 6).

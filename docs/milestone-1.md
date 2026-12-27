@@ -30,10 +30,10 @@ Claude recommended these and Hai accepted the plan with them on 2026-12-27.
 
 | Choice | Decision | Later |
 | ------ | -------- | ----- |
-| Key and value types | Keys are `u64`. Values are byte strings. | More key types in milestone 3. |
-| How bucket ranges start, with no history | One open bucket covers all keys. Each time an open bucket is flushed, its range is split at the median of the keys it held, until a fixed number of open buckets is reached. | The research code seeds ranges from a history file. Tuning as the data drifts (LDI) is milestone 3. |
+| Key and value types | Keys are `u64`. Values are byte strings. | More key types in milestone 4. |
+| How bucket ranges start, with no history | One open bucket covers all keys. Each time an open bucket is flushed, its range is split at the median of the keys it held, until a fixed number of open buckets is reached. | The research code seeds ranges from a history file. Tuning as the data drifts (LDI) is milestone 4. |
 | Crash safety | None yet. Data is safe after a clean `close`. A crash loses what was still in memory. | Crash recovery in milestone 2. |
-| What can fail a change in the performance test | Exact counts only: files read per query, files on disk, bytes on disk. Timings are reported, never a reason to fail. | An LSM baseline in milestone 3. |
+| What can fail a change in the performance test | Exact counts only: files read per query, files on disk, bytes on disk. Timings are reported, never a reason to fail. | The comparison with other databases is milestone 3. |
 
 Also for this milestone: one thread, no delete.
 
