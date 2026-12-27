@@ -1,8 +1,10 @@
 # Milestone 1: portable store, first working version
 
 Part of the [milestones](milestones.md). Agreed with Hai on 2026-12-27.
-State: the twelve issues were created on 2026-12-27, as issues #14 to #25,
-grouped under the GitHub milestone "Milestone 1: portable store, first working
+State on 2026-12-27: issues 1 to 11 are built and merged. Issue 12, the
+performance job in CI, is built and waits in pull request #37 for Hai to merge,
+because it changes the CI workflow. The twelve issues are #14 to #25 on GitHub,
+grouped under the milestone "Milestone 1: portable store, first working
 version". The text of each issue is the specification; the table below is the
 summary.
 
@@ -74,6 +76,42 @@ and the layout page kept current.
 - Issue 12 changes the CI workflow. The factory stops there, and Hai merges.
 - The run stops at the first issue that fails or ends as a draft.
 - New dependencies are kept few, and each is named in its issue.
+
+## How the run went
+
+The mini factory took the twelve issues one after another on 2026-12-27, in
+about two and a half hours. Every one passed the project's checks on the first
+try. Eleven were approved on the first review, and one (updates, #19) on the
+second, after the reviewer asked for changes. The factory merged issues 1 to
+11 itself, each after its checks, the agent review and both CI jobs had
+passed. No run failed or ended as a draft.
+
+## First numbers
+
+One run of `pli-bench` for each load pattern on `main` after issue 11, in the
+factory's container on a Mac: 200,000 keys, buckets of 1,000 entries, 16 open
+buckets, 1,000 lookups and 100 scans of 100 keys. The counts are exact. The
+timings are from single runs and are only a rough guide.
+
+| Load pattern | Bucket files | Files read per lookup | Files read per scan | Puts per second | Lookups per second | Average scan |
+| ------------ | ------------ | --------------------- | ------------------- | --------------- | ------------------ | ------------ |
+| Sequential | 200 | 1.00 | 1.12 | 7.9 million | 8,913 | 0.13 ms |
+| Random | 207 | 16.02 | 16.14 | 6.3 million | 559 | 1.84 ms |
+| Drifting | 200 | 1.00 | 1.14 | 7.9 million | 8,706 | 0.14 ms |
+
+What issue 10 changed, on random keys: with one open bucket every bucket file
+spans the whole key range, so a lookup read all 200 files (41 lookups per
+second, 24.9 ms per scan). With 16 open buckets it reads 16.
+
+What the numbers say for later milestones:
+
+- Random keys still cost 16 files per lookup, because the 16 key ranges stop
+  splitting once the limit of open buckets is reached. Narrower files need the
+  tuning of milestone 4.
+- A lookup reads a whole bucket file to find one key. Nothing inside a file
+  helps to find it.
+- Every lookup opens and reads its files again. Nothing is kept in memory
+  between lookups.
 
 ## When the milestone is done
 
