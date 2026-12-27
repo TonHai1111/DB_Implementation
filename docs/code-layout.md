@@ -263,6 +263,10 @@ The factory runs these on every change, in its container: first the fast
 checks, then the end-to-end tests. The commands are in
 `.sandcastle/factory.json`.
 
+The same file names the release of the mini factory this project runs on, as
+`factoryVersion`: 1.1.0. A newer release reaches this project only when that
+number is changed, in a pull request that a person merges.
+
 ```
 checks       cargo fmt --all -- --check
              cargo clippy --workspace --all-targets -- -D warnings
