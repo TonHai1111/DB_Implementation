@@ -270,20 +270,31 @@ checks       cargo fmt --all -- --check
 e2e          cargo test -p pli-e2e
 ```
 
-CI (`.github/workflows/ci.yml`) runs two jobs on every pull request and every
-push to `main`. The end-to-end tests run apart from the fast checks, in their
-own job. The factory knows that job by its name, `e2e`, and does not accept a
-pull request on which it did not run:
+CI (`.github/workflows/ci.yml`) runs three jobs on every pull request and
+every push to `main`. The end-to-end tests run apart from the fast checks, in
+their own job. The factory knows that job by its name, `e2e`, and does not
+accept a pull request on which it did not run. The third job, `perf`, runs
+the performance program once for each load pattern, with the same size and
+seed every time:
 
 ```
 job check    cargo fmt --all -- --check
              cargo clippy --workspace --all-targets -- -D warnings
              cargo test --workspace --exclude pli-e2e
 job e2e      cargo test -p pli-e2e
+job perf     cargo build --release -p pli-bench
+             ./target/release/pli-bench --pattern <sequential|random|drifting>
+                 --keys 100000 --seed 1 --bucket-capacity 1000
+                 --lookups 1000 --scans 100 --scan-width 100
 ```
 
-The performance program is run by hand, in a release build. `README.md` says
-how to read its table:
+The job `perf` writes the three tables to its summary page and saves them
+with the run, as the file `perf-table.txt` in the artifact `perf-table`. It
+fails when the program fails. It compares the timings with nothing, so a slow
+run does not fail it.
+
+The performance program is also run by hand, in a release build. `README.md`
+says how to read its table and where to find the table of a CI run:
 
 ```
 cargo run --release -p pli-bench -- --help
