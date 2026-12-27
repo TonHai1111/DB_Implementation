@@ -1,0 +1,9 @@
+[package]
+name = "pli-e2e"
+version = "0.1.0"
+edition = "2021"
+description = "End-to-end tests of the PLI key-value stores"
+publish = false
+
+[dependencies]
+pli-engine = { path = "../engine" }
