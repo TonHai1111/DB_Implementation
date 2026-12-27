@@ -1,9 +1,8 @@
 # Milestone 1: portable store, first working version
 
 Part of the [milestones](milestones.md). Agreed with Hai on 2026-12-27.
-State on 2026-12-27: issues 1 to 11 are built and merged. Issue 12, the
-performance job in CI, is built and waits in pull request #37 for Hai to merge,
-because it changes the CI workflow. The twelve issues are #14 to #25 on GitHub,
+State: done on 2026-12-27. All twelve issues are built and merged. The twelve
+issues are #14 to #25 on GitHub,
 grouped under the milestone "Milestone 1: portable store, first working
 version". The text of each issue is the specification; the table below is the
 summary.
@@ -84,7 +83,8 @@ about an hour and a quarter, where the plan had guessed two and a half hours. Ev
 try. Eleven were approved on the first review, and one (updates, #19) on the
 second, after the reviewer asked for changes. The factory merged issues 1 to
 11 itself, each after its checks, the agent review and both CI jobs had
-passed. No run failed or ended as a draft.
+passed. Issue 12 changes the CI workflow, so the factory left it for a person,
+and Hai had it merged the same day. No run failed or ended as a draft.
 
 ## First numbers
 

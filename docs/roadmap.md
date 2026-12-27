@@ -1,7 +1,8 @@
 # Roadmap: a key-value store and a columnar database built on PLI
 
-Status: the foundations are built (the Rust workspace, tests, CI and the
-factory's settings). The stores themselves are not built yet.
+Status: the foundations and the first working version of the portable
+key-value store are built (milestones 0 and 1, done 2026-12-27). Everything
+else is still a plan.
 Written 2026-12-26 from what Hai said that day, and extended on 2026-12-27.
 
 ## The plan

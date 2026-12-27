@@ -25,7 +25,7 @@ All four share one engine: buckets, bucket files and the IB-Tree.
 | # | Milestone | At the end you can | State |
 | - | --------- | ------------------ | ----- |
 | 0 | Foundations | Run one issue through the factory, with unit, integration and end-to-end tests checked in CI | Done 2026-12-27 |
-| 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Built 2026-12-27, except the CI job of issue 12, which waits for Hai |
+| 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Done 2026-12-27 |
 | 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Drafted |
 | 3 | Comparison with other databases | See, in one report, how the store does against other open-source stores on the same workloads | Sketch |
 | 4 | Portable store, tuned | See it keep up with changing data, and see the comparison improve | Sketch |
@@ -52,7 +52,7 @@ The Rust workspace, the `pli-engine` crate with its first type, the `pli-e2e`
 crate, CI with the jobs `check` and `e2e`, the mini factory's settings, the
 [code layout rules](code-layout.md), and a protected `main`.
 
-## Milestone 1: portable store, first working version
+## Milestone 1: portable store, first working version (done)
 
 A Rust library that stores keys the PLI way: keys go into buckets, a full
 bucket is written to disk as it is, and an index over the buckets' key ranges
