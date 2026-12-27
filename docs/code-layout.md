@@ -10,8 +10,9 @@ keeps its data across a clean close, its `Options` and its store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
 a test of the store writing full buckets to disk, a test of keys that are
-put again, a test of scans of a key range and a test of reopening a closed
-store.
+put again, a test of scans of a key range, a test of reopening a closed
+store and a small run of the performance program, and the `bench` crate
+with the performance program `pli-bench`.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -49,14 +50,15 @@ local/         crate pli-local: the portable store: full buckets go to
                opened again with its data
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
-bench/         crate pli-bench: the performance program     (later)
+bench/         crate pli-bench: the performance program, a library
+               with one run and a program that prints its table
 docs/          the roadmap and this file
 .github/       the CI workflow (workflows/ci.yml)
 cpp/ python/ simulation/ data/ results/    the papers' research code
 ```
 
 - A crate is added only by the issue that first needs it. The workspace has
-  three members so far, `engine/`, `local/` and `e2e/`.
+  four members so far, `engine/`, `local/`, `bench/` and `e2e/`.
 - The research code is reference material. Rust work does not change anything
   under `cpp/`, `python/`, `simulation/`, `data/` or `results/`.
 - `/target/` (Cargo's build output) is never committed.
@@ -67,13 +69,15 @@ cpp/ python/ simulation/ data/ results/    the papers' research code
 pli-local  ─┐
             ├─>  pli-engine
 pli-cloud  ─┘
+pli-bench  ──>  pli-local, and pli-cloud (later)
 pli-e2e    ──>  all of the above
 ```
 
-So far `pli-e2e` uses `pli-engine` and `pli-local`, the two crates there are.
-`pli-local` uses `pli-engine` for its buckets, bucket files and range index.
+So far `pli-e2e` uses `pli-engine`, `pli-local` and `pli-bench`, the three
+crates there are. `pli-local` uses `pli-engine` for its buckets, bucket files
+and range index. `pli-bench` uses `pli-local` only.
 Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
-all three so far. No crate has any other dependency from
+all four so far. No crate has any other dependency from
 outside the workspace; the CRC-32 of the bucket file is written in
 `pli-engine` itself, and `pli-local` uses that same function, `crc32`, for
 its store list.
@@ -82,7 +86,9 @@ its store list.
 - `pli-local` and `pli-cloud` use `pli-engine` through its public functions
   only. The engine never uses them.
 - Nothing uses `pli-e2e`.
-- `pli-bench` uses the stores the way a user would. Nothing uses it.
+- `pli-bench` uses the stores the way a user would, through their public
+  functions only. Nothing uses it except `pli-e2e`, which runs it at a small
+  size. Its random numbers come from a small generator written in the crate.
 
 ## Inside one crate
 
@@ -147,6 +153,31 @@ local/
                    and a missing bucket file are refused
 ```
 
+The `bench` crate is a library and a program. The library has one public
+function, `run`, and the types it takes and returns:
+
+```
+bench/
+  Cargo.toml
+  src/
+    lib.rs         declares the modules and the public API
+    main.rs        the program pli-bench: reads the configuration from the
+                   command line, calls run and prints the report
+    config.rs      Config, the configuration of one run, and Pattern, the
+                   three load patterns: sequential, random, drifting
+    keys.rs        the keys of each pattern for a seed, each key once
+    rng.rs         the generator of the random numbers (SplitMix64)
+    workload.rs    run: open a store on a folder, put the keys, close,
+                   reopen, run the lookups, run the scans, close, and
+                   count the files and the bytes in the folder
+    report.rs      Report: the exact counts and the timings of a run, and
+                   the table it is printed as
+    error.rs       Error, the error type of run
+  tests/
+    run.rs         integration test of the public API: a run, its counts
+                   and its table
+```
+
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
 
 ```
@@ -172,6 +203,9 @@ e2e/
                        close, reopen, read everything back with get and
                        scan; write more, overwrite, close, reopen again;
                        a damaged list is refused
+    bench_small.rs     the performance program at a small size: one run of
+                       each load pattern, its exact counts checked against
+                       values worked out in the test; no timing is checked
 ```
 
 ## The three kinds of test
@@ -222,8 +256,15 @@ job check    cargo fmt --all -- --check
 job e2e      cargo test -p pli-e2e
 ```
 
+The performance program is run by hand, in a release build. `README.md` says
+how to read its table:
+
+```
+cargo run --release -p pli-bench -- --help
+```
+
 ## Not settled yet
 
 - The crate name `pli-cloud` is proposed. It can still change before the
-  first issue uses it. `pli-engine`, `pli-local` and `pli-e2e` are in use.
+  first issue uses it. `pli-engine`, `pli-local`, `pli-bench` and `pli-e2e` are in use.
 - Where benchmarks against the research code live, and how they are run.
