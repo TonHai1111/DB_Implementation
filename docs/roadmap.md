@@ -33,9 +33,13 @@ Not in one go. Changes go through a guarded workflow kept in its own repository
 (`mini-factory`, private for now): one small issue at a time, each one built, tested and independently reviewed, with its pull request
 watched until a person merges it. This repository is its first customer.
 
-The first job through it: build and test the reorganized code on Linux in CI.
-That needs a working build and a first test suite here, because the workflow
-can only check what the project can check.
+The first job through it (decided 2026-12-26): set up the Rust project
+skeleton with a first test and CI. The workflow can only check what the project
+can check, so the build, the tests and CI come before any feature work.
+
+The earlier idea was to start by building and testing the existing C++ on Linux.
+With the stores written in Rust, that is no longer the first step, and the C++
+remains unbuilt since the reorganization.
 
 ## What the current code already gives us
 
@@ -88,8 +92,6 @@ the engine is not forked.
 - Is the store built in this repository next to the paper code, or does the
   paper code stay frozen here and the store start in a new repository?
 - What "portable" must cover: which devices and operating systems.
-- Whether building and testing the existing C++ is still the first job, now
-  that the stores are written in Rust.
 - Store features the research code does not have: delete and update, crash
   recovery, concurrent writers.
 - Design of the distributed version: partitioning, replication, consistency.
