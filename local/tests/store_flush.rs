@@ -34,19 +34,3 @@ fn full_buckets_become_files_and_every_key_is_still_found() -> Result<(), Error>
     assert_eq!(store.get(50)?, Some(b"newer".to_vec()));
     store.close()
 }
-
-#[test]
-fn open_refuses_a_folder_that_already_holds_bucket_files() -> Result<(), Error> {
-    let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), Options { bucket_capacity: 1 })?;
-    store.put(1, b"one")?;
-    store.close()?;
-
-    let error = match Store::open(folder.path()) {
-        Ok(_) => panic!("reopening is not supported yet"),
-        Err(error) => error,
-    };
-    assert!(matches!(error, Error::ReopenNotSupported));
-    assert!(error.to_string().contains("not supported yet"));
-    Ok(())
-}

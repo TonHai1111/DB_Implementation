@@ -5,12 +5,13 @@ them, whether a person or an agent writes it.
 
 Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with four
 modules, `interval`, `bucket`, `bucket_file` and `interval_index`, the `local`
-crate with a `Store` that writes full buckets to disk and scans a key range,
-and its `Options`, and
+crate with a `Store` that writes full buckets to disk, scans a key range and
+keeps its data across a clean close, its `Options` and its store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
 a test of the store writing full buckets to disk, a test of keys that are
-put again and a test of scans of a key range.
+put again, a test of scans of a key range and a test of reopening a closed
+store.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -44,7 +45,8 @@ Cargo.lock     exact dependency versions, shared by all crates, committed
 engine/        crate pli-engine: key intervals, buckets, the bucket file
                and a simple range index now; IB-Tree and IB+-Tree (later)
 local/         crate pli-local: the portable store: full buckets go to
-               disk and a key range is scanned now; reopen (later)
+               disk, a key range is scanned, and a closed store is
+               opened again with its data
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program     (later)
@@ -73,7 +75,8 @@ So far `pli-e2e` uses `pli-engine` and `pli-local`, the two crates there are.
 Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
 all three so far. No crate has any other dependency from
 outside the workspace; the CRC-32 of the bucket file is written in
-`pli-engine` itself.
+`pli-engine` itself, and `pli-local` uses that same function, `crc32`, for
+its store list.
 
 - `pli-engine` uses no other crate of this workspace, and has no network code.
 - `pli-local` and `pli-cloud` use `pli-engine` through its public functions
@@ -91,7 +94,8 @@ engine/
     interval.rs    one module per concept, one file per module
     bucket.rs      Bucket: entries in arrival order, up to a capacity
     bucket_file.rs write a Bucket to a file and read it back; the file
-                   format is described at the top of the file
+                   format is described at the top of the file; crc32, the
+                   checksum of the files, is public
     interval_index.rs  IntervalIndex and BucketId: which buckets can hold
                    keys in a range; a plain list inside for now
     ib_tree.rs     (later)
@@ -122,7 +126,13 @@ local/
                    bucket in memory, full buckets as files in the folder,
                    found through the range index; a key put again returns
                    its newest value; scan returns the entries of a key
-                   range, sorted by key, one per key; no reopen yet
+                   range, sorted by key, one per key; close writes the
+                   open bucket and the store list, and open loads the
+                   list of a closed store
+    store_list.rs  the store list, the file `store-list` in the folder:
+                   every bucket file with its id and key range, the next
+                   bucket id and the next sequence number; the file format
+                   is described at the top of the file; StoreListError
     options.rs     Options: the bucket capacity
     error.rs       Error, the error type of every Store function
   tests/
@@ -132,6 +142,9 @@ local/
                    the old and the new one are
     store_scan.rs  scan a key range: sorted, one entry per key with its
                    newest value, from memory and from bucket files
+    store_reopen.rs  a closed store is opened again with its data; a
+                   folder with bucket files and no list, a damaged list
+                   and a missing bucket file are refused
 ```
 
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
@@ -155,6 +168,10 @@ e2e/
     store_scan.rs      the portable store with a small bucket capacity and
                        keys put again: scans of many ranges, each compared
                        with the same range of a sorted map
+    store_reopen.rs    the portable store across a clean close: write,
+                       close, reopen, read everything back with get and
+                       scan; write more, overwrite, close, reopen again;
+                       a damaged list is refused
 ```
 
 ## The three kinds of test
