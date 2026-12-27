@@ -72,11 +72,15 @@ impl Store {
         })
     }
 
-    /// Stores `value` under `key`. An earlier value of the same key is
-    /// replaced.
+    /// Stores `value` under `key`. A key can be put again with a new value:
+    /// from then on [`Store::get`] returns only the newest one.
     ///
     /// The entry gets the next sequence number and goes into the open bucket.
     /// When that fills the bucket, the bucket is written to disk.
+    ///
+    /// An old value is not removed. It stays where it is, in the open bucket
+    /// or in its bucket file on disk, until buckets are merged in a later
+    /// milestone. It is never returned.
     pub fn put(&mut self, key: u64, value: &[u8]) -> Result<(), Error> {
         // Only after an earlier write of the full bucket failed.
         if self.open.is_full() {
@@ -380,6 +384,100 @@ mod tests {
         store.put(2, b"third").expect("put");
         assert_eq!(files(&folder).len(), 3);
         assert_eq!(store.get(2).expect("get"), Some(b"third".to_vec()));
+    }
+
+    /// Which values of `key` a bucket file holds, in arrival order.
+    fn values_in_file(folder: &tempfile::TempDir, name: &str, key: u64) -> Vec<Vec<u8>> {
+        read_bucket_file(folder.path().join(name))
+            .expect("read the bucket file")
+            .entries()
+            .iter()
+            .filter(|entry| entry.key() == key)
+            .map(|entry| entry.value().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn the_newest_value_wins_when_old_and_new_are_in_the_open_bucket() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 4);
+        store.put(1, b"old").expect("put");
+        store.put(2, b"two").expect("put");
+        store.put(1, b"new").expect("put");
+        assert_eq!(files(&folder), [] as [&str; 0]);
+        assert_eq!(store.open.len(), 3);
+        assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
+        assert_eq!(store.get(2).expect("get"), Some(b"two".to_vec()));
+    }
+
+    #[test]
+    fn the_newest_value_wins_when_the_old_is_in_a_file_and_the_new_in_the_open_bucket() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        store.put(1, b"old").expect("put");
+        store.put(2, b"two").expect("put");
+        store.put(1, b"new").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001"]);
+        assert_eq!(values_in_file(&folder, "bucket-000001", 1), [b"old"]);
+        assert_eq!(store.open.get(1), Some((&b"new"[..], 3)));
+        assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
+    }
+
+    #[test]
+    fn the_newest_value_wins_when_old_and_new_are_in_different_files() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        store.put(1, b"old").expect("put");
+        store.put(2, b"two").expect("put");
+        store.put(1, b"new").expect("put");
+        store.put(3, b"three").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
+        assert_eq!(values_in_file(&folder, "bucket-000001", 1), [b"old"]);
+        assert_eq!(values_in_file(&folder, "bucket-000002", 1), [b"new"]);
+        assert!(store.open.is_empty());
+        assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
+    }
+
+    #[test]
+    fn the_newest_value_wins_when_the_file_with_the_old_value_has_the_wider_range() {
+        // The file of the new value is not the last one the index names, and
+        // the open bucket holds other keys.
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        store.put(5, b"old").expect("put");
+        store.put(9, b"nine").expect("put");
+        store.put(5, b"new").expect("put");
+        store.put(6, b"six").expect("put");
+        store.put(0, b"zero").expect("put");
+        store.put(7, b"seven").expect("put");
+        store.put(4, b"four").expect("put");
+        assert_eq!(files(&folder).len(), 3);
+        assert_eq!(store.get(5).expect("get"), Some(b"new".to_vec()));
+    }
+
+    #[test]
+    fn the_newest_value_wins_when_a_key_is_put_many_times_across_many_flushes() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 3);
+        // Key 7 is put 50 times, and another key follows every second put.
+        // With a capacity of 3 every bucket holds key 7, another key and
+        // key 7 again, so each file has two values of key 7.
+        for round in 0..50u64 {
+            let value = format!("round {round}").into_bytes();
+            store.put(7, &value).expect("put");
+            assert_eq!(store.get(7).expect("get"), Some(value.clone()));
+            if round % 2 == 0 {
+                store.put(100 + round, b"other").expect("put");
+            }
+            assert_eq!(store.get(7).expect("get"), Some(value));
+        }
+        // 75 entries: 25 files, each with two values of key 7.
+        let names = files(&folder);
+        assert_eq!(names.len(), 25);
+        for name in &names {
+            assert_eq!(values_in_file(&folder, name, 7).len(), 2);
+        }
+        assert_eq!(store.get(7).expect("get"), Some(b"round 49".to_vec()));
     }
 
     #[test]
