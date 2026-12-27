@@ -5,13 +5,21 @@
 //! and its key range goes into the range index. A lookup reads the open
 //! bucket and the bucket files the index names for the key, and a scan
 //! reads the open bucket and the bucket files the index names for the range.
+//!
+//! On close the open bucket is written as a bucket file too, and the state
+//! of the store is written into the folder as the store list: every bucket
+//! file with its key range, the next bucket id and the next sequence number.
+//! Opening the folder again loads that list. Its format is described in
+//! `store_list.rs`.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use pli_engine::{read_bucket_file, write_bucket_file, Bucket, BucketId, Interval, IntervalIndex};
 
+use crate::store_list::{read_store_list, write_store_list, StoreList};
 use crate::{Error, Options};
 
 /// What the name of every bucket file starts with. The bucket id follows.
@@ -23,9 +31,18 @@ const BUCKET_FILE_PREFIX: &str = "bucket-";
 /// written into the folder as one bucket file, and a new empty bucket takes
 /// its place.
 ///
-/// Data is still lost on close: the open bucket is dropped, and a folder
-/// that holds bucket files cannot be opened again. Both hold until the
-/// reopen issue (milestone 1, issue 8).
+/// # What is safe
+///
+/// Data is safe after [`Store::close`] has returned: `close` writes the open
+/// bucket and the list of the store's state into the folder, and
+/// [`Store::open`] on that folder gives the same data back.
+///
+/// Nothing else is safe yet. A store that is dropped, or whose program ends,
+/// without `close` loses everything that was written since it was opened,
+/// the entries that are already in bucket files included: the list in the
+/// folder is still the one of the close before, and those files are not in
+/// it. A store that was never closed has no list at all, and its folder
+/// cannot be opened again. Crash recovery is a later milestone.
 #[derive(Debug)]
 pub struct Store {
     folder: PathBuf,
@@ -36,16 +53,26 @@ pub struct Store {
     open_id: u64,
     /// The key ranges of the bucket files.
     index: IntervalIndex,
+    /// Every bucket file with its key range, in ascending order of id. This
+    /// is what the store list is written from.
+    buckets: Vec<(BucketId, Interval)>,
     /// The sequence number of the last entry put. The first entry gets 1.
     last_sequence: u64,
 }
 
 impl Store {
-    /// Opens the store on `folder` with the default options, and creates the
-    /// folder if it is missing.
+    /// Opens the store on `folder` with the default options.
     ///
-    /// A folder that already holds bucket files is an error: reopening is not
-    /// supported yet.
+    /// A missing folder is created, and a folder with no store in it gets a
+    /// new, empty store. A folder with the list that [`Store::close`] wrote
+    /// gives the closed store back: its bucket files go into the index with
+    /// the key ranges in the list, and bucket ids and sequence numbers go on
+    /// where the store stopped. No bucket file is read for this.
+    ///
+    /// It is an error, and nothing in the folder is changed, when the folder
+    /// holds bucket files but no list, when the list is damaged, cut short
+    /// or of an unknown version, and when the list names a bucket file that
+    /// is missing.
     pub fn open(folder: impl AsRef<Path>) -> Result<Store, Error> {
         Store::open_with(folder, Options::default())
     }
@@ -58,19 +85,38 @@ impl Store {
         }
         let folder = folder.as_ref();
         fs::create_dir_all(folder)?;
-        for entry in fs::read_dir(folder)? {
-            let name = entry?.file_name();
-            if name.to_string_lossy().starts_with(BUCKET_FILE_PREFIX) {
-                return Err(Error::ReopenNotSupported);
+        let list = match read_store_list(folder)? {
+            Some(list) => list,
+            None => {
+                for entry in fs::read_dir(folder)? {
+                    let name = entry?.file_name();
+                    if name.to_string_lossy().starts_with(BUCKET_FILE_PREFIX) {
+                        return Err(Error::MissingList);
+                    }
+                }
+                StoreList {
+                    buckets: Vec::new(),
+                    next_bucket_id: 1,
+                    next_sequence: 1,
+                }
             }
+        };
+        let mut index = IntervalIndex::new();
+        for &(id, interval) in &list.buckets {
+            let name = bucket_file_name(id);
+            if !folder.join(&name).is_file() {
+                return Err(Error::MissingBucketFile(name));
+            }
+            index.insert(interval, id);
         }
         Ok(Store {
             folder: folder.to_path_buf(),
             bucket_capacity: options.bucket_capacity,
             open: Bucket::new(options.bucket_capacity),
-            open_id: 1,
-            index: IntervalIndex::new(),
-            last_sequence: 0,
+            open_id: list.next_bucket_id,
+            index,
+            buckets: list.buckets,
+            last_sequence: list.next_sequence - 1,
         })
     }
 
@@ -143,8 +189,20 @@ impl Store {
             .collect())
     }
 
-    /// Closes the store. The open bucket is dropped, so its entries are lost.
-    pub fn close(self) -> Result<(), Error> {
+    /// Closes the store, and makes its data safe.
+    ///
+    /// The open bucket is written as a bucket file, if it holds entries.
+    /// Then the list of the store's state is written into the folder, in
+    /// place of the list of an earlier close. When `close` has returned
+    /// without an error, [`Store::open`] on the folder gives the data back.
+    pub fn close(mut self) -> Result<(), Error> {
+        self.flush()?;
+        let list = StoreList {
+            buckets: self.buckets,
+            next_bucket_id: self.open_id,
+            next_sequence: self.last_sequence + 1,
+        };
+        write_store_list(&self.folder, &list)?;
         Ok(())
     }
 
@@ -155,8 +213,17 @@ impl Store {
             return Ok(());
         };
         let id = BucketId(self.open_id);
-        write_bucket_file(self.bucket_path(id), &self.open)?;
+        let path = self.bucket_path(id);
+        // A file can be there under this id: a store that was opened on this
+        // folder and not closed wrote it, and the store list does not name
+        // it. Its entries are lost already, so this bucket takes its place.
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        write_bucket_file(path, &self.open)?;
         self.index.insert(interval, id);
+        self.buckets.push((id, interval));
         self.open = Bucket::new(self.bucket_capacity);
         self.open_id += 1;
         Ok(())
@@ -164,8 +231,13 @@ impl Store {
 
     /// The path of the file of the bucket `id`.
     fn bucket_path(&self, id: BucketId) -> PathBuf {
-        self.folder.join(format!("{BUCKET_FILE_PREFIX}{:06}", id.0))
+        self.folder.join(bucket_file_name(id))
     }
+}
+
+/// The name of the file of the bucket `id`.
+fn bucket_file_name(id: BucketId) -> String {
+    format!("{BUCKET_FILE_PREFIX}{:06}", id.0)
 }
 
 /// Adds the entries of `bucket` whose keys are in `range` to `newest`. An
@@ -186,6 +258,7 @@ fn collect_newest(newest: &mut BTreeMap<u64, (Vec<u8>, u64)>, bucket: &Bucket, r
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store_list;
 
     fn open(folder: &tempfile::TempDir) -> Store {
         Store::open(folder.path()).expect("open the store")
@@ -284,23 +357,255 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_written_while_the_bucket_is_not_full() {
+    fn nothing_is_written_while_the_bucket_is_not_full_and_the_store_is_open() {
         let folder = folder();
         let mut store = open(&folder);
         store.put(5, b"five").expect("put");
-        store.close().expect("close");
-        let entries = std::fs::read_dir(folder.path()).expect("read the folder");
-        assert_eq!(entries.count(), 0);
+        assert_eq!(files(&folder), [] as [&str; 0]);
     }
 
     #[test]
-    fn a_store_closed_and_opened_again_is_empty() {
+    fn close_writes_the_open_bucket_as_a_bucket_file_and_then_the_list() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        for key in [40u64, 10, 30] {
+            store.put(key, b"value").expect("put");
+        }
+        assert_eq!(files(&folder), ["bucket-000001"]);
+        store.close().expect("close");
+
+        assert_eq!(
+            files(&folder),
+            ["bucket-000001", "bucket-000002", store_list::FILE_NAME]
+        );
+        assert_eq!(entries_of(&folder, "bucket-000002"), [(30, 3)]);
+        let list = read_store_list(folder.path()).expect("read the list");
+        let expected = StoreList {
+            buckets: vec![(BucketId(1), range(10, 40)), (BucketId(2), range(30, 30))],
+            next_bucket_id: 3,
+            next_sequence: 4,
+        };
+        assert_eq!(list, Some(expected));
+    }
+
+    #[test]
+    fn close_writes_no_bucket_file_for_an_empty_open_bucket() {
+        // A store with no entry at all, and one whose last put filled the
+        // open bucket.
+        let empty = folder();
+        open(&empty).close().expect("close");
+        assert_eq!(files(&empty), [store_list::FILE_NAME]);
+        let list = read_store_list(empty.path()).expect("read the list");
+        let expected = StoreList {
+            buckets: Vec::new(),
+            next_bucket_id: 1,
+            next_sequence: 1,
+        };
+        assert_eq!(list, Some(expected));
+
+        let full = folder();
+        let mut store = open_with_capacity(&full, 2);
+        store.put(1, b"one").expect("put");
+        store.put(2, b"two").expect("put");
+        store.close().expect("close");
+        assert_eq!(files(&full), ["bucket-000001", store_list::FILE_NAME]);
+    }
+
+    #[test]
+    fn a_store_closed_and_opened_again_has_its_data() {
         let folder = folder();
         let mut store = open(&folder);
         store.put(5, b"five").expect("put");
         store.close().expect("close");
         let store = open(&folder);
-        assert_eq!(store.get(5).expect("get"), None);
+        assert_eq!(store.get(5).expect("get"), Some(b"five".to_vec()));
+        assert_eq!(store.get(4).expect("get"), None);
+    }
+
+    /// A closed store with a capacity of 2 and the keys 10, 30 and 20: the
+    /// files `bucket-000001`, `bucket-000002` and the list.
+    fn closed_store(folder: &tempfile::TempDir) {
+        let mut store = open_with_capacity(folder, 2);
+        for key in [10u64, 30, 20] {
+            store.put(key, format!("v{key}").as_bytes()).expect("put");
+        }
+        store.close().expect("close");
+    }
+
+    /// The name and the bytes of every file in the folder.
+    fn contents(folder: &tempfile::TempDir) -> Vec<(String, Vec<u8>)> {
+        files(folder)
+            .into_iter()
+            .map(|name| {
+                let bytes = fs::read(folder.path().join(&name)).expect("read the file");
+                (name, bytes)
+            })
+            .collect()
+    }
+
+    /// The error `open` gives on the folder, after a check that it changed
+    /// nothing in the folder.
+    fn refused(folder: &tempfile::TempDir) -> Error {
+        let before = contents(folder);
+        let error = Store::open(folder.path()).expect_err("the folder is refused");
+        assert_eq!(contents(folder), before, "open changed the folder");
+        error
+    }
+
+    #[test]
+    fn open_builds_the_index_from_the_list_and_continues_ids_and_sequence_numbers() {
+        let folder = folder();
+        closed_store(&folder);
+
+        let mut store = open_with_capacity(&folder, 2);
+        assert!(store.open.is_empty());
+        assert_eq!(store.open_id, 3);
+        assert_eq!(store.last_sequence, 3);
+        assert_eq!(store.index.len(), 2);
+        assert_eq!(store.index.search(&range(10, 19)), [BucketId(1)]);
+        assert_eq!(
+            store.index.search(&range(20, 20)),
+            [BucketId(1), BucketId(2)]
+        );
+        assert_eq!(store.index.search(&range(31, u64::MAX)), []);
+
+        // The next entries get the next sequence numbers and the next id.
+        store.put(10, b"newer").expect("put");
+        store.put(50, b"v50").expect("put");
+        assert_eq!(entries_of(&folder, "bucket-000003"), [(10, 4), (50, 5)]);
+        assert_eq!(store.get(10).expect("get"), Some(b"newer".to_vec()));
+        store.close().expect("close");
+
+        // The second close writes the list of all three files.
+        let store = open(&folder);
+        assert_eq!(store.index.len(), 3);
+        assert_eq!(store.open_id, 4);
+        assert_eq!(store.last_sequence, 5);
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[(10, "newer"), (20, "v20"), (30, "v30"), (50, "v50")])
+        );
+    }
+
+    #[test]
+    fn open_does_not_read_the_bucket_files() {
+        let folder = folder();
+        closed_store(&folder);
+        // No bucket file can be read back, and the store still opens with
+        // everything the list says.
+        for name in ["bucket-000001", "bucket-000002"] {
+            fs::write(folder.path().join(name), b"not a bucket file").expect("overwrite");
+        }
+        let store = open(&folder);
+        assert_eq!(store.index.len(), 2);
+        assert_eq!(store.open_id, 3);
+        assert_eq!(store.last_sequence, 3);
+        // The files are read only when a key is looked for in them.
+        assert!(matches!(store.get(10), Err(Error::BucketFile(_))));
+        assert_eq!(store.get(99).expect("get"), None);
+    }
+
+    #[test]
+    fn open_refuses_bucket_files_without_a_list() {
+        let folder = folder();
+        closed_store(&folder);
+        fs::remove_file(folder.path().join(store_list::FILE_NAME)).expect("remove the list");
+        assert!(matches!(refused(&folder), Error::MissingList));
+    }
+
+    #[test]
+    fn open_refuses_the_bucket_files_of_a_store_that_was_never_closed() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 1);
+        store.put(7, b"seven").expect("put");
+        drop(store);
+        assert_eq!(files(&folder), ["bucket-000001"]);
+        assert!(matches!(refused(&folder), Error::MissingList));
+        let with_options = Store::open_with(folder.path(), Options::default());
+        assert!(matches!(with_options, Err(Error::MissingList)));
+    }
+
+    #[test]
+    fn open_refuses_a_damaged_list() {
+        let folder = folder();
+        closed_store(&folder);
+        let list = folder.path().join(store_list::FILE_NAME);
+        let mut bytes = fs::read(&list).expect("read the list");
+        bytes[20] ^= 0x01;
+        fs::write(&list, &bytes).expect("write the list");
+        assert!(matches!(
+            refused(&folder),
+            Error::StoreList(crate::StoreListError::ChecksumMismatch)
+        ));
+    }
+
+    #[test]
+    fn open_refuses_a_list_that_is_cut_short() {
+        let folder = folder();
+        closed_store(&folder);
+        let list = folder.path().join(store_list::FILE_NAME);
+        let bytes = fs::read(&list).expect("read the list");
+        for length in [bytes.len() - 1, bytes.len() / 2, 0] {
+            fs::write(&list, &bytes[..length]).expect("write the list");
+            assert!(matches!(
+                refused(&folder),
+                Error::StoreList(crate::StoreListError::Truncated)
+            ));
+        }
+    }
+
+    #[test]
+    fn open_refuses_a_list_with_an_unknown_version() {
+        let folder = folder();
+        closed_store(&folder);
+        let list = folder.path().join(store_list::FILE_NAME);
+        let mut bytes = fs::read(&list).expect("read the list");
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        fs::write(&list, &bytes).expect("write the list");
+        assert!(matches!(
+            refused(&folder),
+            Error::StoreList(crate::StoreListError::UnknownVersion(2))
+        ));
+    }
+
+    #[test]
+    fn open_refuses_a_list_that_names_a_missing_bucket_file() {
+        let folder = folder();
+        closed_store(&folder);
+        fs::remove_file(folder.path().join("bucket-000001")).expect("remove a bucket file");
+        let error = refused(&folder);
+        assert!(matches!(&error, Error::MissingBucketFile(name) if name == "bucket-000001"));
+    }
+
+    #[test]
+    fn a_store_dropped_without_close_loses_what_was_written_since_it_was_opened() {
+        let folder = folder();
+        closed_store(&folder);
+        let mut store = open_with_capacity(&folder, 2);
+        store.put(10, b"lost").expect("put");
+        store.put(70, b"lost").expect("put");
+        store.put(80, b"lost").expect("put");
+        drop(store);
+        // The bucket file of the lost entries is there. The list is the old
+        // one and does not name it.
+        assert_eq!(entries_of(&folder, "bucket-000003"), [(10, 4), (70, 5)]);
+
+        let mut store = open_with_capacity(&folder, 2);
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[(10, "v10"), (20, "v20"), (30, "v30")])
+        );
+        // The next full bucket takes the place of the file that was left.
+        store.put(40, b"v40").expect("put");
+        store.put(50, b"v50").expect("put");
+        assert_eq!(entries_of(&folder, "bucket-000003"), [(40, 4), (50, 5)]);
+        assert_eq!(store.get(70).expect("get"), None);
+        assert_eq!(store.get(10).expect("get"), Some(b"v10".to_vec()));
+        store.close().expect("close");
+        assert_eq!(
+            open(&folder).scan(range(0, u64::MAX)).expect("scan").len(),
+            5
+        );
     }
 
     #[test]
@@ -746,20 +1051,6 @@ mod tests {
             store.scan(range(40, u64::MAX)),
             Err(Error::BucketFile(_))
         ));
-    }
-
-    #[test]
-    fn open_refuses_a_folder_that_holds_bucket_files() {
-        let folder = folder();
-        let mut store = open_with_capacity(&folder, 1);
-        store.put(7, b"seven").expect("put");
-        store.close().expect("close");
-
-        let error = Store::open(folder.path()).expect_err("reopening is not supported");
-        assert!(matches!(error, Error::ReopenNotSupported));
-        assert!(error.to_string().contains("not supported yet"));
-        let with_options = Store::open_with(folder.path(), Options::default());
-        assert!(matches!(with_options, Err(Error::ReopenNotSupported)));
     }
 
     #[test]

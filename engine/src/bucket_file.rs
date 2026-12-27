@@ -196,7 +196,10 @@ impl<'a> Reader<'a> {
 }
 
 /// The CRC-32 of zip and PNG: polynomial `0xEDB88320`, reflected.
-fn crc32(bytes: &[u8]) -> u32 {
+///
+/// It is the checksum of the bucket file. It is public so that the stores
+/// use the same one for the files they write themselves.
+pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for &byte in bytes {
         crc ^= u32::from(byte);

@@ -1,0 +1,432 @@
+//! The store list: the state of a closed store, written to one file.
+//!
+//! [`Store::close`](crate::Store::close) writes the list into the store's
+//! folder as the file `store-list`, and [`Store::open`](crate::Store::open)
+//! loads it. With the list a store knows its bucket files and their key
+//! ranges without reading any of them.
+//!
+//! # The file format, version 1
+//!
+//! Every number has a fixed size and is in little-endian byte order.
+//!
+//! ```text
+//! bytes      what
+//! 8          the marker: the ASCII text "PLISTORE"
+//! 4          the format version, u32: 1
+//! 8          the next bucket id, u64: the id the next bucket file gets
+//! 8          the next sequence number, u64: the one the next entry gets
+//! 8          the number of bucket files, u64
+//! ...        the bucket files, one after the other, in ascending order of id
+//! 4          the checksum, u32: the CRC-32 of every byte before it
+//! ```
+//!
+//! One bucket file:
+//!
+//! ```text
+//! bytes      what
+//! 8          the bucket id, u64; the file is named after it
+//! 8          the lowest key in the bucket, u64
+//! 8          the highest key in the bucket, u64
+//! ```
+//!
+//! The checksum is the CRC-32 of the bucket file (polynomial `0xEDB88320`,
+//! reflected). It is the last four bytes of the file.
+//!
+//! Bucket ids and sequence numbers start at 1, so both "next" numbers are at
+//! least 1, and every bucket id in the list is below the next bucket id.
+//!
+//! The list is written to `store-list.tmp` first, and that file is then
+//! renamed to `store-list`, so a list from an earlier close is replaced as a
+//! whole.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use pli_engine::{crc32, BucketId, Interval};
+
+/// The name of the list in the store's folder.
+pub(crate) const FILE_NAME: &str = "store-list";
+
+/// The name the list is written under before it gets its own.
+const TEMPORARY_FILE_NAME: &str = "store-list.tmp";
+
+/// The first bytes of every store list.
+const MARKER: [u8; 8] = *b"PLISTORE";
+
+/// The format version this code writes and reads.
+const VERSION: u32 = 1;
+
+/// The bytes before the bucket files: marker, version, next bucket id, next
+/// sequence number and number of bucket files.
+const HEADER_LEN: usize = MARKER.len() + 4 + 8 + 8 + 8;
+
+/// The bytes of the checksum at the end.
+const CHECKSUM_LEN: usize = 4;
+
+/// The state of a closed store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoreList {
+    /// Every bucket file with its key range, in ascending order of id.
+    pub(crate) buckets: Vec<(BucketId, Interval)>,
+    /// The id the next bucket file gets.
+    pub(crate) next_bucket_id: u64,
+    /// The sequence number the next entry gets.
+    pub(crate) next_sequence: u64,
+}
+
+/// Why the list of a store's state could not be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreListError {
+    /// The file does not start with the marker, so it is not a store list.
+    BadMarker,
+    /// The list has a format version this code does not know.
+    UnknownVersion(u32),
+    /// The file ends before the list is complete.
+    Truncated,
+    /// The checksum does not match the content: the file is damaged.
+    ChecksumMismatch,
+    /// The checksum matches, but the content cannot be the state of a store:
+    /// a key range with its low end above its high end, for example.
+    Invalid,
+}
+
+impl fmt::Display for StoreListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreListError::BadMarker => write!(f, "the file is not a store list"),
+            StoreListError::UnknownVersion(version) => {
+                write!(f, "the list has the unknown format version {version}")
+            }
+            StoreListError::Truncated => write!(f, "the list is cut short"),
+            StoreListError::ChecksumMismatch => {
+                write!(f, "the list is damaged: its checksum does not match")
+            }
+            StoreListError::Invalid => write!(f, "the list does not describe a store"),
+        }
+    }
+}
+
+impl std::error::Error for StoreListError {}
+
+/// Writes the list into `folder`, in place of the list that may be there.
+pub(crate) fn write_store_list(folder: &Path, list: &StoreList) -> io::Result<()> {
+    let temporary = folder.join(TEMPORARY_FILE_NAME);
+    fs::write(&temporary, encode(list))?;
+    fs::rename(temporary, folder.join(FILE_NAME))
+}
+
+/// Reads the list in `folder`. Returns `None` when the folder has no list.
+pub(crate) fn read_store_list(folder: &Path) -> Result<Option<StoreList>, crate::Error> {
+    let bytes = match fs::read(folder.join(FILE_NAME)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(decode(&bytes)?))
+}
+
+/// The bytes of the file of this list.
+fn encode(list: &StoreList) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&MARKER);
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.extend_from_slice(&list.next_bucket_id.to_le_bytes());
+    bytes.extend_from_slice(&list.next_sequence.to_le_bytes());
+    bytes.extend_from_slice(&(list.buckets.len() as u64).to_le_bytes());
+    for (id, interval) in &list.buckets {
+        bytes.extend_from_slice(&id.0.to_le_bytes());
+        bytes.extend_from_slice(&interval.low().to_le_bytes());
+        bytes.extend_from_slice(&interval.high().to_le_bytes());
+    }
+    let checksum = crc32(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    bytes
+}
+
+/// The list in the bytes of its file.
+fn decode(bytes: &[u8]) -> Result<StoreList, StoreListError> {
+    let marker_read = &bytes[..bytes.len().min(MARKER.len())];
+    if !MARKER.starts_with(marker_read) {
+        return Err(StoreListError::BadMarker);
+    }
+    let mut rest = Reader(bytes);
+    rest.take(MARKER.len())?;
+    let version = rest.u32()?;
+    if version != VERSION {
+        return Err(StoreListError::UnknownVersion(version));
+    }
+    if bytes.len() < HEADER_LEN + CHECKSUM_LEN {
+        return Err(StoreListError::Truncated);
+    }
+
+    // The checksum is the last four bytes. Everything before it is content.
+    let (content, checksum) = bytes.split_at(bytes.len() - CHECKSUM_LEN);
+    let checksum = Reader(checksum).u32()?;
+
+    // The content is walked before the checksum is judged, so that a file
+    // that ends too early is reported as cut short.
+    let mut rest = Reader(&content[MARKER.len() + 4..]);
+    let next_bucket_id = rest.u64()?;
+    let next_sequence = rest.u64()?;
+    let count = rest.u64()?;
+    let mut read: Vec<(u64, u64, u64)> = Vec::new();
+    for _ in 0..count {
+        read.push((rest.u64()?, rest.u64()?, rest.u64()?));
+    }
+    if !rest.0.is_empty() || crc32(content) != checksum {
+        return Err(StoreListError::ChecksumMismatch);
+    }
+
+    // The bytes are the ones that were written. Are they a store's state?
+    if next_bucket_id == 0 || next_sequence == 0 {
+        return Err(StoreListError::Invalid);
+    }
+    let mut buckets = Vec::with_capacity(read.len());
+    let mut last_id = 0;
+    for (id, low, high) in read {
+        if id <= last_id || id >= next_bucket_id {
+            return Err(StoreListError::Invalid);
+        }
+        let interval = Interval::new(low, high).ok_or(StoreListError::Invalid)?;
+        buckets.push((BucketId(id), interval));
+        last_id = id;
+    }
+    Ok(StoreList {
+        buckets,
+        next_bucket_id,
+        next_sequence,
+    })
+}
+
+/// The bytes not read yet.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    /// The next `length` bytes, or `Truncated` when fewer are left.
+    fn take(&mut self, length: usize) -> Result<&'a [u8], StoreListError> {
+        if self.0.len() < length {
+            return Err(StoreListError::Truncated);
+        }
+        let (taken, rest) = self.0.split_at(length);
+        self.0 = rest;
+        Ok(taken)
+    }
+
+    fn u32(&mut self) -> Result<u32, StoreListError> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes(bytes.try_into().expect("four bytes")))
+    }
+
+    fn u64(&mut self) -> Result<u64, StoreListError> {
+        let bytes = self.take(8)?;
+        Ok(u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn interval(low: u64, high: u64) -> Interval {
+        Interval::new(low, high).expect("low <= high")
+    }
+
+    fn sample() -> StoreList {
+        StoreList {
+            buckets: vec![
+                (BucketId(1), interval(10, 20)),
+                (BucketId(2), interval(0, u64::MAX)),
+                (BucketId(5), interval(7, 7)),
+            ],
+            next_bucket_id: 6,
+            next_sequence: 1234,
+        }
+    }
+
+    /// The bytes with the checksum at their end set to match the content.
+    fn with_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
+        let content = bytes.len() - CHECKSUM_LEN;
+        let checksum = crc32(&bytes[..content]);
+        bytes[content..].copy_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    /// The bytes of the sample with the eight bytes at `offset` replaced by
+    /// `number`, and a checksum that matches.
+    fn sample_with(offset: usize, number: u64) -> Vec<u8> {
+        let mut bytes = encode(&sample());
+        bytes[offset..offset + 8].copy_from_slice(&number.to_le_bytes());
+        with_checksum(bytes)
+    }
+
+    #[test]
+    fn a_list_is_encoded_and_decoded_back() {
+        assert_eq!(decode(&encode(&sample())), Ok(sample()));
+    }
+
+    #[test]
+    fn the_list_of_a_store_with_no_bucket_file_is_decoded_back() {
+        let list = StoreList {
+            buckets: Vec::new(),
+            next_bucket_id: 1,
+            next_sequence: 1,
+        };
+        assert_eq!(decode(&encode(&list)), Ok(list));
+    }
+
+    #[test]
+    fn a_list_is_written_to_the_folder_and_read_back() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        write_store_list(folder.path(), &sample()).expect("write the list");
+        let read = read_store_list(folder.path()).expect("read the list");
+        assert_eq!(read, Some(sample()));
+    }
+
+    #[test]
+    fn writing_a_list_replaces_the_list_before_it_and_leaves_one_file() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let mut list = sample();
+        write_store_list(folder.path(), &list).expect("write the list");
+        list.buckets.push((BucketId(6), interval(1, 2)));
+        list.next_bucket_id = 7;
+        write_store_list(folder.path(), &list).expect("write the list again");
+
+        let read = read_store_list(folder.path()).expect("read the list");
+        assert_eq!(read, Some(list));
+        let names: Vec<_> = fs::read_dir(folder.path())
+            .expect("read the folder")
+            .map(|entry| entry.expect("a folder entry").file_name())
+            .collect();
+        assert_eq!(names, [FILE_NAME]);
+    }
+
+    #[test]
+    fn a_folder_without_a_list_gives_none() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        assert_eq!(read_store_list(folder.path()).expect("read"), None);
+    }
+
+    #[test]
+    fn the_file_has_the_documented_bytes() {
+        let list = StoreList {
+            buckets: vec![(BucketId(3), interval(0x0102, 0x0A0B_0C0D))],
+            next_bucket_id: 4,
+            next_sequence: 9,
+        };
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"PLISTORE");
+        expected.extend_from_slice(&[1, 0, 0, 0]);
+        expected.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0x02, 0x01, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0x0D, 0x0C, 0x0B, 0x0A, 0, 0, 0, 0]);
+        let checksum = crc32(&expected);
+        expected.extend_from_slice(&checksum.to_le_bytes());
+        assert_eq!(encode(&list), expected);
+    }
+
+    #[test]
+    fn a_change_of_any_one_byte_is_refused() {
+        let good = encode(&sample());
+        for position in 0..good.len() {
+            let mut bytes = good.clone();
+            bytes[position] ^= 0x10;
+            assert!(decode(&bytes).is_err(), "byte {position}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_list_is_a_checksum_mismatch() {
+        let mut bytes = encode(&sample());
+        // A byte of the key range of the first bucket file.
+        bytes[HEADER_LEN + 9] ^= 0xFF;
+        assert_eq!(decode(&bytes), Err(StoreListError::ChecksumMismatch));
+        // A byte of the checksum itself.
+        let mut bytes = encode(&sample());
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        assert_eq!(decode(&bytes), Err(StoreListError::ChecksumMismatch));
+    }
+
+    #[test]
+    fn a_list_cut_short_at_any_length_is_refused() {
+        let good = encode(&sample());
+        for length in 0..good.len() {
+            assert!(decode(&good[..length]).is_err(), "length {length}");
+        }
+        // Cut inside the marker, the header, the bucket files, the checksum.
+        for length in [0, 3, 8, 20, HEADER_LEN, good.len() - 30, good.len() - 1] {
+            assert_eq!(
+                decode(&good[..length]),
+                Err(StoreListError::Truncated),
+                "length {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_after_the_list_are_refused() {
+        let mut bytes = encode(&sample());
+        bytes.push(0);
+        assert_eq!(decode(&bytes), Err(StoreListError::ChecksumMismatch));
+    }
+
+    #[test]
+    fn an_unknown_version_is_refused_and_named() {
+        for version in [0u32, 2, u32::MAX] {
+            let mut bytes = encode(&sample());
+            bytes[8..12].copy_from_slice(&version.to_le_bytes());
+            let bytes = with_checksum(bytes);
+            assert_eq!(decode(&bytes), Err(StoreListError::UnknownVersion(version)));
+        }
+        let error = StoreListError::UnknownVersion(2);
+        assert!(error.to_string().contains("version 2"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_store_list_is_refused() {
+        assert_eq!(
+            decode(b"PLIBUCKT, not a store list at all, but long enough to be one"),
+            Err(StoreListError::BadMarker)
+        );
+        assert_eq!(decode(b"x"), Err(StoreListError::BadMarker));
+    }
+
+    #[test]
+    fn a_list_with_a_right_checksum_and_impossible_content_is_refused() {
+        // Offsets: next bucket id at 12, next sequence number at 20, and the
+        // first bucket file at HEADER_LEN: id, low key, high key.
+        let invalid = Err(StoreListError::Invalid);
+        assert_eq!(decode(&sample_with(12, 0)), invalid, "next bucket id 0");
+        assert_eq!(decode(&sample_with(20, 0)), invalid, "next sequence 0");
+        assert_eq!(decode(&sample_with(HEADER_LEN, 0)), invalid, "bucket id 0");
+        // The low key of the first bucket file above its high key of 20.
+        assert_eq!(decode(&sample_with(HEADER_LEN + 8, 21)), invalid);
+        // The ids 1, 2, 5 with the 2 made a 1: not ascending.
+        assert_eq!(decode(&sample_with(HEADER_LEN + 24, 1)), invalid);
+        // The last id not below the next bucket id of 6.
+        assert_eq!(decode(&sample_with(HEADER_LEN + 48, 6)), invalid);
+        // A number of bucket files that the file does not hold.
+        assert_eq!(
+            decode(&sample_with(28, u64::MAX)),
+            Err(StoreListError::Truncated)
+        );
+    }
+
+    #[test]
+    fn every_error_says_what_is_wrong() {
+        for error in [
+            StoreListError::BadMarker,
+            StoreListError::UnknownVersion(7),
+            StoreListError::Truncated,
+            StoreListError::ChecksumMismatch,
+            StoreListError::Invalid,
+        ] {
+            assert!(!error.to_string().is_empty());
+        }
+    }
+}
