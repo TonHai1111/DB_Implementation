@@ -459,8 +459,9 @@ mod tests {
     fn the_newest_value_wins_when_a_key_is_put_many_times_across_many_flushes() {
         let folder = folder();
         let mut store = open_with_capacity(&folder, 3);
-        // Key 7 is put 50 times, with two other keys between every two puts,
-        // so the bucket boundary falls at every place around it.
+        // Key 7 is put 50 times, and another key follows every second put.
+        // With a capacity of 3 every bucket holds key 7, another key and
+        // key 7 again, so each file has two values of key 7.
         for round in 0..50u64 {
             let value = format!("round {round}").into_bytes();
             store.put(7, &value).expect("put");
@@ -470,11 +471,11 @@ mod tests {
             }
             assert_eq!(store.get(7).expect("get"), Some(value));
         }
-        // 75 entries: 25 files, each with at least one value of key 7.
+        // 75 entries: 25 files, each with two values of key 7.
         let names = files(&folder);
         assert_eq!(names.len(), 25);
         for name in &names {
-            assert!(!values_in_file(&folder, name, 7).is_empty());
+            assert_eq!(values_in_file(&folder, name, 7).len(), 2);
         }
         assert_eq!(store.get(7).expect("get"), Some(b"round 49".to_vec()));
     }
