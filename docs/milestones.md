@@ -68,7 +68,7 @@ Detail: [`milestone-1.md`](milestone-1.md).
 
 ## Milestone 2: portable store you can rely on (drafted)
 
-Detail: [`milestone-2.md`](milestone-2.md). One of its five choices is decided;
+Detail: [`milestone-2.md`](milestone-2.md). Two of its five choices are decided;
 the others are not agreed yet.
 
 - **Delete.** Removing a key, and what a scan shows afterwards.

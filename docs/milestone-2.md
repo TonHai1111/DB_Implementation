@@ -1,8 +1,8 @@
 # Milestone 2: portable store you can rely on
 
 Part of the [milestones](milestones.md). Drafted by Claude on 2026-12-27 at
-Hai's request. State: draft. Hai has decided one of the choices below (how
-many users at once) and not yet the other four. No issue of this milestone
+Hai's request. State: draft. Hai has decided two of the choices below (how
+many users at once, and the program's name) and not yet the other three. No issue of this milestone
 exists on GitHub.
 
 It builds on [milestone 1](milestone-1.md), which was built on 2026-12-27. This
@@ -26,8 +26,8 @@ Rust:
 
 ## Choices to make
 
-These are Claude's recommendations. They are Hai's to decide. The fourth was
-decided by Hai on 2026-12-27; the others are open.
+These are Claude's recommendations. They are Hai's to decide. The last two were
+decided by Hai on 2026-12-27; the first three are open.
 
 | Choice | Recommendation | Why |
 | ------ | -------------- | --- |
@@ -35,7 +35,7 @@ decided by Hai on 2026-12-27; the others are open.
 | How delete works | A delete is written like a put, as an entry that says "this key is gone". `get` and `scan` skip the key. The space is given back later, when buckets are merged (milestone 4). | It keeps the rule that a bucket file is never changed after it is written. |
 | What a crash may lose | Nothing that was confirmed, if the program crashes. If the whole machine loses power, the last moments may be lost, unless the store is opened with the option to force every write to disk, which is slower. | This is the usual default of stores of this kind, and the option is there for those who need more. |
 | How many users at once (decided) | One program per store folder. Inside it, several threads may read and several may write at the same time. The store lines the writes up and applies them one at a time; they do not run in parallel. | Many callers with one writer underneath is cheap to build and is how LevelDB and RocksDB do it. Writes that really run in parallel are a much bigger job, and are not planned for the portable store. |
-| The program's name | `pli`. | Short, and it is the name of the idea. |
+| The program's name (decided) | `pli`, said as the three letters P, L, I. | Short, and it is the name of the idea, from the PLI and PLI+ papers. The crates already carry it. |
 
 ## How crash recovery works
 
