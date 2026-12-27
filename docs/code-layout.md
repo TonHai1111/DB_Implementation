@@ -7,8 +7,9 @@ Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with four
 modules, `interval`, `bucket`, `bucket_file` and `interval_index`, the `local`
 crate with a `Store` that writes full buckets to disk and its `Options`, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
-of the bucket file, a test of the range index, a put-and-get test of the store
-and a test of the store writing full buckets to disk.
+of the bucket file, a test of the range index, a put-and-get test of the store,
+a test of the store writing full buckets to disk and a test of keys that are
+put again.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -116,12 +117,15 @@ local/
     lib.rs         declares the modules and the public API
     store.rs       Store: open, open_with, put, get, close; an open bucket
                    in memory, full buckets as files in the folder, found
-                   through the range index; no reopen yet
+                   through the range index; a key put again returns its
+                   newest value; no reopen yet
     options.rs     Options: the bucket capacity
     error.rs       Error, the error type of every Store function
   tests/
     store.rs       integration test of the public API
     store_flush.rs full buckets become files, and the keys are still found
+    store_update.rs  a key put again: the newest value comes back, wherever
+                   the old and the new one are
 ```
 
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
@@ -139,6 +143,9 @@ e2e/
     store_flush.rs     the portable store with a small bucket capacity:
                        10,000 keys, bucket files in the folder, every key
                        found
+    store_update.rs    the portable store with keys put again and again: old
+                       and new values in memory and on disk in every
+                       combination, every key checked against a plain map
 ```
 
 ## The three kinds of test
