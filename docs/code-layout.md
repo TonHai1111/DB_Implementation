@@ -4,7 +4,9 @@ These are the rules for the Rust code in this repository. Every change follows
 them, whether a person or an agent writes it.
 
 Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with one
-module, `interval`, and the `e2e` crate with one smoke test of the engine.
+module, `interval`, the `local` crate with a `Store` that keeps its data in
+memory, and the `e2e` crate with a smoke test of the engine and a put-and-get
+test of the store.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -37,7 +39,8 @@ Cargo.toml     the workspace file: lists the member crates, nothing else
 Cargo.lock     exact dependency versions, shared by all crates, committed
 engine/        crate pli-engine: key intervals now; buckets, IB-Tree,
                IB+-Tree and file format (later)
-local/         crate pli-local: the portable store          (later)
+local/         crate pli-local: the portable store, in memory now; on
+               disk (later)
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program     (later)
@@ -47,7 +50,7 @@ cpp/ python/ simulation/ data/ results/    the papers' research code
 ```
 
 - A crate is added only by the issue that first needs it. The workspace has
-  two members so far, `engine/` and `e2e/`.
+  three members so far, `engine/`, `local/` and `e2e/`.
 - The research code is reference material. Rust work does not change anything
   under `cpp/`, `python/`, `simulation/`, `data/` or `results/`.
 - `/target/` (Cargo's build output) is never committed.
@@ -61,7 +64,9 @@ pli-cloud  ─┘
 pli-e2e    ──>  all of the above
 ```
 
-So far `pli-e2e` uses `pli-engine` only, the one crate there is.
+So far `pli-e2e` uses `pli-engine` and `pli-local`, the two crates there are.
+`pli-local` does not use `pli-engine` yet: its store is still in memory. Each
+crate that writes files in its tests uses `tempfile` as a dev-dependency.
 
 - `pli-engine` uses no other crate of this workspace, and has no network code.
 - `pli-local` and `pli-cloud` use `pli-engine` through its public functions
@@ -90,13 +95,27 @@ engine/
   sitting, it becomes a folder (`ib_tree/mod.rs` plus parts).
 - Only what another crate needs is marked `pub`. Everything else stays private.
 
+The `local` crate has the same shape:
+
+```
+local/
+  Cargo.toml
+  src/
+    lib.rs         declares the modules and the public API
+    store.rs       Store: open, put, get, close; in memory only for now
+    error.rs       Error, the error type of every Store function
+  tests/
+    store.rs       integration test of the public API
+```
+
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
 
 ```
 e2e/
   Cargo.toml
   tests/
-    smoke.rs       end-to-end tests, one file per behaviour
+    smoke.rs           end-to-end tests, one file per behaviour
+    store_put_get.rs   the portable store: put keys, get them back
 ```
 
 ## The three kinds of test
@@ -149,7 +168,6 @@ job e2e      cargo test -p pli-e2e
 
 ## Not settled yet
 
-- The crate names `pli-local` and `pli-cloud` are proposed. They can still
-  change before the first issue uses them. `pli-engine` and `pli-e2e` are in
-  use.
+- The crate name `pli-cloud` is proposed. It can still change before the
+  first issue uses it. `pli-engine`, `pli-local` and `pli-e2e` are in use.
 - Where benchmarks against the research code live, and how they are run.
