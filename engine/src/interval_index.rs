@@ -1,19 +1,154 @@
 //! The index over the buckets' key ranges: which buckets can hold keys in a
 //! given range?
 //!
-//! Inside it is a plain list for now, and a search compares every interval.
-//! The IB-Tree replaces the inside later and keeps these functions.
+//! Inside it is an interval B-tree, the IB-Tree of the papers, in memory.
+//! The entries are in the leaves, ordered by the low end of their interval.
+//! A node above the leaves keeps, for each child, the lowest low end and the
+//! highest high end below that child. A search skips a child whose highest
+//! high end is below the searched range, and stops once the low ends are
+//! above it. A node that grows past `NODE_CAPACITY` is split in two, so all
+//! leaves stay at the same depth.
 
 use crate::interval::Interval;
+
+/// The highest number of entries in a leaf, and of children in a node above
+/// the leaves. A node that gets one more is split in two halves.
+const NODE_CAPACITY: usize = 32;
 
 /// The id of a bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BucketId(pub u64);
 
 /// The key intervals of the buckets, each with the id of its bucket.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct IntervalIndex {
-    entries: Vec<(Interval, BucketId)>,
+    root: Node,
+    len: usize,
+}
+
+/// One node of the tree.
+#[derive(Debug, Clone)]
+enum Node {
+    /// The entries, in ascending order of the low end of their interval.
+    Leaf(Vec<(Interval, BucketId)>),
+    /// The children, in ascending order of their lowest low end. No entry
+    /// below a child has a low end above the lowest low end of the next.
+    Inner(Vec<Child>),
+}
+
+/// A child of a node above the leaves, with what the node keeps about it.
+#[derive(Debug, Clone)]
+struct Child {
+    /// The lowest low end of the intervals below this child.
+    low: u64,
+    /// The highest high end of the intervals below this child.
+    max_high: u64,
+    node: Node,
+}
+
+impl Node {
+    /// The lowest low end of the intervals in or below this node, which is
+    /// not empty.
+    fn low(&self) -> u64 {
+        match self {
+            Node::Leaf(entries) => entries[0].0.low(),
+            Node::Inner(children) => children[0].low,
+        }
+    }
+
+    /// The highest high end of the intervals in or below this node, which is
+    /// not empty.
+    fn max_high(&self) -> u64 {
+        let highest = match self {
+            Node::Leaf(entries) => entries.iter().map(|(held, _)| held.high()).max(),
+            Node::Inner(children) => children.iter().map(|child| child.max_high).max(),
+        };
+        highest.expect("a node is not empty")
+    }
+
+    /// Adds the entry below this node. When the node grew past
+    /// `NODE_CAPACITY`, its upper half is taken out and returned, as the
+    /// child that comes right after this node.
+    fn insert(&mut self, interval: Interval, id: BucketId) -> Option<Child> {
+        match self {
+            Node::Leaf(entries) => {
+                let at = entries.partition_point(|(held, _)| held.low() <= interval.low());
+                entries.insert(at, (interval, id));
+                if entries.len() <= NODE_CAPACITY {
+                    return None;
+                }
+                let upper = entries.split_off(entries.len() / 2);
+                Some(Child::of(Node::Leaf(upper)))
+            }
+            Node::Inner(children) => {
+                // The last child that starts at or below the low end, or the
+                // first child when the low end is below them all.
+                let at = children
+                    .partition_point(|child| child.low <= interval.low())
+                    .saturating_sub(1);
+                let child = &mut children[at];
+                child.low = child.low.min(interval.low());
+                child.max_high = child.max_high.max(interval.high());
+                let split = child.node.insert(interval, id)?;
+                child.max_high = child.node.max_high();
+                children.insert(at + 1, split);
+                if children.len() <= NODE_CAPACITY {
+                    return None;
+                }
+                let upper = children.split_off(children.len() / 2);
+                Some(Child::of(Node::Inner(upper)))
+            }
+        }
+    }
+
+    /// Adds to `ids` the ids of the entries in or below this node whose
+    /// interval overlaps `interval`, and to `visited` the nodes looked into.
+    fn search(&self, interval: &Interval, ids: &mut Vec<BucketId>, visited: &mut usize) {
+        *visited += 1;
+        match self {
+            Node::Leaf(entries) => {
+                for (held, id) in entries {
+                    if held.low() > interval.high() {
+                        break;
+                    }
+                    if held.overlaps(interval) {
+                        ids.push(*id);
+                    }
+                }
+            }
+            Node::Inner(children) => {
+                for child in children {
+                    if child.low > interval.high() {
+                        break;
+                    }
+                    if child.max_high < interval.low() {
+                        continue;
+                    }
+                    child.node.search(interval, ids, visited);
+                }
+            }
+        }
+    }
+}
+
+impl Child {
+    /// The child for a node that is not empty.
+    fn of(node: Node) -> Child {
+        Child {
+            low: node.low(),
+            max_high: node.max_high(),
+            node,
+        }
+    }
+}
+
+impl Default for IntervalIndex {
+    fn default() -> IntervalIndex {
+        IntervalIndex {
+            root: Node::Leaf(Vec::new()),
+            len: 0,
+        }
+    }
 }
 
 impl IntervalIndex {
@@ -25,32 +160,40 @@ impl IntervalIndex {
     /// Records that the bucket `id` holds keys in `interval`. Several buckets
     /// may have the same or overlapping intervals.
     pub fn insert(&mut self, interval: Interval, id: BucketId) {
-        self.entries.push((interval, id));
+        self.len += 1;
+        if let Some(split) = self.root.insert(interval, id) {
+            // The root was split: a new root goes above the two halves.
+            let lower = std::mem::replace(&mut self.root, Node::Inner(Vec::new()));
+            self.root = Node::Inner(vec![Child::of(lower), split]);
+        }
     }
 
     /// The ids of all buckets whose interval overlaps `interval`, in
     /// ascending order of id. An id is listed once, also when it was inserted
     /// with several intervals that overlap.
     pub fn search(&self, interval: &Interval) -> Vec<BucketId> {
-        let mut ids: Vec<BucketId> = self
-            .entries
-            .iter()
-            .filter(|(held, _)| held.overlaps(interval))
-            .map(|&(_, id)| id)
-            .collect();
+        self.search_counting(interval).0
+    }
+
+    /// The answer of `search`, and the number of nodes the search looked
+    /// into.
+    fn search_counting(&self, interval: &Interval) -> (Vec<BucketId>, usize) {
+        let mut ids = Vec::new();
+        let mut visited = 0;
+        self.root.search(interval, &mut ids, &mut visited);
         ids.sort_unstable();
         ids.dedup();
-        ids
+        (ids, visited)
     }
 
     /// The number of intervals recorded.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
 
     /// True when no interval is recorded.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len == 0
     }
 }
 
@@ -156,5 +299,276 @@ mod tests {
         assert_eq!(index.len(), 3);
         assert_eq!(index.search(&interval(5, 9)), ids(&[5]));
         assert_eq!(index.search(&interval(0, 9)), ids(&[2, 5]));
+    }
+
+    /// A small generator of numbers that look random and are the same on
+    /// every run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, limit: u64) -> u64 {
+            self.next() % limit
+        }
+    }
+
+    /// What the tree looks like: its levels, its nodes and its entries.
+    struct Shape {
+        levels: usize,
+        nodes: usize,
+        entries: usize,
+    }
+
+    /// Checks everything the tree promises about `node` and what is below
+    /// it, and returns its lowest low end, its highest high end and the
+    /// number of levels from it down to the leaves.
+    fn check_node(node: &Node, is_root: bool, shape: &mut Shape) -> (u64, u64, usize) {
+        shape.nodes += 1;
+        match node {
+            Node::Leaf(entries) => {
+                assert!(!entries.is_empty(), "an empty leaf");
+                assert!(entries.len() <= NODE_CAPACITY, "a leaf above the capacity");
+                assert!(
+                    is_root || entries.len() >= NODE_CAPACITY / 2,
+                    "a leaf under half full"
+                );
+                assert!(
+                    entries
+                        .windows(2)
+                        .all(|two| two[0].0.low() <= two[1].0.low()),
+                    "a leaf out of order"
+                );
+                shape.entries += entries.len();
+                let high = entries.iter().map(|(held, _)| held.high()).max();
+                (entries[0].0.low(), high.expect("not empty"), 1)
+            }
+            Node::Inner(children) => {
+                assert!(children.len() >= 2, "a node with one child");
+                assert!(children.len() <= NODE_CAPACITY, "a node above the capacity");
+                assert!(
+                    is_root || children.len() >= NODE_CAPACITY / 2,
+                    "a node under half full"
+                );
+                let mut levels = None;
+                let mut high_before = None;
+                let mut max_high = 0;
+                for child in children {
+                    let (low, high, below) = check_node(&child.node, false, shape);
+                    assert_eq!(child.low, low, "the lowest low end kept for a child");
+                    assert_eq!(child.max_high, high, "the highest high end kept");
+                    assert_eq!(*levels.get_or_insert(below), below, "leaves at two depths");
+                    if let Some(before) = high_before {
+                        assert!(before <= child.low, "children out of order");
+                    }
+                    // The highest low end below the child, for the order.
+                    high_before = Some(highest_low(&child.node));
+                    max_high = max_high.max(high);
+                }
+                (children[0].low, max_high, levels.expect("not empty") + 1)
+            }
+        }
+    }
+
+    fn highest_low(node: &Node) -> u64 {
+        match node {
+            Node::Leaf(entries) => entries[entries.len() - 1].0.low(),
+            Node::Inner(children) => highest_low(&children[children.len() - 1].node),
+        }
+    }
+
+    /// Checks the whole tree of a filled index and returns its shape.
+    fn checked_shape(index: &IntervalIndex) -> Shape {
+        let mut shape = Shape {
+            levels: 0,
+            nodes: 0,
+            entries: 0,
+        };
+        shape.levels = check_node(&index.root, true, &mut shape).2;
+        assert_eq!(shape.entries, index.len());
+        shape
+    }
+
+    /// The ids of the ranges that share a key with `[low, high]`, found by
+    /// comparing every range, in ascending order and each once.
+    fn direct(ranges: &[(u64, u64, u64)], low: u64, high: u64) -> Vec<BucketId> {
+        let mut found: Vec<u64> = ranges
+            .iter()
+            .filter(|&&(range_low, range_high, _)| range_low <= high && low <= range_high)
+            .map(|&(_, _, id)| id)
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        ids(&found)
+    }
+
+    #[test]
+    fn random_sets_and_searches_match_a_direct_comparison() {
+        for seed in 1..=40u64 {
+            let mut numbers = Numbers(seed);
+            let count = 1 + numbers.below(600);
+            // A small key space gives many overlapping and identical
+            // intervals, a large one gives intervals apart.
+            let keys = [50, 1_000, 1_000_000][(seed % 3) as usize];
+            let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
+            for n in 0..count {
+                // Some ids come twice, with two intervals.
+                let id = if n % 7 == 6 { n - 1 } else { n };
+                let range = match numbers.below(5) {
+                    // Identical to an interval already there.
+                    0 if !ranges.is_empty() => {
+                        let (low, high, _) = ranges[numbers.below(ranges.len() as u64) as usize];
+                        (low, high, id)
+                    }
+                    // Nested in an interval already there.
+                    1 if !ranges.is_empty() => {
+                        let (low, high, _) = ranges[numbers.below(ranges.len() as u64) as usize];
+                        let inner_low = low + numbers.below(high - low + 1);
+                        let inner_high = inner_low + numbers.below(high - inner_low + 1);
+                        (inner_low, inner_high, id)
+                    }
+                    // One key wide.
+                    2 => {
+                        let key = numbers.below(keys);
+                        (key, key, id)
+                    }
+                    _ => {
+                        let low = numbers.below(keys);
+                        (low, low + numbers.below(keys / 4 + 1), id)
+                    }
+                };
+                ranges.push(range);
+            }
+            let index = index_of(&ranges);
+            assert_eq!(index.len(), ranges.len());
+            checked_shape(&index);
+
+            assert_eq!(
+                index.search(&interval(0, u64::MAX)),
+                direct(&ranges, 0, u64::MAX)
+            );
+            for _ in 0..200 {
+                let low = numbers.below(keys + keys / 4 + 2);
+                let high = low + numbers.below(3) * numbers.below(keys / 8 + 1);
+                assert_eq!(
+                    index.search(&interval(low, high)),
+                    direct(&ranges, low, high),
+                    "seed {seed}, search [{low}, {high}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_root_is_split_and_a_new_root_goes_above() {
+        let mut index = IntervalIndex::new();
+        for n in 0..NODE_CAPACITY as u64 {
+            index.insert(interval(n * 10, n * 10 + 5), BucketId(n));
+        }
+        let shape = checked_shape(&index);
+        assert_eq!((shape.levels, shape.nodes), (1, 1));
+
+        let n = NODE_CAPACITY as u64;
+        index.insert(interval(n * 10, n * 10 + 5), BucketId(n));
+        let shape = checked_shape(&index);
+        assert_eq!((shape.levels, shape.nodes), (2, 3));
+        assert_eq!(index.len(), NODE_CAPACITY + 1);
+        for n in 0..=NODE_CAPACITY as u64 {
+            assert_eq!(index.search(&interval(n * 10, n * 10)), ids(&[n]));
+            assert_eq!(index.search(&interval(n * 10 + 6, n * 10 + 9)), []);
+        }
+    }
+
+    #[test]
+    fn nodes_below_the_root_are_split_and_the_tree_gets_several_levels() {
+        // Three orders of arrival: ascending, descending and mixed.
+        for order in 0..3 {
+            let count = (NODE_CAPACITY * NODE_CAPACITY * 4) as u64;
+            let mut numbers = Numbers(7);
+            let mut index = IntervalIndex::new();
+            let mut nodes_before = 0;
+            let mut levels_seen = Vec::new();
+            for n in 0..count {
+                let place = match order {
+                    0 => n,
+                    1 => count - 1 - n,
+                    _ => numbers.below(count),
+                };
+                index.insert(interval(place * 10, place * 10 + 5), BucketId(n));
+                if n % 97 == 0 || n == count - 1 {
+                    let shape = checked_shape(&index);
+                    assert!(shape.nodes >= nodes_before, "nodes are never removed");
+                    nodes_before = shape.nodes;
+                    if levels_seen.last() != Some(&shape.levels) {
+                        levels_seen.push(shape.levels);
+                    }
+                }
+            }
+            // The tree grew one level at a time, by splits of the root, to
+            // more than two levels; with more than two, nodes below the
+            // root and above the leaves were split too.
+            assert!(levels_seen.len() >= 3, "levels {levels_seen:?}");
+            assert!(
+                levels_seen.windows(2).all(|two| two[0] + 1 == two[1]),
+                "levels {levels_seen:?}"
+            );
+            let shape = checked_shape(&index);
+            assert!(shape.levels >= 3);
+            // Every node holds at least half the capacity, so the tree is
+            // as low as a balanced tree of that many entries.
+            assert!(shape.nodes > count as usize / NODE_CAPACITY);
+            assert_eq!(index.search(&interval(0, u64::MAX)).len(), count as usize);
+        }
+    }
+
+    #[test]
+    fn a_narrow_search_on_100_000_intervals_apart_visits_few_nodes() {
+        const COUNT: u64 = 100_000;
+        // Interval n is [100 n, 100 n + 60]. They arrive in mixed order.
+        let mut numbers = Numbers(24);
+        let mut arrival: Vec<u64> = (0..COUNT).collect();
+        for i in (1..arrival.len()).rev() {
+            let j = numbers.below(i as u64 + 1) as usize;
+            arrival.swap(i, j);
+        }
+        let mut index = IntervalIndex::new();
+        for &n in &arrival {
+            index.insert(interval(n * 100, n * 100 + 60), BucketId(n));
+        }
+        let shape = checked_shape(&index);
+        assert!(shape.nodes >= COUNT as usize / NODE_CAPACITY);
+
+        let mut most = 0;
+        for _ in 0..2_000 {
+            // One key: in one interval or in the gap after it.
+            let key = numbers.below(COUNT * 100);
+            let (found, visited) = index.search_counting(&interval(key, key));
+            let expected = if key % 100 <= 60 {
+                ids(&[key / 100])
+            } else {
+                ids(&[])
+            };
+            assert_eq!(found, expected, "key {key}");
+            // The intervals are apart, so at most one child of a node can
+            // hold the key: one node on each level.
+            assert!(visited <= shape.levels, "key {key}: {visited} nodes");
+            most = most.max(visited);
+
+            // A range that reaches three intervals: two nodes on a level at
+            // most, where the range crosses from one child to the next.
+            let n = numbers.below(COUNT - 2);
+            let (found, visited) = index.search_counting(&interval(n * 100 + 60, n * 100 + 200));
+            assert_eq!(found, ids(&[n, n + 1, n + 2]));
+            assert!(visited <= 2 * shape.levels, "from {n}: {visited} nodes");
+            most = most.max(visited);
+        }
+        assert!(most >= shape.levels, "a search that finds goes to a leaf");
+        assert!(most * 200 < shape.nodes, "{most} of {} nodes", shape.nodes);
     }
 }

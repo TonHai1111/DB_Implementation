@@ -110,3 +110,77 @@ fn searches_over_a_few_hundred_bucket_ranges_match_a_direct_comparison() {
     }
     assert!(none > 0, "some lookups should find no bucket");
 }
+
+#[test]
+fn searches_over_100_000_bucket_ranges_match_a_direct_comparison() {
+    const BUCKETS: u64 = 100_000;
+    const KEYS: u64 = 10_000_000;
+    let mut numbers = Numbers(24);
+
+    // Bucket ranges as a store with several open buckets leaves them: most
+    // are narrow, some are wide and hold many others inside, some are one
+    // key wide, and every tenth repeats the range before it.
+    let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
+    for id in 0..BUCKETS {
+        if id % 10 == 9 {
+            let (low, high, _) = ranges[ranges.len() - 1];
+            ranges.push((low, high, id));
+            continue;
+        }
+        let low = numbers.below(KEYS);
+        let width = match numbers.below(100) {
+            0 => numbers.below(KEYS / 10),
+            1..=9 => 0,
+            _ => numbers.below(300),
+        };
+        ranges.push((low, low + width, id));
+    }
+
+    let mut index = IntervalIndex::new();
+    for &(low, high, id) in &ranges {
+        index.insert(Interval::new(low, high).expect("low <= high"), BucketId(id));
+    }
+    assert_eq!(index.len(), BUCKETS as usize);
+
+    let check = |low: u64, high: u64| -> usize {
+        let found = index.search(&Interval::new(low, high).expect("low <= high"));
+        assert_eq!(
+            found,
+            expected(&ranges, low, high),
+            "search [{low}, {high}]"
+        );
+        found.len()
+    };
+
+    // A search over everything finds every bucket, in order of id.
+    assert_eq!(check(0, u64::MAX), BUCKETS as usize);
+    // Above every range: nothing.
+    assert_eq!(check(KEYS * 2, u64::MAX), 0);
+    // The lowest and the highest key there can be.
+    check(0, 0);
+    check(u64::MAX, u64::MAX);
+
+    // The ends of some buckets' ranges, as lookups of one key, and the key
+    // just outside each end.
+    for &(low, high, _) in ranges.iter().step_by(1_000) {
+        assert!(check(low, low) >= 1);
+        assert!(check(high, high) >= 1);
+        check(low.saturating_sub(1), low.saturating_sub(1));
+        check(high + 1, high + 1);
+    }
+
+    // Lookups of one key and range reads of several widths, all over the keys.
+    let mut fewest = usize::MAX;
+    let mut most = 0;
+    for _ in 0..100 {
+        let key = numbers.below(KEYS + KEYS / 5);
+        let found = check(key, key);
+        fewest = fewest.min(found);
+        most = most.max(found);
+        let low = numbers.below(KEYS);
+        check(low, low + numbers.below(50));
+        check(low, low + numbers.below(50_000));
+    }
+    assert_eq!(fewest, 0, "some lookups should find no bucket");
+    assert!(most > 1, "some lookups should find several buckets");
+}
