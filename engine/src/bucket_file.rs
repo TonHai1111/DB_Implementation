@@ -3,20 +3,49 @@
 //! A bucket file is written once and never changed. [`write_bucket_file`]
 //! refuses to write over a file that is already there.
 //!
-//! # The file format, version 1
+//! The format has two versions. New files are written as version 2. A
+//! version 1 file is still read.
+//!
+//! # The file format, version 2
 //!
 //! Every number has a fixed size and is in little-endian byte order.
 //!
 //! ```text
 //! bytes      what
 //! 8          the marker: the ASCII text "PLIBUCKT"
-//! 4          the format version, u32: 1
+//! 4          the format version, u32: 2
 //! 8          the number of entries, u64
 //! ...        the entries, one after the other, in arrival order
 //! 4          the checksum, u32: the CRC-32 of every byte before it
 //! ```
 //!
-//! One entry:
+//! One entry that is a put:
+//!
+//! ```text
+//! bytes      what
+//! 8          the key, u64
+//! 8          the sequence number, u64
+//! 1          the kind of the entry, u8: 0, a put
+//! 8          the length of the value in bytes, u64
+//! length     the value
+//! ```
+//!
+//! One entry that is a delete. It has no value, and no length of one:
+//!
+//! ```text
+//! bytes      what
+//! 8          the key, u64
+//! 8          the sequence number, u64
+//! 1          the kind of the entry, u8: 1, a delete
+//! ```
+//!
+//! A file with any other kind in an entry is refused.
+//!
+//! # The file format, version 1
+//!
+//! Version 1 is the format from before a key could be deleted. It differs
+//! from version 2 in two things: the format version in the file is 1, and an
+//! entry has no kind. Every entry is a put:
 //!
 //! ```text
 //! bytes      what
@@ -25,6 +54,8 @@
 //! 8          the length of the value in bytes, u64
 //! length     the value
 //! ```
+//!
+//! # Both versions
 //!
 //! The checksum is the CRC-32 of zip and PNG (polynomial `0xEDB88320`,
 //! reflected). It is the last four bytes of the file.
@@ -42,8 +73,17 @@ use crate::bucket::Bucket;
 /// The first bytes of every bucket file.
 const MARKER: [u8; 8] = *b"PLIBUCKT";
 
-/// The format version this code writes and reads.
-const VERSION: u32 = 1;
+/// The format version this code writes.
+const VERSION: u32 = 2;
+
+/// The format version from before entries had a kind. It is still read.
+const VERSION_1: u32 = 1;
+
+/// The kind of an entry that is a put, in a version 2 file.
+const KIND_PUT: u8 = 0;
+
+/// The kind of an entry that is a delete, in a version 2 file.
+const KIND_DELETE: u8 = 1;
 
 /// The bytes before the entries: marker, version and number of entries.
 const HEADER_LEN: usize = MARKER.len() + 4 + 8;
@@ -62,6 +102,8 @@ pub enum BucketFileError {
     UnknownVersion(u32),
     /// The file is cut short: it ends before its content does.
     Truncated,
+    /// An entry of the file has a kind that is neither put nor delete.
+    UnknownEntryKind(u8),
     /// The checksum does not match the content: the file is damaged.
     ChecksumMismatch,
 }
@@ -75,6 +117,9 @@ impl fmt::Display for BucketFileError {
                 write!(f, "the bucket file has the unknown version {version}")
             }
             BucketFileError::Truncated => write!(f, "the bucket file is cut short"),
+            BucketFileError::UnknownEntryKind(kind) => {
+                write!(f, "the bucket file has an entry of the unknown kind {kind}")
+            }
             BucketFileError::ChecksumMismatch => {
                 write!(f, "the checksum of the bucket file does not match")
             }
@@ -104,14 +149,15 @@ pub fn write_bucket_file(path: impl AsRef<Path>, bucket: &Bucket) -> io::Result<
 /// Reads the bucket file at `path` and returns its bucket.
 ///
 /// The bucket has the entries that were written, in the same order, and the
-/// number of them as its capacity. A file that is damaged in any way is an
-/// error, never a bucket with wrong data.
+/// number of them as its capacity. In a version 1 file every entry is a put.
+/// A file that is damaged in any way is an error, never a bucket with wrong
+/// data.
 pub fn read_bucket_file(path: impl AsRef<Path>) -> Result<Bucket, BucketFileError> {
     let bytes = fs::read(path).map_err(BucketFileError::Io)?;
     decode(&bytes)
 }
 
-/// The bytes of the bucket file of this bucket.
+/// The bytes of the bucket file of this bucket, in version 2.
 fn encode(bucket: &Bucket) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&MARKER);
@@ -120,8 +166,14 @@ fn encode(bucket: &Bucket) -> Vec<u8> {
     for entry in bucket.entries() {
         bytes.extend_from_slice(&entry.key().to_le_bytes());
         bytes.extend_from_slice(&entry.sequence().to_le_bytes());
-        bytes.extend_from_slice(&(entry.value().len() as u64).to_le_bytes());
-        bytes.extend_from_slice(entry.value());
+        match entry.value() {
+            Some(value) => {
+                bytes.push(KIND_PUT);
+                bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+                bytes.extend_from_slice(value);
+            }
+            None => bytes.push(KIND_DELETE),
+        }
     }
     let checksum = crc32(&bytes);
     bytes.extend_from_slice(&checksum.to_le_bytes());
@@ -137,7 +189,7 @@ fn decode(bytes: &[u8]) -> Result<Bucket, BucketFileError> {
     let mut rest = Reader(bytes);
     rest.take(MARKER.len())?;
     let version = rest.u32()?;
-    if version != VERSION {
+    if version != VERSION && version != VERSION_1 {
         return Err(BucketFileError::UnknownVersion(version));
     }
     if bytes.len() < HEADER_LEN + CHECKSUM_LEN {
@@ -158,11 +210,28 @@ fn decode(bytes: &[u8]) -> Result<Bucket, BucketFileError> {
     for _ in 0..count {
         let key = rest.u64()?;
         let sequence = rest.u64()?;
-        let length = usize::try_from(rest.u64()?).map_err(|_| BucketFileError::Truncated)?;
-        let value = rest.take(length)?;
-        bucket
-            .insert(key, sequence, value)
-            .expect("the capacity is the number of entries");
+        // A version 1 entry has no kind: it is a put.
+        let kind = if version == VERSION_1 {
+            KIND_PUT
+        } else {
+            rest.u8()?
+        };
+        match kind {
+            KIND_PUT => {
+                let length =
+                    usize::try_from(rest.u64()?).map_err(|_| BucketFileError::Truncated)?;
+                let value = rest.take(length)?;
+                bucket.insert(key, sequence, value)
+            }
+            KIND_DELETE => bucket.delete(key, sequence),
+            // The entries cannot be walked any further. A damaged file is
+            // reported as damaged, a whole one by the kind it holds.
+            unknown if crc32(content) == checksum => {
+                return Err(BucketFileError::UnknownEntryKind(unknown));
+            }
+            _ => return Err(BucketFileError::ChecksumMismatch),
+        }
+        .expect("the capacity is the number of entries");
     }
     if !rest.0.is_empty() || crc32(content) != checksum {
         return Err(BucketFileError::ChecksumMismatch);
@@ -182,6 +251,10 @@ impl<'a> Reader<'a> {
         let (taken, rest) = self.0.split_at(length);
         self.0 = rest;
         Ok(taken)
+    }
+
+    fn u8(&mut self) -> Result<u8, BucketFileError> {
+        Ok(self.take(1)?[0])
     }
 
     fn u32(&mut self) -> Result<u32, BucketFileError> {
@@ -217,6 +290,7 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interval::Interval;
 
     fn bucket_of(entries: &[(u64, u64, &[u8])]) -> Bucket {
         let mut bucket = Bucket::new(entries.len());
@@ -233,6 +307,32 @@ mod tests {
             (30, 3, b"thirty, newer"),
             (u64::MAX, u64::MAX, &[0, 255, 7]),
         ])
+    }
+
+    /// A bucket with puts and deletes: key 10 is deleted and put again, key
+    /// 30 is put and deleted, key 50 is only deleted.
+    fn sample_with_deletes() -> Bucket {
+        let mut bucket = Bucket::new(6);
+        bucket.insert(10, 1, b"ten").expect("room");
+        bucket.insert(30, 2, b"thirty").expect("room");
+        bucket.delete(10, 3).expect("room");
+        bucket.delete(50, 4).expect("room");
+        bucket.insert(10, 5, b"").expect("room");
+        bucket.delete(30, 6).expect("room");
+        bucket
+    }
+
+    /// The bytes of a file with this version and these entry bytes, with a
+    /// checksum that matches.
+    fn file_of(version: u32, count: u64, entries: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"PLIBUCKT");
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(entries);
+        let checksum = crc32(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        bytes
     }
 
     /// Writes the bucket into a temporary folder and reads it back.
@@ -262,7 +362,8 @@ mod tests {
         let bucket = bucket_of(&[(5, 1, b""), (1, 2, b""), (5, 3, b"")]);
         let read = round_trip(&bucket);
         assert_eq!(read.entries(), bucket.entries());
-        assert_eq!(read.get(5), Some((&b""[..], 3)));
+        let newest = read.get(5).expect("an entry");
+        assert_eq!((newest.value(), newest.sequence()), (Some(&b""[..]), 3));
     }
 
     #[test]
@@ -271,14 +372,14 @@ mod tests {
         let bucket = bucket_of(&[(1, 1, b"small"), (2, 2, &large), (3, 3, b"after")]);
         let read = round_trip(&bucket);
         assert_eq!(read.entries(), bucket.entries());
-        assert_eq!(read.entries()[1].value(), &large[..]);
+        assert_eq!(read.entries()[1].value(), Some(&large[..]));
     }
 
     #[test]
     fn the_bucket_read_back_has_the_same_entries_in_the_same_order() {
         let bucket = sample();
         let read = round_trip(&bucket);
-        let entries: Vec<(u64, u64, &[u8])> = read
+        let entries: Vec<(u64, u64, Option<&[u8]>)> = read
             .entries()
             .iter()
             .map(|entry| (entry.key(), entry.sequence(), entry.value()))
@@ -286,10 +387,10 @@ mod tests {
         assert_eq!(
             entries,
             [
-                (30, 1, &b"thirty"[..]),
-                (10, 2, &b""[..]),
-                (30, 3, &b"thirty, newer"[..]),
-                (u64::MAX, u64::MAX, &[0, 255, 7][..]),
+                (30, 1, Some(&b"thirty"[..])),
+                (10, 2, Some(&b""[..])),
+                (30, 3, Some(&b"thirty, newer"[..])),
+                (u64::MAX, u64::MAX, Some(&[0, 255, 7][..])),
             ]
         );
         assert_eq!(read.interval(), bucket.interval());
@@ -298,19 +399,156 @@ mod tests {
     }
 
     #[test]
+    fn a_bucket_with_delete_entries_makes_the_round_trip() {
+        let bucket = sample_with_deletes();
+        let read = round_trip(&bucket);
+        assert_eq!(read.entries(), bucket.entries());
+        let entries: Vec<(u64, u64, Option<&[u8]>)> = read
+            .entries()
+            .iter()
+            .map(|entry| (entry.key(), entry.sequence(), entry.value()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (10, 1, Some(&b"ten"[..])),
+                (30, 2, Some(&b"thirty"[..])),
+                (10, 3, None),
+                (50, 4, None),
+                (10, 5, Some(&b""[..])),
+                (30, 6, None),
+            ]
+        );
+        assert_eq!(read.interval(), bucket.interval());
+        assert_eq!(read.capacity(), 6);
+        // The three cases of `get`: a put, a delete, no entry.
+        assert_eq!(read.get(10).expect("an entry").value(), Some(&b""[..]));
+        assert!(read.get(30).expect("an entry").is_delete());
+        assert!(read.get(50).expect("an entry").is_delete());
+        assert_eq!(read.get(20), None);
+    }
+
+    #[test]
+    fn a_bucket_of_delete_entries_only_makes_the_round_trip() {
+        let mut bucket = Bucket::new(2);
+        bucket.delete(7, 1).expect("room");
+        bucket.delete(3, 2).expect("room");
+        let read = round_trip(&bucket);
+        assert_eq!(read.entries(), bucket.entries());
+        assert_eq!(read.interval(), bucket.interval());
+    }
+
+    #[test]
     fn the_file_has_the_documented_bytes() {
-        let bytes = encode(&bucket_of(&[(0x0102, 0x0304, b"ab")]));
+        let mut bucket = Bucket::new(2);
+        bucket.insert(0x0102, 0x0304, b"ab").expect("room");
+        bucket.delete(0x0506, 0x0708).expect("room");
+        let bytes = encode(&bucket);
         let mut expected = Vec::new();
         expected.extend_from_slice(b"PLIBUCKT");
-        expected.extend_from_slice(&[1, 0, 0, 0]);
-        expected.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[2, 0, 0, 0]);
+        expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
+        // A put: key, sequence number, kind 0, length, value.
         expected.extend_from_slice(&[0x02, 0x01, 0, 0, 0, 0, 0, 0]);
         expected.extend_from_slice(&[0x04, 0x03, 0, 0, 0, 0, 0, 0]);
+        expected.push(0);
         expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
         expected.extend_from_slice(b"ab");
+        // A delete: key, sequence number, kind 1.
+        expected.extend_from_slice(&[0x06, 0x05, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0x08, 0x07, 0, 0, 0, 0, 0, 0]);
+        expected.push(1);
         let checksum = crc32(&expected);
         expected.extend_from_slice(&checksum.to_le_bytes());
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn a_version_1_file_is_read_with_every_entry_a_put() {
+        // A whole version 1 file, byte for byte: two entries with no kind.
+        #[rustfmt::skip]
+        let mut bytes: Vec<u8> = vec![
+            // The marker, "PLIBUCKT".
+            0x50, 0x4C, 0x49, 0x42, 0x55, 0x43, 0x4B, 0x54,
+            // The format version: 1.
+            1, 0, 0, 0,
+            // The number of entries: 2.
+            2, 0, 0, 0, 0, 0, 0, 0,
+            // Key 0x0102, sequence number 0x0304, length 2, the value "ab".
+            0x02, 0x01, 0, 0, 0, 0, 0, 0,
+            0x04, 0x03, 0, 0, 0, 0, 0, 0,
+            2, 0, 0, 0, 0, 0, 0, 0,
+            0x61, 0x62,
+            // Key 1, sequence number 9, length 0: an empty value. In version
+            // 2 the byte after the sequence number would be the kind, and 0
+            // there with these bytes after it would not be this entry.
+            1, 0, 0, 0, 0, 0, 0, 0,
+            9, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let checksum = crc32(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("bucket");
+        fs::write(&path, &bytes).expect("the file is written");
+        let read = read_bucket_file(&path).expect("a version 1 file is read");
+
+        let entries: Vec<(u64, u64, Option<&[u8]>)> = read
+            .entries()
+            .iter()
+            .map(|entry| (entry.key(), entry.sequence(), entry.value()))
+            .collect();
+        assert_eq!(
+            entries,
+            [(0x0102, 0x0304, Some(&b"ab"[..])), (1, 9, Some(&b""[..]))]
+        );
+        assert!(read.entries().iter().all(|entry| !entry.is_delete()));
+        assert_eq!(read.capacity(), 2);
+        assert_eq!(read.interval(), Interval::new(1, 0x0102));
+    }
+
+    #[test]
+    fn a_damaged_or_cut_version_1_file_is_refused() {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&7u64.to_le_bytes());
+        entry.extend_from_slice(&1u64.to_le_bytes());
+        entry.extend_from_slice(&5u64.to_le_bytes());
+        entry.extend_from_slice(b"value");
+        let bytes = file_of(1, 1, &entry);
+        assert!(decode(&bytes).is_ok());
+        for length in 0..bytes.len() {
+            assert!(matches!(
+                decode(&bytes[..length]),
+                Err(BucketFileError::Truncated)
+            ));
+        }
+        for position in 0..bytes.len() {
+            let mut damaged = bytes.clone();
+            damaged[position] ^= 0x01;
+            assert!(decode(&damaged).is_err(), "byte {position} changed");
+        }
+    }
+
+    #[test]
+    fn an_unknown_entry_kind_is_refused() {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&7u64.to_le_bytes());
+        entry.extend_from_slice(&1u64.to_le_bytes());
+        entry.push(2);
+        // A whole file with a checksum that matches: the kind is reported.
+        let bytes = file_of(2, 1, &entry);
+        assert!(matches!(
+            decode(&bytes),
+            Err(BucketFileError::UnknownEntryKind(2))
+        ));
+        // A kind byte damaged in a good file: the file is damaged.
+        let mut damaged = encode(&sample_with_deletes());
+        damaged[HEADER_LEN + 16] ^= 0x80;
+        assert!(matches!(
+            decode(&damaged),
+            Err(BucketFileError::ChecksumMismatch)
+        ));
     }
 
     #[test]
@@ -338,7 +576,7 @@ mod tests {
 
     #[test]
     fn one_changed_byte_anywhere_is_refused() {
-        for bucket in [sample(), Bucket::new(0)] {
+        for bucket in [sample(), sample_with_deletes(), Bucket::new(0)] {
             let bytes = encode(&bucket);
             for position in 0..bytes.len() {
                 for change in [0x01, 0x80, 0xFF] {
@@ -377,7 +615,7 @@ mod tests {
 
     #[test]
     fn a_file_cut_short_at_any_length_is_truncated() {
-        for bucket in [sample(), Bucket::new(0)] {
+        for bucket in [sample(), sample_with_deletes(), Bucket::new(0)] {
             let bytes = encode(&bucket);
             for length in 0..bytes.len() {
                 let result = decode(&bytes[..length]);
@@ -417,7 +655,7 @@ mod tests {
 
     #[test]
     fn an_unknown_version_is_refused() {
-        for version in [0u32, 2, u32::MAX] {
+        for version in [0u32, 3, u32::MAX] {
             // A whole file of that version, with a checksum that matches.
             let mut bytes = encode(&sample());
             bytes.truncate(bytes.len() - CHECKSUM_LEN);
@@ -454,6 +692,10 @@ mod tests {
         assert_eq!(
             BucketFileError::Truncated.to_string(),
             "the bucket file is cut short"
+        );
+        assert_eq!(
+            BucketFileError::UnknownEntryKind(9).to_string(),
+            "the bucket file has an entry of the unknown kind 9"
         );
         assert_eq!(
             BucketFileError::ChecksumMismatch.to_string(),

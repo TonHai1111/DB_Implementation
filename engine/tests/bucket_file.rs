@@ -11,12 +11,16 @@ fn a_bucket_is_written_to_a_file_and_read_back_and_damage_is_refused() {
     bucket.insert(30, 1, b"thirty").expect("room");
     bucket.insert(10, 2, b"").expect("room");
     bucket.insert(30, 3, b"thirty, newer").expect("room");
+    bucket.delete(10, 4).expect("room");
 
     write_bucket_file(&path, &bucket).expect("the file is written");
     let read = read_bucket_file(&path).expect("the file is read");
     assert_eq!(read.entries(), bucket.entries());
     assert_eq!(read.interval(), bucket.interval());
-    assert_eq!(read.get(30), Some((&b"thirty, newer"[..], 3)));
+    let newest = read.get(30).expect("an entry");
+    assert_eq!(newest.value(), Some(&b"thirty, newer"[..]));
+    assert_eq!(newest.sequence(), 3);
+    assert!(read.get(10).expect("an entry").is_delete());
 
     // A bucket file is never changed: a second write to the path fails.
     assert!(write_bucket_file(&path, &bucket).is_err());
@@ -53,11 +57,11 @@ fn a_bucket_is_written_to_a_file_and_read_back_and_damage_is_refused() {
     ));
 
     let mut bytes = whole;
-    bytes[8] = 2;
+    bytes[8] = 3;
     let newer = folder.path().join("newer");
     fs::write(&newer, &bytes).expect("written");
     assert!(matches!(
         read_bucket_file(&newer),
-        Err(BucketFileError::UnknownVersion(2))
+        Err(BucketFileError::UnknownVersion(3))
     ));
 }
