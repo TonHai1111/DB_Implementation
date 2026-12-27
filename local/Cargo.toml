@@ -6,6 +6,7 @@ description = "The portable PLI key-value store: a library a program opens on a 
 publish = false
 
 [dependencies]
+pli-engine = { path = "../engine" }
 
 [dev-dependencies]
 tempfile = "3"

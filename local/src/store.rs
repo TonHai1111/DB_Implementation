@@ -1,45 +1,142 @@
 //! The store a program opens on a folder.
+//!
+//! Entries go into one open bucket in memory. A full bucket is written into
+//! the folder as one bucket file, `bucket-000001`, `bucket-000002` and so on,
+//! and its key range goes into the range index. A lookup reads the open
+//! bucket and the bucket files the index names for the key.
 
-use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::Error;
+use pli_engine::{read_bucket_file, write_bucket_file, Bucket, BucketId, Interval, IntervalIndex};
+
+use crate::{Error, Options};
+
+/// What the name of every bucket file starts with. The bucket id follows.
+const BUCKET_FILE_PREFIX: &str = "bucket-";
 
 /// A key-value store opened on a folder. Keys are `u64`, values are bytes.
 ///
-/// For now the data is kept in memory only. Nothing about the data is written
-/// into the folder, so a store that is closed and opened again is empty.
+/// Entries wait in an open bucket in memory. When the bucket is full it is
+/// written into the folder as one bucket file, and a new empty bucket takes
+/// its place.
+///
+/// Data is still lost on close: the open bucket is dropped, and a folder
+/// that holds bucket files cannot be opened again. Both hold until the
+/// reopen issue (milestone 1, issue 8).
 #[derive(Debug)]
 pub struct Store {
-    entries: HashMap<u64, Vec<u8>>,
+    folder: PathBuf,
+    bucket_capacity: usize,
+    /// The bucket in memory that new entries go into.
+    open: Bucket,
+    /// The id the open bucket gets when it is written. The first is 1.
+    open_id: u64,
+    /// The key ranges of the bucket files.
+    index: IntervalIndex,
+    /// The sequence number of the last entry put. The first entry gets 1.
+    last_sequence: u64,
 }
 
 impl Store {
-    /// Opens the store on `folder`, and creates the folder if it is missing.
+    /// Opens the store on `folder` with the default options, and creates the
+    /// folder if it is missing.
+    ///
+    /// A folder that already holds bucket files is an error: reopening is not
+    /// supported yet.
     pub fn open(folder: impl AsRef<Path>) -> Result<Store, Error> {
+        Store::open_with(folder, Options::default())
+    }
+
+    /// Opens the store on `folder` as [`Store::open`] does, with these
+    /// options. A bucket capacity of 0 is an error.
+    pub fn open_with(folder: impl AsRef<Path>, options: Options) -> Result<Store, Error> {
+        if options.bucket_capacity == 0 {
+            return Err(Error::ZeroBucketCapacity);
+        }
+        let folder = folder.as_ref();
         fs::create_dir_all(folder)?;
+        for entry in fs::read_dir(folder)? {
+            let name = entry?.file_name();
+            if name.to_string_lossy().starts_with(BUCKET_FILE_PREFIX) {
+                return Err(Error::ReopenNotSupported);
+            }
+        }
         Ok(Store {
-            entries: HashMap::new(),
+            folder: folder.to_path_buf(),
+            bucket_capacity: options.bucket_capacity,
+            open: Bucket::new(options.bucket_capacity),
+            open_id: 1,
+            index: IntervalIndex::new(),
+            last_sequence: 0,
         })
     }
 
     /// Stores `value` under `key`. An earlier value of the same key is
     /// replaced.
+    ///
+    /// The entry gets the next sequence number and goes into the open bucket.
+    /// When that fills the bucket, the bucket is written to disk.
     pub fn put(&mut self, key: u64, value: &[u8]) -> Result<(), Error> {
-        self.entries.insert(key, value.to_vec());
+        // Only after an earlier write of the full bucket failed.
+        if self.open.is_full() {
+            self.flush()?;
+        }
+        let sequence = self.last_sequence + 1;
+        self.open
+            .insert(key, sequence, value)
+            .expect("the open bucket has room");
+        self.last_sequence = sequence;
+        if self.open.is_full() {
+            self.flush()?;
+        }
         Ok(())
     }
 
     /// Returns the value stored under `key`, or `None` when the key was
     /// never put.
+    ///
+    /// It looks in the open bucket and in the bucket files the index names
+    /// for the key, and returns the value with the highest sequence number.
     pub fn get(&self, key: u64) -> Result<Option<Vec<u8>>, Error> {
-        Ok(self.entries.get(&key).cloned())
+        let mut newest: Option<(Vec<u8>, u64)> = self
+            .open
+            .get(key)
+            .map(|(value, sequence)| (value.to_vec(), sequence));
+        let point = Interval::new(key, key).expect("a key is not above itself");
+        for id in self.index.search(&point) {
+            let bucket = read_bucket_file(self.bucket_path(id))?;
+            if let Some((value, sequence)) = bucket.get(key) {
+                if newest.as_ref().is_none_or(|&(_, held)| sequence > held) {
+                    newest = Some((value.to_vec(), sequence));
+                }
+            }
+        }
+        Ok(newest.map(|(value, _)| value))
     }
 
-    /// Closes the store. The data in memory is dropped.
+    /// Closes the store. The open bucket is dropped, so its entries are lost.
     pub fn close(self) -> Result<(), Error> {
         Ok(())
+    }
+
+    /// Writes the open bucket to its file, adds its key range to the index
+    /// and makes a new empty bucket the open one.
+    fn flush(&mut self) -> Result<(), Error> {
+        let Some(interval) = self.open.interval() else {
+            return Ok(());
+        };
+        let id = BucketId(self.open_id);
+        write_bucket_file(self.bucket_path(id), &self.open)?;
+        self.index.insert(interval, id);
+        self.open = Bucket::new(self.bucket_capacity);
+        self.open_id += 1;
+        Ok(())
+    }
+
+    /// The path of the file of the bucket `id`.
+    fn bucket_path(&self, id: BucketId) -> PathBuf {
+        self.folder.join(format!("{BUCKET_FILE_PREFIX}{:06}", id.0))
     }
 }
 
@@ -53,6 +150,31 @@ mod tests {
 
     fn folder() -> tempfile::TempDir {
         tempfile::tempdir().expect("a temporary folder")
+    }
+
+    fn open_with_capacity(folder: &tempfile::TempDir, bucket_capacity: usize) -> Store {
+        Store::open_with(folder.path(), Options { bucket_capacity }).expect("open the store")
+    }
+
+    /// The names of the files in the folder, sorted.
+    fn files(folder: &tempfile::TempDir) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder.path())
+            .expect("read the folder")
+            .map(|entry| entry.expect("a folder entry").file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The key and the sequence number of every entry of a bucket file.
+    fn entries_of(folder: &tempfile::TempDir, name: &str) -> Vec<(u64, u64)> {
+        read_bucket_file(folder.path().join(name))
+            .expect("read the bucket file")
+            .entries()
+            .iter()
+            .map(|entry| (entry.key(), entry.sequence()))
+            .collect()
     }
 
     #[test]
@@ -119,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_written_into_the_folder() {
+    fn nothing_is_written_while_the_bucket_is_not_full() {
         let folder = folder();
         let mut store = open(&folder);
         store.put(5, b"five").expect("put");
@@ -136,5 +258,186 @@ mod tests {
         store.close().expect("close");
         let store = open(&folder);
         assert_eq!(store.get(5).expect("get"), None);
+    }
+
+    #[test]
+    fn open_uses_the_default_bucket_capacity() {
+        let folder = folder();
+        let mut store = open(&folder);
+        for key in 0..999 {
+            store.put(key, b"value").expect("put");
+        }
+        assert_eq!(files(&folder), [] as [&str; 0]);
+        store.put(999, b"value").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001"]);
+    }
+
+    #[test]
+    fn a_bucket_capacity_of_zero_is_refused() {
+        let folder = folder();
+        let result = Store::open_with(folder.path(), Options { bucket_capacity: 0 });
+        assert!(matches!(result, Err(Error::ZeroBucketCapacity)));
+    }
+
+    #[test]
+    fn no_file_is_written_before_the_bucket_is_full() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 3);
+        store.put(5, b"five").expect("put");
+        store.put(6, b"six").expect("put");
+        assert_eq!(files(&folder), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn one_file_is_written_exactly_when_the_bucket_is_full() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 3);
+        store.put(5, b"five").expect("put");
+        store.put(6, b"six").expect("put");
+        store.put(4, b"four").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001"]);
+        // The new open bucket is empty: two more entries write nothing.
+        store.put(7, b"seven").expect("put");
+        store.put(8, b"eight").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001"]);
+        store.put(9, b"nine").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
+    }
+
+    #[test]
+    fn sequence_numbers_start_at_1_and_bucket_ids_grow_by_one() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        for key in [40, 10, 30, 10, 20, 50] {
+            store.put(key, b"value").expect("put");
+        }
+        assert_eq!(
+            files(&folder),
+            ["bucket-000001", "bucket-000002", "bucket-000003"]
+        );
+        assert_eq!(entries_of(&folder, "bucket-000001"), [(40, 1), (10, 2)]);
+        assert_eq!(entries_of(&folder, "bucket-000002"), [(30, 3), (10, 4)]);
+        assert_eq!(entries_of(&folder, "bucket-000003"), [(20, 5), (50, 6)]);
+    }
+
+    #[test]
+    fn the_key_range_of_a_written_bucket_is_added_to_the_index() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        store.put(10, b"a").expect("put");
+        assert!(store.index.is_empty());
+        store.put(20, b"b").expect("put");
+        store.put(15, b"c").expect("put");
+        store.put(40, b"d").expect("put");
+        assert_eq!(store.index.len(), 2);
+        assert!(store.open.is_empty());
+
+        let search = |low, high| {
+            store
+                .index
+                .search(&Interval::new(low, high).expect("low <= high"))
+        };
+        assert_eq!(search(10, 14), [BucketId(1)]);
+        assert_eq!(search(15, 20), [BucketId(1), BucketId(2)]);
+        assert_eq!(search(21, 40), [BucketId(2)]);
+        assert_eq!(search(41, u64::MAX), []);
+        assert_eq!(search(0, 9), []);
+    }
+
+    #[test]
+    fn get_finds_a_key_in_memory_in_a_file_and_not_a_missing_one() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        store.put(10, b"in a file").expect("put");
+        store.put(30, b"in a file too").expect("put");
+        store.put(20, b"in memory").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001"]);
+
+        assert_eq!(store.get(20).expect("get"), Some(b"in memory".to_vec()));
+        assert_eq!(store.get(10).expect("get"), Some(b"in a file".to_vec()));
+        assert_eq!(store.get(30).expect("get"), Some(b"in a file too".to_vec()));
+        // Outside every range, and inside the range of the file.
+        assert_eq!(store.get(99).expect("get"), None);
+        assert_eq!(store.get(15).expect("get"), None);
+    }
+
+    #[test]
+    fn get_returns_the_value_with_the_highest_sequence_number() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        // Old value in a file, new value in memory.
+        store.put(1, b"old").expect("put");
+        store.put(2, b"two").expect("put");
+        store.put(1, b"new").expect("put");
+        assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
+        // Old and new value in two files, nothing in memory.
+        store.put(3, b"three").expect("put");
+        assert_eq!(files(&folder).len(), 2);
+        assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
+        assert_eq!(store.get(2).expect("get"), Some(b"two".to_vec()));
+        // Old and new value in the same file.
+        store.put(2, b"second").expect("put");
+        store.put(2, b"third").expect("put");
+        assert_eq!(files(&folder).len(), 3);
+        assert_eq!(store.get(2).expect("get"), Some(b"third".to_vec()));
+    }
+
+    #[test]
+    fn flushed_entries_are_read_from_their_file_not_from_memory() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        store.put(1, b"one").expect("put");
+        store.put(2, b"two").expect("put");
+        store.put(9, b"nine").expect("put");
+        assert_eq!(store.open.len(), 1);
+        assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
+
+        // Without the file the flushed entries are gone, the others are not.
+        std::fs::remove_file(folder.path().join("bucket-000001")).expect("remove the file");
+        assert!(matches!(store.get(1), Err(Error::BucketFile(_))));
+        assert!(matches!(store.get(2), Err(Error::BucketFile(_))));
+        assert_eq!(store.get(9).expect("get"), Some(b"nine".to_vec()));
+    }
+
+    #[test]
+    fn with_a_capacity_of_1_every_put_writes_a_file() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 1);
+        store.put(7, b"seven").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001"]);
+        store.put(3, b"three").expect("put");
+        store.put(7, b"seven again").expect("put");
+        assert_eq!(
+            files(&folder),
+            ["bucket-000001", "bucket-000002", "bucket-000003"]
+        );
+        assert!(store.open.is_empty());
+
+        assert_eq!(store.get(7).expect("get"), Some(b"seven again".to_vec()));
+        assert_eq!(store.get(3).expect("get"), Some(b"three".to_vec()));
+        assert_eq!(store.get(5).expect("get"), None);
+    }
+
+    #[test]
+    fn open_refuses_a_folder_that_holds_bucket_files() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 1);
+        store.put(7, b"seven").expect("put");
+        store.close().expect("close");
+
+        let error = Store::open(folder.path()).expect_err("reopening is not supported");
+        assert!(matches!(error, Error::ReopenNotSupported));
+        assert!(error.to_string().contains("not supported yet"));
+        let with_options = Store::open_with(folder.path(), Options::default());
+        assert!(matches!(with_options, Err(Error::ReopenNotSupported)));
+    }
+
+    #[test]
+    fn open_accepts_a_folder_with_other_files() {
+        let folder = folder();
+        std::fs::write(folder.path().join("notes.txt"), b"x").expect("write a file");
+        let mut store = open(&folder);
+        store.put(1, b"one").expect("put");
+        assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
     }
 }

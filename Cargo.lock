@@ -79,6 +79,7 @@ dependencies = [
 name = "pli-local"
 version = "0.1.0"
 dependencies = [
+ "pli-engine",
  "tempfile",
 ]
 
