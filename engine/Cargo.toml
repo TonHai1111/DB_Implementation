@@ -6,3 +6,6 @@ description = "Buckets, IB-Tree, IB+-Tree and file format of the PLI key-value s
 publish = false
 
 [dependencies]
+
+[dev-dependencies]
+tempfile = "3"

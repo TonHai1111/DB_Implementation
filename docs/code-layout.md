@@ -3,10 +3,11 @@
 These are the rules for the Rust code in this repository. Every change follows
 them, whether a person or an agent writes it.
 
-Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with two
-modules, `interval` and `bucket`, the `local` crate with a `Store` that keeps
-its data in memory, and the `e2e` crate with a smoke test of the engine, a
-test of the bucket and a put-and-get test of the store.
+Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with three
+modules, `interval`, `bucket` and `bucket_file`, the `local` crate with a
+`Store` that keeps its data in memory, and the `e2e` crate with a smoke test
+of the engine, a test of the bucket, a test of the bucket file and a
+put-and-get test of the store.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -37,8 +38,8 @@ One repository, one Cargo workspace at the root.
 ```
 Cargo.toml     the workspace file: lists the member crates, nothing else
 Cargo.lock     exact dependency versions, shared by all crates, committed
-engine/        crate pli-engine: key intervals and buckets now; IB-Tree,
-               IB+-Tree and file format (later)
+engine/        crate pli-engine: key intervals, buckets and the bucket
+               file now; IB-Tree and IB+-Tree (later)
 local/         crate pli-local: the portable store, in memory now; on
                disk (later)
 cloud/         crate pli-cloud: the distributed layer       (later)
@@ -66,7 +67,10 @@ pli-e2e    ──>  all of the above
 
 So far `pli-e2e` uses `pli-engine` and `pli-local`, the two crates there are.
 `pli-local` does not use `pli-engine` yet: its store is still in memory. Each
-crate that writes files in its tests uses `tempfile` as a dev-dependency.
+crate that writes files in its tests uses `tempfile` as a dev-dependency:
+`pli-engine` and `pli-e2e` so far. No crate has any other dependency from
+outside the workspace; the CRC-32 of the bucket file is written in
+`pli-engine` itself.
 
 - `pli-engine` uses no other crate of this workspace, and has no network code.
 - `pli-local` and `pli-cloud` use `pli-engine` through its public functions
@@ -83,10 +87,13 @@ engine/
     lib.rs         declares the modules and the public API; little logic
     interval.rs    one module per concept, one file per module
     bucket.rs      Bucket: entries in arrival order, up to a capacity
+    bucket_file.rs write a Bucket to a file and read it back; the file
+                   format is described at the top of the file
     ib_tree.rs     (later)
   tests/
     interval.rs    integration tests, one file per behaviour
     bucket.rs      the bucket through the public API
+    bucket_file.rs the bucket file through the public API
     put_get.rs     (later)
     data/          small test inputs (later)
   benches/         performance measurements (later)
@@ -117,6 +124,7 @@ e2e/
   tests/
     smoke.rs           end-to-end tests, one file per behaviour
     bucket.rs          the bucket as a store will use it: fill, range, lookup
+    bucket_file.rs     the bucket file: write, read back, refuse a damaged file
     store_put_get.rs   the portable store: put keys, get them back
 ```
 

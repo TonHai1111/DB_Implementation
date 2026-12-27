@@ -71,6 +71,9 @@ dependencies = [
 [[package]]
 name = "pli-engine"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "pli-local"
