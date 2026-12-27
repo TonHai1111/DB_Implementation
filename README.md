@@ -29,7 +29,7 @@ repository (`/*.pdf` and `papers/` are ignored).
 | `simulation/` | Min-Max simulation: sort, window and interval eviction policies, data-distribution generators, and NYC taxi statistics tools. |
 | `data/` | Small index metadata and bucket files used by the experiments. See `data/README.md` for the datasets that are not stored here. |
 | `results/` | Raw output of the IB-Tree and IB+-Tree experiments. |
-| `docs/` | [`roadmap.md`](docs/roadmap.md): the plan for a portable and a distributed key-value store built on this code. [`code-layout.md`](docs/code-layout.md): where the Rust source and tests go. |
+| `docs/` | [`roadmap.md`](docs/roadmap.md): the plan for a key-value store and a columnar database built on this code, each in a portable and a cloud version. [`milestones.md`](docs/milestones.md): the milestones in order, and [`milestone-1.md`](docs/milestone-1.md): the first one in detail. [`code-layout.md`](docs/code-layout.md): where the Rust source and tests go. |
 
 ## Rust (`engine/`, `e2e/`)
 
