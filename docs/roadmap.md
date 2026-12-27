@@ -27,11 +27,23 @@ The work starts from `main`. The reorganized layout was merged into `main` on
   (`@ai-hero/sandcastle`), which runs coding agents in isolated containers,
   working through a backlog of issues on branches.
 
+## Decisions (2026-12-27)
+
+- **Structure: one repository, one Cargo workspace.** See "Repository
+  structure" below and [`code-layout.md`](code-layout.md).
+- **Who merges: the factory.** Once the project's checks, the agent review and
+  CI have all passed, the factory merges the pull request, and no person reads
+  it first. The factory does not merge a draft, a conflict, or a change to
+  `.sandcastle/` or `.github/`; those wait for Hai. The setting is `merge` in
+  `.sandcastle/factory.json`.
+
 ## How the work will be done
 
 Not in one go. Changes go through a guarded workflow kept in its own repository
-(`mini-factory`, private for now): one small issue at a time, each one built, tested and independently reviewed, with its pull request
-watched until a person merges it. This repository is its first customer.
+(`mini-factory`, private for now): one small issue at a time, each one built,
+tested and independently reviewed, with its pull request watched until it is
+merged. This repository is its first customer. Its settings for this
+repository are in `.sandcastle/`.
 
 The first job through it (decided 2026-12-26): set up the Rust project
 skeleton with a first test and CI. The workflow can only check what the project
@@ -57,10 +69,11 @@ With Rust chosen, this is a design reference, not code to extend.
 
 ## Repository structure
 
-**Not decided.** The question on 2026-12-26 was: two repositories, or one?
+**Decided 2026-12-27: one repository, one Cargo workspace, with the cloud
+version built on top of the local one.** The rules for where source and tests
+go are in [`code-layout.md`](code-layout.md).
 
-Recommendation (Claude's, not yet agreed): **one repository, with the cloud
-version built on top of the local one.**
+The question on 2026-12-26 was: two repositories, or one? The reasons for one:
 
 - A distributed key-value store is normally a layer over a single-node storage
   engine: partitioning, replication and routing on top, the same engine on each
@@ -89,8 +102,6 @@ the engine is not forked.
 
 ## Open questions
 
-- Is the store built in this repository next to the paper code, or does the
-  paper code stay frozen here and the store start in a new repository?
 - What "portable" must cover: which devices and operating systems.
 - Store features the research code does not have: delete and update, crash
   recovery, concurrent writers.
