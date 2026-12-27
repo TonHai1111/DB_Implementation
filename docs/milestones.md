@@ -5,8 +5,9 @@ and a columnar database on the PLI ideas, each in a portable version and a
 cloud version. This page breaks that into milestones, in the order they are
 built. Each milestone ends with something a person can use and measure.
 
-Written 2026-12-27. Milestone 1 is planned in detail in
-[`milestone-1.md`](milestone-1.md). Milestones 2 to 8 are sketches: their
+Written 2026-12-27. Milestone 1 is built; its page is
+[`milestone-1.md`](milestone-1.md). Milestone 2 is planned in detail in
+[`milestone-2.md`](milestone-2.md). Milestones 3 to 8 are sketches: their
 content and order can still change, and each gets its own detailed page before
 its first issue is written.
 
@@ -24,8 +25,8 @@ All four share one engine: buckets, bucket files and the IB-Tree.
 | # | Milestone | At the end you can | State |
 | - | --------- | ------------------ | ----- |
 | 0 | Foundations | Run one issue through the factory, with unit, integration and end-to-end tests checked in CI | Done 2026-12-27 |
-| 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Planned |
-| 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Sketch |
+| 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Done 2026-12-27 |
+| 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Planned, issues #38 to #50 |
 | 3 | Comparison with other databases | See, in one report, how the store does against other open-source stores on the same workloads | Sketch |
 | 4 | Portable store, tuned | See it keep up with changing data, and see the comparison improve | Sketch |
 | 5 | Portable columnar database | Keep a table with typed columns on one device, and query it by a range on an indexed column | Sketch |
@@ -51,7 +52,7 @@ The Rust workspace, the `pli-engine` crate with its first type, the `pli-e2e`
 crate, CI with the jobs `check` and `e2e`, the mini factory's settings, the
 [code layout rules](code-layout.md), and a protected `main`.
 
-## Milestone 1: portable store, first working version
+## Milestone 1: portable store, first working version (done)
 
 A Rust library that stores keys the PLI way: keys go into buckets, a full
 bucket is written to disk as it is, and an index over the buckets' key ranges
@@ -65,7 +66,10 @@ finds the buckets a lookup overlaps. Nothing is sorted and merged afterwards.
 Not in it: delete, crash recovery, more than one thread.
 Detail: [`milestone-1.md`](milestone-1.md).
 
-## Milestone 2: portable store you can rely on (sketch)
+## Milestone 2: portable store you can rely on (planned)
+
+Detail: [`milestone-2.md`](milestone-2.md). Hai agreed to its choices on
+2026-12-27, and its thirteen issues are #38 to #50.
 
 - **Delete.** Removing a key, and what a scan shows afterwards.
 - **Crash recovery.** A log of writes on disk, so a crash loses nothing that
@@ -74,7 +78,8 @@ Detail: [`milestone-1.md`](milestone-1.md).
   terminal. End-to-end tests then run the real program.
 - **Portable in fact.** CI on Linux, macOS and Windows, and a file format that
   is the same on all of them.
-- **Readers while writing.** One writer and several readers at once.
+- **Several threads at once.** Several threads read and write at the same
+  time. Writes are lined up and applied one at a time (Hai, 2026-12-27).
 
 ## Milestone 3: comparison with other databases (sketch)
 
