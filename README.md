@@ -155,6 +155,16 @@ How to read it:
   - `lookups per second`: the lookups, divided by the time they took.
   - `average scan (us)`: the average time of one scan, in microseconds.
 
+CI runs the program on every pull request and on every push to `main`, in
+the job `perf` of `.github/workflows/ci.yml`: once for each load pattern,
+always with 100,000 keys, seed 1 and the other defaults above. To find the
+tables of a run, open the run on the Actions page of the repository, or
+follow the `perf` check of a pull request to it. The run's summary page shows
+the three tables, and under Artifacts the same tables can be downloaded as
+`perf-table`, which holds the file `perf-table.txt`. The job fails when the
+program fails. It does not compare the timings with anything, so a slow run
+does not fail it.
+
 ## C++ (`cpp/`)
 
 Linux only. Needs `g++` with C++11, `libpq` and `libpqxx`.
