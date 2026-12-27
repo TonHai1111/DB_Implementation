@@ -3,11 +3,11 @@
 These are the rules for the Rust code in this repository. Every change follows
 them, whether a person or an agent writes it.
 
-Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with three
-modules, `interval`, `bucket` and `bucket_file`, the `local` crate with a
-`Store` that keeps its data in memory, and the `e2e` crate with a smoke test
-of the engine, a test of the bucket, a test of the bucket file and a
-put-and-get test of the store.
+Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with four
+modules, `interval`, `bucket`, `bucket_file` and `interval_index`, the `local`
+crate with a `Store` that keeps its data in memory, and the `e2e` crate with a
+smoke test of the engine, a test of the bucket, a test of the bucket file, a
+test of the range index and a put-and-get test of the store.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -38,8 +38,8 @@ One repository, one Cargo workspace at the root.
 ```
 Cargo.toml     the workspace file: lists the member crates, nothing else
 Cargo.lock     exact dependency versions, shared by all crates, committed
-engine/        crate pli-engine: key intervals, buckets and the bucket
-               file now; IB-Tree and IB+-Tree (later)
+engine/        crate pli-engine: key intervals, buckets, the bucket file
+               and a simple range index now; IB-Tree and IB+-Tree (later)
 local/         crate pli-local: the portable store, in memory now; on
                disk (later)
 cloud/         crate pli-cloud: the distributed layer       (later)
@@ -89,11 +89,14 @@ engine/
     bucket.rs      Bucket: entries in arrival order, up to a capacity
     bucket_file.rs write a Bucket to a file and read it back; the file
                    format is described at the top of the file
+    interval_index.rs  IntervalIndex and BucketId: which buckets can hold
+                   keys in a range; a plain list inside for now
     ib_tree.rs     (later)
   tests/
     interval.rs    integration tests, one file per behaviour
     bucket.rs      the bucket through the public API
     bucket_file.rs the bucket file through the public API
+    interval_index.rs  the range index through the public API
     put_get.rs     (later)
     data/          small test inputs (later)
   benches/         performance measurements (later)
@@ -125,6 +128,8 @@ e2e/
     smoke.rs           end-to-end tests, one file per behaviour
     bucket.rs          the bucket as a store will use it: fill, range, lookup
     bucket_file.rs     the bucket file: write, read back, refuse a damaged file
+    interval_index.rs  the range index: a few hundred bucket ranges, searches
+                       checked against a direct comparison of every range
     store_put_get.rs   the portable store: put keys, get them back
 ```
 
