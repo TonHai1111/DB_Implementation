@@ -110,6 +110,9 @@ Rules for all of them:
 - Every new public function comes with a unit test, and the test is written
   before the code.
 - A behaviour a user of the crate relies on gets an integration test.
+- Every change in behaviour comes with an end-to-end test that covers it, not
+  only unit tests. The issue names that test in its "Done when" list. An issue
+  that changes no behaviour, such as documentation or settings, says so.
 - A bug fix starts with a test that fails because of the bug.
 - A test that writes files uses a temporary folder and never the repository.
 - Test inputs in git stay small (a few kilobytes). Large datasets are not
@@ -119,18 +122,21 @@ Rules for all of them:
 
 ## Commands
 
-The factory runs these on every change. They cover the whole workspace, the
-end-to-end tests included:
+The factory runs these on every change, in its container: first the fast
+checks, then the end-to-end tests. The commands are in
+`.sandcastle/factory.json`.
 
 ```
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+checks       cargo fmt --all -- --check
+             cargo clippy --workspace --all-targets -- -D warnings
+             cargo test --workspace --exclude pli-e2e
+e2e          cargo test -p pli-e2e
 ```
 
 CI (`.github/workflows/ci.yml`) runs two jobs on every pull request and every
 push to `main`. The end-to-end tests run apart from the fast checks, in their
-own job:
+own job. The factory knows that job by its name, `e2e`, and does not accept a
+pull request on which it did not run:
 
 ```
 job check    cargo fmt --all -- --check
