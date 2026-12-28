@@ -1,3 +1,3 @@
 [workspace]
 resolver = "2"
-members = ["engine", "local", "bench", "cli", "e2e"]
+members = ["engine", "local", "bench", "cli", "compare", "e2e"]
