@@ -3,9 +3,11 @@
 Part of the [milestones](milestones.md). Drafted by Claude on 2026-12-27 at
 Hai's request, and agreed by Hai the same day.
 
-State: planned. The thirteen issues are #38 to #50 on GitHub, grouped under the
-milestone "Milestone 2: portable store you can rely on". The text of each issue
-is the specification; the table below is the summary. None is built yet.
+State: done on 2026-12-27. All thirteen issues are built and merged. They are
+#38 to #50 on GitHub, grouped under the milestone "Milestone 2: portable store
+you can rely on". The text of each issue is the specification; the table
+below is the summary. How the run went and what the store measures now are at
+the end of this page.
 
 It builds on [milestone 1](milestone-1.md), which was built on 2026-12-27. This
 page was checked against that code before the issues were written.
@@ -117,6 +119,91 @@ reach this project until Hai chooses to move to it.
 
 After issue 1 is merged, the four new CI jobs can be made required on `main`.
 That is a change to the settings of the repository, and Hai's to decide.
+
+## How the run went
+
+The mini factory built the thirteen issues one at a time on 2026-12-27, in
+thirteen pull requests: #52 to #59, #63, #73, #75, #83 and #84. From the
+first run to the last merge it took about eight and a half hours. Most of
+that was waiting: for Hai's word on three pull requests, and for GitHub's
+macOS machines.
+
+- **The review.** Seven issues were approved at the first review (#39, #42,
+  #44, #46, #47, #48, #50). Four were approved at the second, after the
+  reviewer asked for changes (#40, #43, #45, #49).
+- **Two ended as a draft.** #38 had a line in its "Done when" list that
+  could only be checked once the pull request existed, so the reviewer could
+  not tick it. The change itself had no fault. #41 kept one finding after
+  both reviews: a test that could not fail for what its name claimed. Hai had
+  the finding sent back, the factory fixed the test, and a third review
+  approved it.
+- **One more finding after CI.** On #45 the review of the final commit found
+  that an error message could take several lines. Hai had it sent back too.
+  Since then a small finding goes back to the factory without asking (Hai,
+  2026-12-27).
+- **Who merged.** The factory merged twelve issues itself. #38 changes CI, so
+  the factory left it, and Hai had it merged.
+- **What the three systems found.** One real fault, on Windows only: the
+  store's count of bytes on disk took the sizes from the folder's listing,
+  which on Windows can be old for a file that is open and being written. CI
+  on Linux could not have seen it. The factory fixed it in #45.
+- **macOS machines.** GitHub cancelled macOS jobs about ten times because no
+  machine was free, each time after 15 minutes of waiting. Every one passed
+  when it was started again; none was a real failure. More than once this
+  kept a finished pull request from merging for half an hour or longer.
+- **Tests.** The whole suite on `main` after #50: 496 tests, all passing, 42
+  of them end-to-end tests in 24 files. After milestone 1 it was 220.
+
+Lessons that went into the plans that follow: a "Done when" line must be
+something the reviewer can check before the pull request exists; issues are
+named by their GitHub number only; and a job that GitHub cancelled is started
+again without asking.
+
+## The numbers after milestone 2
+
+One run of `pli-bench` for each load pattern on `main` after #50, in the
+factory's container on a Mac, with the settings of milestone 1: 200,000 keys,
+buckets of 1,000 entries, 16 open buckets, 1,000 lookups and 100 scans of 100
+keys. The counts are exact. The timings are from single runs and are only a
+rough guide.
+
+| Load pattern | Bucket files | Files read per lookup | Files read per scan | Puts per second | Lookups per second | Average scan |
+| ------------ | ------------ | --------------------- | ------------------- | --------------- | ------------------ | ------------ |
+| Sequential | 200 | 1.00 | 1.12 | 734,000 | 8,533 | 0.14 ms |
+| Random | 207 | 16.02 | 16.14 | 697,000 | 513 | 2.03 ms |
+| Drifting | 200 | 1.00 | 1.14 | 688,000 | 8,099 | 0.15 ms |
+
+Next to [milestone 1](milestone-1.md):
+
+- **The counts did not move.** The same files, and the same files read for a
+  lookup and a scan. Reading is as fast as before.
+- **Puts are about ten times slower**: about 0.7 million a second, from 6 to
+  8 million. That is the price of the log. Every put is now one write to the
+  log file before it is confirmed, where milestone 1 only filled a bucket in
+  memory. It is what makes a confirmed write survive a crash.
+
+What the new options show, each in one run:
+
+| Run | What it shows |
+| --- | ------------- |
+| Random keys, then 50,000 of the 200,000 deleted | 898,000 deletes a second. The folder grows, from 6.6 MB to 7.5 MB and from 207 to 256 files, and a lookup reads 19 files, not 16. A deleted key costs space and time until buckets are merged, in milestone 6. |
+| Sequential keys from 4 threads | The 200,000 puts went into the log in 142,000 writes: writes that waited together were written together. The rate fell to 365,000 a second, because the threads take turns. The keys of four threads no longer arrive in order, so a lookup reads 4.5 files, not 1. |
+| Lookups from 4 threads while one thread writes | 19,900 lookups a second, against 8,500 from one thread with nothing else running. Readers do not wait for the writer. |
+| Every put forced to disk, 5,000 puts, 1 thread | 4,400 puts a second, with 5,000 forcings. |
+| Every put forced to disk, 5,000 puts, 8 threads | 16,800 puts a second, with 1,210 forcings: about four puts share one. This is why the lined-up writes are grouped. |
+
+The last two rows are from a container on a Mac, where a forcing may not
+reach the real disk. On a real disk both will be slower, and the gap between
+them wider.
+
+What the numbers say for later milestones:
+
+- The cost of a put is now the cost of the log. A program that loads much
+  data at once would gain from a way to put many keys with one write to the
+  log. That is not planned yet; the comparison of milestone 3 will show how
+  much it matters.
+- Random keys still cost 16 files for a lookup, as after milestone 1. That
+  waits for the tuning of milestone 6.
 
 ## When the milestone is done
 
