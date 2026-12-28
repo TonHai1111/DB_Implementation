@@ -8,7 +8,7 @@
 #
 # It ends with the output of ci-state.sh and with its exit code: 0 every job
 # passed, 1 a job really failed, 3 still cancelled after the last try,
-# 4 CI did not start. It can take long: a cancelled job waited 15 minutes
+# 4 CI did not start, or a newer commit was pushed while it waited. It can take long: a cancelled job waited 15 minutes
 # before GitHub gave it up.
 set -eu
 
@@ -40,8 +40,16 @@ fi
 try=1
 while :; do
   gh run watch "$run" --interval 30 >/dev/null 2>&1 || true
+  # A push while this waited makes the run an old one: its jobs no longer
+  # say anything about the pull request or branch. Stop; never start jobs of
+  # an old run again.
+  now=$("$state" --id "$target") || now=""
+  if [ "$now" != "$run" ]; then
+    echo "rerun-cancelled.sh: a newer commit was pushed while this waited. Run it again for the new commit."
+    exit 4
+  fi
   code=0
-  "$state" --log "$target" || code=$?
+  "$state" --log --run "$run" || code=$?
   case "$code" in
     3)
       if [ "$try" -ge "$tries" ]; then
