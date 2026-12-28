@@ -110,7 +110,6 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::thread;
 
 use pli_engine::{
     read_bucket_file, read_log, write_bucket_file, Bucket, BucketId, Interval, IntervalIndex,
@@ -396,22 +395,23 @@ struct Line {
     panicked: bool,
 }
 
-/// Held by the thread that writes a group. When that thread panics, this
-/// tells the line, so that the threads that wait there panic too and do
-/// not wait for ever.
+/// Held by the thread that writes a group, while it writes it. When the
+/// write of the group panics, this is dropped and tells the line, so that
+/// the threads that wait there panic too and do not wait for ever. When the
+/// group is written, the thread forgets this instead of dropping it: a
+/// thread may write while it is already unwinding from a panic of its own,
+/// so `thread::panicking` does not tell whether the write panicked.
 struct WritingGroup<'a>(&'a Store);
 
 impl Drop for WritingGroup<'_> {
     fn drop(&mut self) {
-        if thread::panicking() {
-            let mut line = match self.0.line.lock() {
-                Ok(line) => line,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            line.panicked = true;
-            drop(line);
-            self.0.line_moved.notify_all();
-        }
+        let mut line = match self.0.line.lock() {
+            Ok(line) => line,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        line.panicked = true;
+        drop(line);
+        self.0.line_moved.notify_all();
     }
 }
 
@@ -832,7 +832,8 @@ impl Store {
 
         let writing = WritingGroup(self);
         let results = self.write_group(&mut records);
-        drop(writing);
+        // The group is written, so nothing is to tell the line.
+        mem::forget(writing);
 
         let mut line = self.line();
         line.writing = false;
@@ -1578,6 +1579,7 @@ fn collect_newest(newest: &mut Newest, bucket: &Bucket, range: &Interval) {
 mod tests {
     use super::*;
     use crate::store_list;
+    use std::thread;
 
     fn open(folder: &tempfile::TempDir) -> Store {
         Store::open(folder.path()).expect("open the store")
@@ -4662,5 +4664,35 @@ mod tests {
             // And so does every later write. None of them waits for ever.
             assert!(scope.spawn(|| store.put(3, b"three")).join().is_err());
         });
+    }
+
+    #[test]
+    fn a_put_made_while_its_thread_unwinds_from_another_panic_works() {
+        /// Puts to the store when it is dropped.
+        struct PutsWhenDropped<'a>(&'a Store);
+
+        impl Drop for PutsWhenDropped<'_> {
+            fn drop(&mut self) {
+                self.0.put(1, b"one").expect("put while unwinding");
+                self.0.delete(2).expect("delete while unwinding");
+            }
+        }
+
+        let folder = folder();
+        let store = open(&folder);
+        store.put(2, b"two").expect("put");
+        thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                let _puts = PutsWhenDropped(&store);
+                panic!("a panic that has nothing to do with the store");
+            });
+            assert!(thread.join().is_err());
+        });
+        // The writes worked, and the panic was not one inside a write: the
+        // store goes on.
+        assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
+        assert_eq!(store.get(2).expect("get"), None);
+        store.put(3, b"three").expect("put after the panic");
+        assert_eq!(store.get(3).expect("get"), Some(b"three".to_vec()));
     }
 }
