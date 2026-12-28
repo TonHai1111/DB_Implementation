@@ -146,7 +146,7 @@ fn a_store_that_answers_wrongly_is_left_out_and_the_others_are_reported() {
 fn stores_that_agree_are_all_timed_and_the_exit_code_is_0() {
     let arguments: Vec<String> = [
         "--stores",
-        "pli,memory",
+        "pli,memory,redb",
         "--check-keys",
         "300",
         "--keys",
@@ -171,4 +171,5 @@ fn stores_that_agree_are_all_timed_and_the_exit_code_is_0() {
     assert!(!output.contains("differs"), "{output}");
     assert!(output.lines().any(|line| line.starts_with("pli ")));
     assert!(output.lines().any(|line| line.starts_with("memory ")));
+    assert!(output.lines().any(|line| line.starts_with("redb ")));
 }

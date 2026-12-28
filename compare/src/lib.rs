@@ -3,8 +3,9 @@
 //!
 //! The crate is a library and the program `pli-compare`, whose `main` only
 //! calls [`run`]. The program uses a store through the trait [`KvStore`]
-//! and in no other way. There are two stores so far: [`PliStore`], this
-//! project's store, and [`MemoryStore`], a plain map in memory.
+//! and in no other way. There are three stores so far: [`PliStore`], this
+//! project's store, [`MemoryStore`], a plain map in memory, and
+//! [`RedbStore`], redb, a B-tree store from outside this project.
 //!
 //! Before a store is timed it runs a check, and every answer is compared
 //! with the answer of a plain map. A store that differs is not timed: it is
@@ -16,6 +17,7 @@ mod check;
 mod faulty;
 mod memory;
 mod pli;
+mod redb;
 mod rng;
 mod store;
 mod table;
@@ -30,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use faulty::FaultyStore;
 pub use memory::MemoryStore;
 pub use pli::PliStore;
+pub use redb::RedbStore;
 pub use store::KvStore;
 
 use args::{Command, Config};
@@ -53,9 +56,11 @@ first answer that differs the store is left out: the difference is
 printed, the store is not timed, and its row in the table says so.
 
 Options:
-  --stores <LIST>        the stores, in the order of the table  [pli,memory]
+  --stores <LIST>        the stores, in the order of the table  [pli,memory,redb]
                          pli: the store of this project
                          memory: a plain map in memory
+                         redb: redb, a B-tree store written in Rust;
+                         a put is not forced to disk, the close is
                          faulty: the plain map with a wrong value for
                          one key; for testing the check, which must
                          leave it out
@@ -281,7 +286,7 @@ mod tests {
         assert_eq!(output, USAGE);
         assert_eq!(error_output, "");
         for option in [
-            "--stores <LIST>        the stores, in the order of the table  [pli,memory]",
+            "--stores <LIST>        the stores, in the order of the table  [pli,memory,redb]",
             "--check-keys <N>       the number of keys of the check        [1000]",
             "--keys <N>             the number of keys to put              [100000]",
             "--pattern <NAME>       sequential, random or drifting         [sequential]",
@@ -330,7 +335,7 @@ mod tests {
         assert_eq!(error_output, "");
         assert_eq!(code, 0);
         let lines: Vec<&str> = output.lines().collect();
-        assert_eq!(lines.len(), 8, "{output}");
+        assert_eq!(lines.len(), 10, "{output}");
         assert_eq!(
             lines[0],
             "workload: pattern sequential, keys 200, seed 1, value size 16, lookups 20, \
@@ -338,14 +343,16 @@ mod tests {
         );
         assert!(lines[1].starts_with("settings of pli: bucket capacity 16, open buckets 16,"));
         assert!(lines[2].starts_with("settings of memory: a BTreeMap"));
-        assert_eq!(lines[3], "");
-        assert!(lines[4].starts_with("store "), "{output}");
-        assert!(lines[5].starts_with("------"), "{output}");
-        assert!(lines[6].starts_with("pli "), "{output}");
-        assert!(lines[7].starts_with("memory "), "{output}");
+        assert!(lines[3].starts_with("settings of redb: redb "), "{output}");
+        assert_eq!(lines[4], "");
+        assert!(lines[5].starts_with("store "), "{output}");
+        assert!(lines[6].starts_with("------"), "{output}");
+        assert!(lines[7].starts_with("pli "), "{output}");
+        assert!(lines[8].starts_with("memory "), "{output}");
+        assert!(lines[9].starts_with("redb "), "{output}");
         // The exact counts close each row: keys put, lookups found and not
         // found, and the entries of the scans of each width.
-        for row in &lines[6..] {
+        for row in &lines[7..] {
             let cells: Vec<&str> = row.split_whitespace().collect();
             assert_eq!(cells[cells.len() - 5..], ["200", "10", "10", "15", "150"]);
         }
@@ -372,7 +379,7 @@ mod tests {
         let counts = |output: &str| -> Vec<Vec<String>> {
             output
                 .lines()
-                .skip(6)
+                .skip(7)
                 .map(|row| {
                     let cells: Vec<&str> = row.split_whitespace().collect();
                     cells[cells.len() - 5..]
@@ -385,9 +392,10 @@ mod tests {
         let line = format!("{SMALL} --pattern random --seed 5");
         let (_, one, _) = run_line(&line);
         let (_, two, _) = run_line(&line);
-        assert_eq!(counts(&one).len(), 2);
+        assert_eq!(counts(&one).len(), 3);
         assert_eq!(counts(&one), counts(&two));
         assert_eq!(counts(&one)[0], counts(&one)[1]);
+        assert_eq!(counts(&one)[0], counts(&one)[2]);
     }
 
     #[test]
@@ -413,6 +421,9 @@ mod tests {
         // The check of each store had a folder of its own.
         assert!(base.join("pli-check").join("store-list").is_file());
         assert!(base.join("memory-check").is_dir());
+        // redb has one file in each of its two folders.
+        assert!(base.join("redb").join("store.redb").is_file());
+        assert!(base.join("redb-check").join("store.redb").is_file());
 
         // A second run finds the store of the first: it is refused.
         let (code, output, error_output) = run_arguments(&arguments);
@@ -447,7 +458,7 @@ mod tests {
         let (_, _, error_output) = run_line("--stores pli,leveldb");
         assert_eq!(
             error_output,
-            "pli-compare: unknown store \"leveldb\": use pli or memory or faulty\n"
+            "pli-compare: unknown store \"leveldb\": use pli or memory or redb or faulty\n"
         );
     }
 

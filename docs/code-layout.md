@@ -39,9 +39,12 @@ and the
 with the performance program `pli-bench`, which has the options
 `--sync-writes`, `--deletes`, `--writers` and `--readers`, and the `cli` crate with the command-line program `pli`,
 and the `compare` crate with the comparison program `pli-compare`, which
-runs one workload against this project's store and a plain map in memory,
+runs one workload against this project's store, a plain map in memory and
+redb, the first store from outside,
 after a check that each store gives the answers of a plain map,
-and its end-to-end tests, a small run for each load pattern and a small run
+a set of tests that every adapter must pass, run for the three stores,
+and its end-to-end tests, a small run for each load pattern with the three
+stores and a small run
 with a store that answers wrongly on purpose and is left out.
 Everything else is marked "(later)".
 
@@ -121,7 +124,7 @@ pli-local  ─┐
 pli-cloud  ─┘
 pli-bench  ──>  pli-local, and pli-cloud (later)
 pli-cli    ──>  pli-local
-pli-compare ─>  pli-local, pli-bench
+pli-compare ─>  pli-local, pli-bench, and redb from outside the workspace
 pli-e2e    ──>  all of the above
 ```
 
@@ -130,8 +133,12 @@ So far `pli-e2e` uses `pli-engine`, `pli-local`, `pli-bench`, `pli-cli` and
 its buckets, bucket files and range index. `pli-bench` uses `pli-local`
 only, and so does `pli-cli`. `pli-compare` uses `pli-local` and `pli-bench`.
 Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
-all six so far. No crate has any other dependency from
-outside the workspace; the CRC-32 of the bucket file is written in
+all six so far. `pli-compare` is the one crate with a dependency from
+outside the workspace other than `tempfile`: the crate `redb`, in its
+newest released version, 5.0.1, for the store it compares with. No other
+crate has any other dependency from
+outside the workspace, and the engine and the stores never depend on a
+store from outside; the CRC-32 of the bucket file is written in
 `pli-engine` itself, the log of `pli-engine` uses it for its records, and
 `pli-local` uses that same function, `crc32`, for its store list.
 `pli-local` writes and reads its log with the log of `pli-engine`.
@@ -152,9 +159,10 @@ outside the workspace; the CRC-32 of the bucket file is written in
 - `pli-compare` uses `pli-local` for this project's store, through its
   public functions only, and `pli-bench` for `Pattern` and the key
   generator, so that both programs load the same keys for the same pattern,
-  count and seed. It uses nothing from outside the workspace, except
-  `tempfile` in its tests, and reads its arguments by hand, as `pli-bench`
-  does. Inside it, a store is used through the trait `KvStore` and in no
+  count and seed. From outside the workspace it uses the crate `redb`, a
+  store it compares with, and `tempfile` in its tests, and nothing else: it
+  reads its arguments by hand, as `pli-bench` does. A store from outside is
+  a dependency of this crate only. Inside it, a store is used through the trait `KvStore` and in no
   other way. Nothing uses it except `pli-e2e`, which runs it at a small
   size through its library function.
 
@@ -457,8 +465,9 @@ public function, `run`, which takes the arguments and two writers, for the
 standard output and the error output, does the run and returns the exit
 code: 0, 1 for a store that was left out or a run that failed, 2 for a
 wrong command line. It also has the public trait `KvStore` and the stores
-behind it: the two that are compared, and `FaultyStore`, which answers
-wrongly on purpose, for testing the check.
+behind it: the three that are compared, `PliStore`, `MemoryStore` and
+`RedbStore`, and `FaultyStore`, which answers wrongly on purpose, for
+testing the check.
 
 ```
 compare/
@@ -490,6 +499,15 @@ compare/
                    bucket capacity and the number of open buckets given
     memory.rs      MemoryStore: the adapter for a BTreeMap, which ignores
                    the folder and keeps its entries across a close
+    redb.rs        RedbStore: the adapter for redb, a B-tree store from
+                   outside: one table from a u64 key to a value of bytes,
+                   in the file store.redb in the store's folder; each put
+                   is its own write transaction, committed with the
+                   setting of redb that does not force it to disk, and
+                   close makes everything durable; a put is lost if the
+                   program ends without close, which is weaker than pli;
+                   its settings text says this and gives the version of
+                   redb, which a test compares with Cargo.lock
     faulty.rs      FaultyStore, the store named faulty: the plain map
                    with a wrong value for the first key that is put, in
                    a lookup and in a scan; for testing the check
@@ -516,8 +534,15 @@ compare/
                    out, and the table with one row for each store
     rng.rs         the generator of the random numbers (SplitMix64)
   tests/
+    adapters.rs    the tests every adapter must pass, written once over
+                   KvStore and run for pli, memory and redb: put and get,
+                   a put that replaces a value, a key that is not there,
+                   a scan in key order with both ends included, a scan of
+                   an empty range, the keys 0 and u64::MAX, a value of no
+                   bytes and one of 100,000 bytes, and close and open
+                   again with the data still there
     program.rs     the real program run as a process: a small run with
-                   both stores, --help, an unknown store name, a
+                   the three stores, --help, an unknown store name, a
                    wrong option and a wrong value with the exit code 2,
                    and a run with the store faulty, which is left out,
                    with the exit code 1
@@ -641,13 +666,15 @@ e2e/
                        damaged, and check reports it with exit code 1
     compare.rs         the comparison program at a small size, through the
                        library function of pli-compare: one run of each
-                       load pattern with this project's store and the
-                       plain map, with a small bucket capacity, so that
-                       bucket files are written; the table has both rows,
-                       every exact count is equal for the two stores and
-                       equals a value worked out in the test; the store
-                       the run left holds the keys of pli-bench; no
-                       timing is checked
+                       load pattern with this project's store, the plain
+                       map and redb, with a small bucket capacity, so
+                       that bucket files are written; every store passes
+                       the check that the stores agree; the table has
+                       three rows, every exact count is equal for the
+                       three stores and equals a value worked out in the
+                       test; the store the run left holds the keys of
+                       pli-bench, and redb left its one file; no timing
+                       is checked
     compare_agreement.rs  the stores must agree: a small run of the
                        comparison program with this project's store, the
                        plain map and the store named faulty; faulty is
@@ -655,8 +682,8 @@ e2e/
                        and the key and shows both answers; the other two
                        are in the table with their exact counts; the
                        result says that one store was left out, and the
-                       exit code is 1; a run with the two stores that
-                       agree has the exit code 0
+                       exit code is 1; a run with the three stores
+                       that agree has the exit code 0
     kept_store.rs      the kept stores: each folder under data/ is copied
                        to a temporary folder, the copy is checked and
                        opened, and every key and a scan of the whole key

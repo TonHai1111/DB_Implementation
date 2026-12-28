@@ -207,6 +207,7 @@ mod tests {
     use super::*;
     use crate::memory::MemoryStore;
     use crate::pli::PliStore;
+    use crate::redb::RedbStore;
     use pli_bench::Pattern;
 
     fn config(pattern: Pattern) -> Config {
@@ -340,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_gives_the_same_exact_counts_for_both_stores() {
+    fn a_run_gives_the_same_exact_counts_for_every_store() {
         for pattern in Pattern::ALL {
             let workload = Workload::new(&config(pattern));
             let folder = tempfile::tempdir().expect("a temporary folder");
@@ -351,8 +352,12 @@ mod tests {
                 .run(&mut MemoryStore::new(), folder.path())
                 .expect("run");
             assert_eq!(pli.store, "pli");
+            let redb = workload
+                .run(&mut RedbStore::new(), folder.path())
+                .expect("run");
             assert_eq!(memory.store, "memory");
-            for measured in [&pli, &memory] {
+            assert_eq!(redb.store, "redb");
+            for measured in [&pli, &memory, &redb] {
                 assert_eq!(measured.keys_put, 300, "{pattern}");
                 assert_eq!(measured.lookups_found, 25, "{pattern}");
                 assert_eq!(measured.lookups_not_found, 26, "{pattern}");
