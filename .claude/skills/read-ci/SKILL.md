@@ -67,6 +67,8 @@ code.
   loop. The work is not lost: the jobs can be started again later.
 - A job may also be cancelled because a newer commit was pushed. The scripts
   look only at the newest commit, so that case does not show up.
+- If a commit is pushed while `rerun-cancelled.sh` waits, it stops with exit
+  code 4 and says so. Run it again; it then waits for the new commit.
 
 ## Reading a real failure
 
