@@ -99,10 +99,10 @@ use crate::store_list::{self, read_store_list, write_store_list, StoreList};
 use crate::{Error, Options};
 
 /// What the name of every bucket file starts with. The bucket id follows.
-const BUCKET_FILE_PREFIX: &str = "bucket-";
+pub(crate) const BUCKET_FILE_PREFIX: &str = "bucket-";
 
 /// The name of the log in the store's folder.
-const LOG_FILE_NAME: &str = "store-log";
+pub(crate) const LOG_FILE_NAME: &str = "store-log";
 
 /// The name of the lock file in the store's folder.
 const LOCK_FILE_NAME: &str = "lock";
@@ -128,6 +128,25 @@ pub struct Counts {
     /// returned without an error. The forcing of a save point is not
     /// counted.
     pub log_forced_to_disk: u64,
+}
+
+/// What a store holds now, from [`Store::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// The bucket files of the store on disk.
+    pub bucket_files: u64,
+    /// The bytes of every file in the store's folder, added up: the bucket
+    /// files, the list of the store's state and the log.
+    pub bytes_on_disk: u64,
+    /// The open buckets: the parts the store splits its key space into.
+    pub open_buckets: u64,
+    /// The entries, puts and deletes, that wait in the open buckets in
+    /// memory and are in no bucket file yet. They are all in the log.
+    pub entries_in_memory: u64,
+    /// The size of the log file in bytes, its header included.
+    pub log_bytes: u64,
+    /// The sequence number the next put or delete gets.
+    pub next_sequence: u64,
 }
 
 /// A bucket in memory that new entries go into, and the part of the key
@@ -250,7 +269,7 @@ pub struct Store {
 /// an exclusive lock of the operating system on it. Dropping it releases
 /// the lock.
 #[derive(Debug)]
-struct FolderLock(File);
+pub(crate) struct FolderLock(File);
 
 impl Drop for FolderLock {
     /// Releases the lock, and does not leave that to the closing of the
@@ -464,6 +483,27 @@ impl Store {
             store.save_point()?;
         }
         Ok(store)
+    }
+
+    /// Opens the store on `folder` only if a store is there, with the
+    /// default options. It never makes a store: on a folder that is missing
+    /// or holds no store it fails with [`Error::NoStore`], and has created
+    /// and changed nothing, the file `lock` included.
+    ///
+    /// A folder holds a store when it has a list of a store's state, a log
+    /// or a file with the name of a bucket file. Such a folder is opened as
+    /// [`Store::open`] opens it, with the same errors.
+    pub fn open_existing(folder: impl AsRef<Path>) -> Result<Store, Error> {
+        Store::open_existing_with(folder, Options::default())
+    }
+
+    /// Opens the store on `folder` as [`Store::open_existing`] does, with
+    /// these options.
+    pub fn open_existing_with(folder: impl AsRef<Path>, options: Options) -> Result<Store, Error> {
+        if !holds_store(folder.as_ref())? {
+            return Err(Error::NoStore);
+        }
+        Store::open_with(folder, options)
     }
 
     /// Stores `value` under `key`. A key can be put again with a new value:
@@ -744,6 +784,32 @@ impl Store {
         }
     }
 
+    /// Returns what the store holds now: its bucket files, the bytes of the
+    /// files in its folder, its open buckets, the entries that wait in
+    /// memory, the size of its log and the next sequence number. Reading
+    /// the sizes of the files in the folder can fail.
+    pub fn stats(&self) -> Result<Stats, Error> {
+        let mut bytes_on_disk = 0;
+        for entry in fs::read_dir(&self.folder)? {
+            // The size is asked of the file itself. On Windows the size a
+            // folder's listing gives for a file that is open and was written
+            // to, as the log is, can be an old one.
+            let metadata = fs::metadata(entry?.path())?;
+            if metadata.is_file() {
+                bytes_on_disk += metadata.len();
+            }
+        }
+        let entries_in_memory: usize = self.open.iter().map(|open| open.bucket.len()).sum();
+        Ok(Stats {
+            bucket_files: self.buckets.len() as u64,
+            bytes_on_disk,
+            open_buckets: self.open.len() as u64,
+            entries_in_memory: entries_in_memory as u64,
+            log_bytes: self.log.file_len(),
+            next_sequence: self.last_sequence + 1,
+        })
+    }
+
     /// The position in `open` of the open bucket that owns `key`.
     fn owner(&self, key: u64) -> usize {
         // The ranges are in ascending order and the first starts at 0, so
@@ -835,7 +901,7 @@ fn split(range: Interval, bucket: &Bucket) -> Option<(Interval, Interval)> {
 }
 
 /// The name of the file of the bucket `id`.
-fn bucket_file_name(id: BucketId) -> String {
+pub(crate) fn bucket_file_name(id: BucketId) -> String {
     format!("{BUCKET_FILE_PREFIX}{:06}", id.0)
 }
 
@@ -843,7 +909,7 @@ fn bucket_file_name(id: BucketId) -> String {
 /// a bucket. A name with too few digits, with a zero more than the padding
 /// needs, or with a number too large for an identifier is not one: this
 /// store never writes it.
-fn bucket_id_of(name: &str) -> Option<BucketId> {
+pub(crate) fn bucket_id_of(name: &str) -> Option<BucketId> {
     let id = BucketId(name.strip_prefix(BUCKET_FILE_PREFIX)?.parse().ok()?);
     (name == bucket_file_name(id)).then_some(id)
 }
@@ -879,6 +945,27 @@ fn remove_leftover_files(folder: &Path, named: &[(BucketId, Interval)]) -> io::R
     Ok(())
 }
 
+/// Whether `folder` holds a store: a list of a store's state, a log, or a
+/// file with the name of a bucket file. A folder that is not there holds
+/// none.
+pub(crate) fn holds_store(folder: &Path) -> io::Result<bool> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == store_list::FILE_NAME || name == LOG_FILE_NAME || bucket_id_of(name).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Takes the lock on the store's folder: an exclusive lock of the operating
 /// system on the file `lock` in it, which is created when it is missing.
 /// The lock is held until what is returned is dropped, and the operating
@@ -894,6 +981,23 @@ fn lock_folder(folder: &Path) -> Result<FolderLock, Error> {
         .create(true)
         .truncate(false)
         .open(folder.join(LOCK_FILE_NAME))?;
+    lock_file(file)
+}
+
+/// Takes the lock on the store's folder as [`lock_folder`] does, without
+/// creating the file `lock`: nothing in the folder is changed. A folder
+/// with no file `lock` gives `None`: no store was ever opened on it with
+/// this code, so none is open on it now.
+pub(crate) fn lock_folder_unchanged(folder: &Path) -> Result<Option<FolderLock>, Error> {
+    match File::open(folder.join(LOCK_FILE_NAME)) {
+        Ok(file) => lock_file(file).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+/// Takes the exclusive lock on the open lock file, without waiting.
+fn lock_file(file: File) -> Result<FolderLock, Error> {
     match file.try_lock() {
         Ok(()) => Ok(FolderLock(file)),
         Err(TryLockError::WouldBlock) => Err(Error::InUse),
@@ -3452,5 +3556,162 @@ mod tests {
         let mut store = open(&folder);
         store.put(1, b"one").expect("put");
         assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
+    }
+
+    #[test]
+    fn open_existing_refuses_a_missing_folder_and_creates_nothing() {
+        let folder = folder();
+        let missing = folder.path().join("none");
+        assert!(matches!(
+            Store::open_existing(&missing),
+            Err(Error::NoStore)
+        ));
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn open_existing_refuses_a_folder_with_no_store_and_changes_nothing() {
+        let folder = folder();
+        std::fs::write(folder.path().join("notes.txt"), b"not a store").expect("write a file");
+        assert!(matches!(
+            Store::open_existing(folder.path()),
+            Err(Error::NoStore)
+        ));
+        assert_eq!(all_files(&folder), ["notes.txt"]);
+    }
+
+    #[test]
+    fn open_existing_opens_a_closed_store_and_a_dropped_one() {
+        let folder = folder();
+        let mut store = open(&folder);
+        store.put(1, b"one").expect("put");
+        store.close().expect("close");
+        let mut store = Store::open_existing(folder.path()).expect("open the closed store");
+        assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
+        store.put(2, b"two").expect("put");
+        drop(store);
+        let store = Store::open_existing(folder.path()).expect("open the dropped store");
+        assert_eq!(store.get(2).expect("get"), Some(b"two".to_vec()));
+    }
+
+    #[test]
+    fn open_existing_takes_the_options() {
+        let folder = folder();
+        open(&folder).close().expect("close");
+        let options = Options {
+            bucket_capacity: 2,
+            ..Options::default()
+        };
+        let mut store = Store::open_existing_with(folder.path(), options).expect("open");
+        store.put(1, b"a").expect("put");
+        store.put(2, b"b").expect("put");
+        assert_eq!(store.counts().bucket_files, 1);
+        let zero = Options {
+            bucket_capacity: 0,
+            ..Options::default()
+        };
+        drop(store);
+        assert!(matches!(
+            Store::open_existing_with(folder.path(), zero),
+            Err(Error::ZeroBucketCapacity)
+        ));
+    }
+
+    #[test]
+    fn open_existing_fails_as_open_does_on_a_store_in_use_and_on_a_damaged_one() {
+        let folder = folder();
+        let store = open(&folder);
+        assert!(matches!(
+            Store::open_existing(folder.path()),
+            Err(Error::InUse)
+        ));
+        store.close().expect("close");
+        std::fs::write(folder.path().join(store_list::FILE_NAME), b"PLISTORE").expect("damage");
+        assert!(matches!(
+            Store::open_existing(folder.path()),
+            Err(Error::StoreList(crate::StoreListError::Truncated))
+        ));
+    }
+
+    #[test]
+    fn a_folder_holds_a_store_when_it_has_a_list_a_log_or_a_bucket_file() {
+        for name in [store_list::FILE_NAME, LOG_FILE_NAME, "bucket-000001"] {
+            let folder = folder();
+            assert!(!holds_store(folder.path()).expect("read the folder"));
+            std::fs::write(folder.path().join(name), b"").expect("write a file");
+            assert!(holds_store(folder.path()).expect("read the folder"));
+        }
+        let folder = folder();
+        for name in [LOCK_FILE_NAME, "bucket-000001.tmp", "store-list.tmp"] {
+            std::fs::write(folder.path().join(name), b"").expect("write a file");
+        }
+        assert!(!holds_store(folder.path()).expect("read the folder"));
+        assert!(!holds_store(&folder.path().join("none")).expect("a missing folder"));
+    }
+
+    /// The bytes of every file in the folder, added up.
+    fn bytes_in(folder: &tempfile::TempDir) -> u64 {
+        all_files(folder)
+            .iter()
+            .map(|name| {
+                std::fs::metadata(folder.path().join(name))
+                    .expect("a file")
+                    .len()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn the_stats_of_a_new_store() {
+        let folder = folder();
+        let store = open(&folder);
+        let stats = store.stats().expect("stats");
+        assert_eq!(
+            stats,
+            Stats {
+                bucket_files: 0,
+                bytes_on_disk: bytes_in(&folder),
+                open_buckets: 1,
+                entries_in_memory: 0,
+                log_bytes: std::fs::metadata(folder.path().join(LOG_FILE_NAME))
+                    .expect("the log")
+                    .len(),
+                next_sequence: 1,
+            }
+        );
+        assert!(stats.log_bytes > 0);
+        assert_eq!(stats.bytes_on_disk, stats.log_bytes);
+    }
+
+    #[test]
+    fn the_stats_count_files_bytes_open_buckets_waiting_entries_the_log_and_sequences() {
+        let folder = folder();
+        let mut store = open_with_buckets(&folder, 4, 16);
+        let empty_log = store.stats().expect("stats").log_bytes;
+        // Four entries fill the bucket: one file, and two open buckets.
+        for key in 1..=4 {
+            store.put(key, b"value").expect("put");
+        }
+        store.put(9, b"value").expect("put");
+        store.delete(1).expect("delete");
+        let stats = store.stats().expect("stats");
+        assert_eq!(stats.bucket_files, 1);
+        assert_eq!(stats.open_buckets, 2);
+        assert_eq!(stats.entries_in_memory, 2);
+        assert_eq!(stats.next_sequence, 7);
+        assert_eq!(stats.log_bytes, log_bytes(&folder).len() as u64);
+        assert!(stats.log_bytes > empty_log);
+        assert_eq!(stats.bytes_on_disk, bytes_in(&folder));
+        store.close().expect("close");
+
+        // After the save point nothing waits, and the log is empty again.
+        let store = open_with_buckets(&folder, 4, 16);
+        let stats = store.stats().expect("stats");
+        assert_eq!(stats.bucket_files, 3);
+        assert_eq!(stats.open_buckets, 2);
+        assert_eq!(stats.entries_in_memory, 0);
+        assert_eq!(stats.next_sequence, 7);
+        assert_eq!(stats.log_bytes, empty_log);
+        assert_eq!(stats.bytes_on_disk, bytes_in(&folder));
     }
 }
