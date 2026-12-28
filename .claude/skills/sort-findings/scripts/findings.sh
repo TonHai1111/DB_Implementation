@@ -24,6 +24,7 @@ pr=$1
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$(git -C "$here" rev-parse --show-toplevel)"
 
+merged=$(gh pr view "$pr" --json state --jq .state) || exit 2
 state=$(gh pr view "$pr" --json state,isDraft,title \
   --jq '"\(.title): \(.state | ascii_downcase)\(if .isDraft then ", a draft" else "" end)"') || exit 2
 echo "Pull request $pr, $state"
@@ -66,7 +67,8 @@ else
 fi
 
 # Why the factory did not merge, in its own words, the last time it said so.
-gh pr view "$pr" --json comments \
+# For a merged pull request that is history, and it is left out.
+[ "$merged" = MERGED ] || gh pr view "$pr" --json comments \
   --jq '[.comments[] | select(.body | startswith("mini-factory: this project lets the factory merge, but not"))] | last | .body // empty' \
   | awk 'NR == 1 { print ""; print "The last reason the factory gave for not merging:" } /^- / { print }'
 

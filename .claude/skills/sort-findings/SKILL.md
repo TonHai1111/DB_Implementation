@@ -25,7 +25,15 @@ It prints the verdict of the newest review, the lines of "Done when" that
 the reviewer did not tick, the open findings, the last reason the factory
 gave for not merging, and the comments on the pull request that are not
 the factory's. `--all` prints every review in order, to see whether a
-finding came back.
+finding came back. The first line says whether the pull request is open,
+merged or closed, and adds "a draft" when it is one.
+
+- A verdict of approve may carry a note for the reader. A note is not a
+  finding. When asked what is open, give it as a note and say so.
+- A reason that is about CI, such as "CI is not fully green: check-macos
+  (cancel)", is not a finding either. Cancelled jobs are started again by
+  `watch-pr.sh` of the skill `run-factory`; a job that really failed is
+  read with the skill `read-ci`.
 
 For the full text of a finding, with the reviewer's suggested fix, read the
 pull request itself: `gh pr view 59 --comments`. The first review is in the
@@ -51,7 +59,9 @@ Sort each finding by itself, and give the reason in one line.
 - Fixing it means a change to `.github/` or `.sandcastle/`.
 - **The finding comes back.** It was sent back once already, and the review
   after the fix still has it, or a finding about the same thing. Do not
-  send it a second time.
+  send it a second time. "Sent back" means a comment was posted for it; the
+  script lists those comments. A note in an earlier verdict of approve does
+  not count.
 - It is not clear which of the two it is. Then it is a decision.
 
 When one pull request has small findings and a decision, send nothing back
@@ -77,7 +87,10 @@ of your own, no new request, no word about anything else in the change.
    Change nothing else.
    ```
 
-   Several small findings go into one comment, one paragraph each.
+   Several small findings go into one comment, one paragraph each. A
+   finding that names several places stays one paragraph, under the first
+   place. Keep code names as the reviewer wrote them. Write the file
+   outside the repository, in a temporary folder.
 
 2. Post it: `gh pr comment <N> --body-file <file>`. Never put the factory's
    own mark `<!-- mini-factory -->` into the comment; the factory would
@@ -88,8 +101,10 @@ of your own, no new request, no word about anything else in the change.
    `.claude/skills/run-factory/scripts/watch-pr.sh <N>`, in the background.
    The factory hands the comment to its agent, runs the checks, waits for
    CI and reviews the final change again before it merges.
-5. Read the `RESULT:` line. If the finding is still there, it came back:
-   that is now a decision for Hai.
+5. Read the last line that `watch-pr.sh` prints; it begins with `RESULT:`
+   and the page of `run-factory` says what each ending means. If the pull
+   request is not merged, run `findings.sh --all <N>` again. If the finding
+   is still there, it came back: that is now a decision for Hai.
 
 ## Report a decision
 
