@@ -95,6 +95,7 @@ fn help_prints_the_usage_text_with_every_option() {
     assert!(usage.starts_with("Usage: pli-compare "), "{usage}");
     for option in [
         "--stores",
+        "--check-keys",
         "--keys",
         "--pattern",
         "--seed",
@@ -119,7 +120,7 @@ fn an_unknown_store_name_is_one_line_on_the_error_output_and_the_exit_code_is_2(
     assert_eq!(text(&run.stdout), "");
     assert_eq!(
         text(&run.stderr),
-        "pli-compare: unknown store \"leveldb\": use pli or memory\n"
+        "pli-compare: unknown store \"leveldb\": use pli or memory or faulty\n"
     );
 }
 
@@ -138,4 +139,43 @@ fn a_wrong_option_and_a_wrong_value_have_the_exit_code_2_too() {
         assert!(message.starts_with("pli-compare: "), "{message}");
         assert_eq!(message.lines().count(), 1, "{message}");
     }
+}
+
+#[test]
+fn a_store_that_differs_from_the_plain_map_is_left_out_and_the_exit_code_is_1() {
+    let run = pli_compare(&[
+        "--stores",
+        "memory,faulty",
+        "--check-keys",
+        "20",
+        "--keys",
+        "100",
+        "--lookups",
+        "10",
+        "--scans",
+        "2",
+        "--scan-widths",
+        "5",
+    ]);
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(
+        text(&run.stderr),
+        "pli-compare: 1 store was left out because its answers differ from the plain map: \
+         faulty\n"
+    );
+    let output = text(&run.stdout);
+    assert!(
+        output.contains("the store faulty differs from the plain map: get of the key "),
+        "{output}"
+    );
+    assert!(
+        output.contains("\nfaulty  left out: its answers differ from the plain map\n"),
+        "{output}"
+    );
+    let memory = output
+        .lines()
+        .find(|line| line.starts_with("memory "))
+        .expect("the row of memory");
+    let cells: Vec<&str> = memory.split_whitespace().collect();
+    assert_eq!(cells[cells.len() - 4..], ["100", "5", "5", "10"]);
 }

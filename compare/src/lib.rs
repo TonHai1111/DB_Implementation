@@ -5,8 +5,15 @@
 //! calls [`run`]. The program uses a store through the trait [`KvStore`]
 //! and in no other way. There are two stores so far: [`PliStore`], this
 //! project's store, and [`MemoryStore`], a plain map in memory.
+//!
+//! Before a store is timed it runs a check, and every answer is compared
+//! with the answer of a plain map. A store that differs is not timed: it is
+//! left out, with a message that shows the first difference.
+//! [`FaultyStore`] answers wrongly on purpose, for testing that check.
 
 mod args;
+mod check;
+mod faulty;
 mod memory;
 mod pli;
 mod rng;
@@ -20,11 +27,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use faulty::FaultyStore;
 pub use memory::MemoryStore;
 pub use pli::PliStore;
 pub use store::KvStore;
 
 use args::{Command, Config};
+use check::Check;
+use table::Row;
 use workload::Workload;
 
 /// What `pli-compare --help` prints.
@@ -36,10 +46,20 @@ other, each in a new folder of its own: open, put the keys, close, open
 again, the lookups, the scans, close. Prints the settings of every store
 and one table with a row for each store.
 
+Before a store is timed it runs a check, in another new folder: puts, puts
+again to some of the keys, lookups and scans, also after a close and an
+open. Every answer is compared with the answer of a plain map. At the
+first answer that differs the store is left out: the difference is
+printed, the store is not timed, and its row in the table says so.
+
 Options:
   --stores <LIST>        the stores, in the order of the table  [pli,memory]
                          pli: the store of this project
                          memory: a plain map in memory
+                         faulty: the plain map with a wrong value for
+                         one key; for testing the check, which must
+                         leave it out
+  --check-keys <N>       the number of keys of the check        [1000]
   --keys <N>             the number of keys to put              [100000]
   --pattern <NAME>       sequential, random or drifting         [sequential]
   --seed <N>             the seed of the random numbers         [1]
@@ -52,16 +72,20 @@ Options:
   --bucket-capacity <N>  pli: the entries a bucket holds        [1000]
   --open-buckets <N>     pli: the highest number of open        [16]
                          buckets
-  --folder <PATH>        a folder for the folders of the stores, one for
-                         each, named after the store, missing or empty;
-                         they are kept. Without it they are in a
-                         temporary folder that is removed after the run.
+  --folder <PATH>        a folder for the folders of the stores, two for
+                         each, missing or empty: one named after the
+                         store, and one with -check after the name for
+                         its check; they are kept. Without it they are
+                         in a temporary folder that is removed after the
+                         run.
   --help                 print this text
 
 A list is written as a,b,c.
 
-Exit codes: 0 done; 1 the run failed; 2 a wrong option, a wrong value or
-an unknown store name. An error is one line on the error output.
+Exit codes: 0 done, and every store agreed with the plain map; 1 a store
+was left out because its answers differ, or the run failed; 2 a wrong
+option, a wrong value or an unknown store name. An error is one line on the
+error output.
 ";
 
 /// Runs `pli-compare` and returns the exit code of the program.
@@ -70,23 +94,29 @@ an unknown store name. An error is one line on the error output.
 /// `output` gets the settings and the table, and `error_output` gets the
 /// message of an error, as one line that starts with `pli-compare: `.
 ///
-/// The exit code is 0 when the run was done and printed. It is 2 for a
-/// wrong command line: a wrong option, a wrong value or an unknown store
-/// name; then no store was opened and no folder was made. It is 1 when the
-/// run itself failed: a folder that is not empty, an error of a store, an
-/// answer of a store that is wrong, an output that cannot be written. With
-/// 1 and with 2 nothing was written to `output`.
+/// The exit code is 0 when the run was done and printed, and every store
+/// agreed with the plain map in its check. It is 2 for a wrong command
+/// line: a wrong option, a wrong value or an unknown store name; then no
+/// store was opened and no folder was made. It is 1 when a store was left
+/// out because its answers in the check differ: then the difference, the
+/// table with the other stores and the result are written to `output`, and
+/// the result is on `error_output` too. It is also 1 when the run itself
+/// failed: a folder that is not empty, an error of a store, an output that
+/// cannot be written; then, as with 2, nothing was written to `output`.
 pub fn run(arguments: &[String], output: &mut dyn Write, error_output: &mut dyn Write) -> u8 {
     let result = match args::parse(arguments) {
-        Ok(Command::Help) => Ok(USAGE.to_string()),
+        Ok(Command::Help) => Ok((USAGE.to_string(), None)),
         Ok(Command::Run(config)) => compare(&config).map_err(|message| (1, message)),
         Err(message) => Err((2, message)),
     };
-    let result = result.and_then(|text| {
+    let result = result.and_then(|(text, left_out)| {
         output
             .write_all(text.as_bytes())
             .and_then(|()| output.flush())
-            .map_err(|error| (1, format!("the output cannot be written: {error}")))
+            .map_err(|error| (1, format!("the output cannot be written: {error}")))?;
+        // The table is printed. A store that was left out is still an
+        // error of the run.
+        left_out.map_or(Ok(()), |message| Err((1, message)))
     });
     match result {
         Ok(()) => 0,
@@ -105,9 +135,13 @@ pub fn run(arguments: &[String], output: &mut dyn Write, error_output: &mut dyn 
 /// same time, as in the tests, get a folder each.
 static TEMPORARY_FOLDERS: AtomicU64 = AtomicU64::new(0);
 
-/// One run: the workload against every store of `config`. Returns what the
-/// program prints.
-fn compare(config: &Config) -> Result<String, String> {
+/// What a run prints, and what it says about the stores that were left out,
+/// when there is one.
+type Printed = (String, Option<String>);
+
+/// One run: the check and the workload against every store of `config`.
+/// Returns what the program prints.
+fn compare(config: &Config) -> Result<Printed, String> {
     // A folder of our own is removed after the run. A folder that was
     // named is kept.
     let (base, temporary) = match &config.folder {
@@ -126,14 +160,13 @@ fn compare(config: &Config) -> Result<String, String> {
     result
 }
 
-/// The run of [`compare`], with the folder of each store inside `base`.
-fn compare_in(config: &Config, base: &Path) -> Result<String, String> {
-    let mut stores = Vec::new();
-    for name in &config.stores {
-        let store =
-            store::store_by_name(name, config).ok_or_else(|| format!("unknown store {name:?}"))?;
-        stores.push(store);
-    }
+/// The run of [`compare`], with the folders of each store inside `base`.
+fn compare_in(config: &Config, base: &Path) -> Result<Printed, String> {
+    // A new store for the settings, for the check and for the timed run:
+    // nothing of the check is in the store that is timed.
+    let new_store = |name: &String| {
+        store::store_by_name(name, config).ok_or_else(|| format!("unknown store {name:?}"))
+    };
 
     let widths: Vec<String> = config.scan_widths.iter().map(usize::to_string).collect();
     let mut text = format!(
@@ -147,7 +180,8 @@ fn compare_in(config: &Config, base: &Path) -> Result<String, String> {
         config.scans,
         widths.join(",")
     );
-    for store in &stores {
+    for name in &config.stores {
+        let store = new_store(name)?;
         text.push_str(&format!(
             "settings of {}: {}\n",
             store.name(),
@@ -156,15 +190,51 @@ fn compare_in(config: &Config, base: &Path) -> Result<String, String> {
     }
     text.push('\n');
 
+    let check = Check::new(config.seed, config.check_keys);
     let workload = Workload::new(config);
     let mut rows = Vec::new();
-    for store in &mut stores {
-        let folder = new_folder(base, store.name())?;
-        rows.push(workload.run(store.as_mut(), &folder)?);
+    let mut left_out = Vec::new();
+    for name in &config.stores {
+        // First the check, in a folder of its own. A store that differs
+        // from the plain map is not timed.
+        let folder = new_folder(base, &format!("{name}{CHECK_FOLDER_SUFFIX}"))?;
+        if let Some(difference) = check.run(new_store(name)?.as_mut(), &folder)? {
+            text.push_str(&difference.message());
+            text.push('\n');
+            rows.push(Row::LeftOut(name.clone()));
+            left_out.push(name.clone());
+            continue;
+        }
+        let folder = new_folder(base, name)?;
+        let measured = workload.run(new_store(name)?.as_mut(), &folder)?;
+        rows.push(Row::Measured(measured));
     }
     text.push_str(&table::table(&config.scan_widths, &rows));
-    Ok(text)
+
+    if left_out.is_empty() {
+        return Ok((text, None));
+    }
+    let result = format!(
+        "{} left out because {} differ from the plain map: {}",
+        if left_out.len() == 1 {
+            "1 store was".to_string()
+        } else {
+            format!("{} stores were", left_out.len())
+        },
+        if left_out.len() == 1 {
+            "its answers"
+        } else {
+            "their answers"
+        },
+        left_out.join(", ")
+    );
+    text.push_str(&format!("\nresult: {result}\n"));
+    Ok((text, Some(result)))
 }
+
+/// The folder of the check of a store has the name of the store with this
+/// after it.
+const CHECK_FOLDER_SUFFIX: &str = "-check";
 
 /// Makes the folder of one store inside `base`, named after the store. A
 /// folder that holds something is refused: a run starts with new stores.
@@ -212,6 +282,7 @@ mod tests {
         assert_eq!(error_output, "");
         for option in [
             "--stores <LIST>        the stores, in the order of the table  [pli,memory]",
+            "--check-keys <N>       the number of keys of the check        [1000]",
             "--keys <N>             the number of keys to put              [100000]",
             "--pattern <NAME>       sequential, random or drifting         [sequential]",
             "--seed <N>             the seed of the random numbers         [1]",
@@ -234,6 +305,7 @@ mod tests {
         let widths: Vec<String> = config.scan_widths.iter().map(usize::to_string).collect();
         for (option, default) in [
             ("--stores", config.stores.join(",")),
+            ("--check-keys", config.check_keys.to_string()),
             ("--keys", config.keys.to_string()),
             ("--pattern", config.pattern.to_string()),
             ("--seed", config.seed.to_string()),
@@ -338,6 +410,9 @@ mod tests {
         // The plain map has its folder too, and leaves it empty.
         let of_memory = fs::read_dir(base.join("memory")).expect("the folder of memory");
         assert_eq!(of_memory.count(), 0);
+        // The check of each store had a folder of its own.
+        assert!(base.join("pli-check").join("store-list").is_file());
+        assert!(base.join("memory-check").is_dir());
 
         // A second run finds the store of the first: it is refused.
         let (code, output, error_output) = run_arguments(&arguments);
@@ -360,6 +435,7 @@ mod tests {
             "--open-buckets 0",
             "--stores pli,leveldb",
             "--stores ,",
+            "--check-keys few",
         ] {
             let (code, output, error_output) = run_line(line);
             assert_eq!(code, 2, "{line}");
@@ -371,7 +447,7 @@ mod tests {
         let (_, _, error_output) = run_line("--stores pli,leveldb");
         assert_eq!(
             error_output,
-            "pli-compare: unknown store \"leveldb\": use pli or memory\n"
+            "pli-compare: unknown store \"leveldb\": use pli or memory or faulty\n"
         );
     }
 
@@ -385,6 +461,97 @@ mod tests {
         assert!(output.is_empty());
         assert_eq!(error_output.lines().count(), 1, "{error_output}");
         assert!(!error_output.contains('\r'), "{error_output}");
+    }
+
+    #[test]
+    fn help_says_what_the_faulty_store_is_for() {
+        let (_, output, _) = run_line("--help");
+        let at = output.find("faulty: ").expect("the store in the help");
+        let said: Vec<&str> = output[at..].split_whitespace().take(20).collect();
+        let said = said.join(" ");
+        assert!(
+            said.starts_with(
+                "faulty: the plain map with a wrong value for one key; \
+                 for testing the check, which must leave it out"
+            ),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_store_that_differs_is_left_out_and_the_others_are_checked_and_timed() {
+        let (code, output, error_output) = run_line(&format!(
+            "{SMALL} --stores pli,faulty,memory --check-keys 50"
+        ));
+        let result = "1 store was left out because its answers differ from the plain map: faulty";
+        assert_eq!(code, 1);
+        assert_eq!(error_output, format!("pli-compare: {result}\n"));
+        let key = pli_bench::keys(pli_bench::Pattern::Random, 50, 1)[0];
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 16, "{output}");
+        assert!(lines[3].starts_with("settings of memory: "), "{output}");
+        assert_eq!(lines[4], "");
+        // Which store, which operation and which key, and both answers.
+        assert_eq!(
+            lines[5],
+            format!("the store faulty differs from the plain map: get of the key {key}")
+        );
+        assert!(lines[6].starts_with("  the plain map: a value of "));
+        assert!(lines[7].starts_with("  faulty:        a value of "));
+        assert_ne!(
+            lines[6]["  the plain map: ".len()..],
+            lines[7]["  faulty:        ".len()..]
+        );
+        assert_eq!(lines[8], "");
+        assert!(lines[9].starts_with("store "), "{output}");
+        assert!(lines[11].starts_with("pli "), "{output}");
+        assert_eq!(
+            lines[12],
+            "faulty  left out: its answers differ from the plain map"
+        );
+        assert!(lines[13].starts_with("memory "), "{output}");
+        // The other stores were timed as before.
+        for row in [lines[11], lines[13]] {
+            let cells: Vec<&str> = row.split_whitespace().collect();
+            assert_eq!(cells[cells.len() - 5..], ["200", "10", "10", "15", "150"]);
+        }
+        assert_eq!(lines[14], "");
+        assert_eq!(lines[15], format!("result: {result}"));
+    }
+
+    #[test]
+    fn a_run_with_no_store_that_agrees_has_a_table_with_no_numbers() {
+        let (code, output, error_output) = run_line(&format!("{SMALL} --stores faulty"));
+        assert_eq!(code, 1);
+        assert!(error_output.contains("1 store was left out"));
+        assert!(output.contains("\nfaulty  left out: its answers differ"));
+    }
+
+    #[test]
+    fn the_size_of_the_check_is_set_and_a_check_with_no_key_finds_nothing() {
+        // With no key the faulty store has no wrong value to return.
+        let (code, output, error_output) =
+            run_line(&format!("{SMALL} --stores faulty --check-keys 0"));
+        assert_eq!(error_output, "");
+        assert_eq!(code, 0);
+        assert!(!output.contains("left out"), "{output}");
+    }
+
+    #[test]
+    fn the_check_leaves_nothing_in_the_store_that_is_timed() {
+        // The plain map keeps its entries across a close: the timed run
+        // gets a map of its own, with the keys of the run only.
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let base = folder.path().join("run");
+        let mut arguments: Vec<String> = SMALL.split_whitespace().map(String::from).collect();
+        arguments.push("--folder".to_string());
+        arguments.push(base.to_str().expect("a path that is text").to_string());
+        let (code, _, _) = run_arguments(&arguments);
+        assert_eq!(code, 0);
+        let mut store = PliStore::new(16, 16);
+        store.open(&base.join("pli")).expect("open");
+        assert_eq!(store.scan(0, u64::MAX).expect("scan").len(), 200);
+        store.close().expect("close");
     }
 
     /// An output that cannot be written to.

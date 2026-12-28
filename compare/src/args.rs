@@ -12,6 +12,9 @@ use crate::store::STORE_NAMES;
 pub(crate) struct Config {
     /// The names of the stores, in the order of the table. No name twice.
     pub(crate) stores: Vec<String>,
+    /// The number of keys of the check that is made before a store is
+    /// timed.
+    pub(crate) check_keys: usize,
     /// The number of keys that are put. No key is put twice.
     pub(crate) keys: usize,
     /// The load pattern: the order and the place of the keys.
@@ -42,6 +45,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             stores: vec!["pli".to_string(), "memory".to_string()],
+            check_keys: 1000,
             keys: 100_000,
             pattern: Pattern::Sequential,
             seed: 1,
@@ -84,6 +88,7 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
         };
         match option.as_str() {
             "--stores" => config.stores = store_names(value)?,
+            "--check-keys" => config.check_keys = number()?,
             "--keys" => config.keys = number()?,
             "--pattern" => config.pattern = value.parse()?,
             "--seed" => {
@@ -177,6 +182,7 @@ mod tests {
         };
         assert_eq!(config, Config::default());
         assert_eq!(config.stores, ["pli", "memory"]);
+        assert_eq!(config.check_keys, 1000);
         assert_eq!(config.keys, 100_000);
         assert_eq!(config.pattern, Pattern::Sequential);
         assert_eq!(config.seed, 1);
@@ -191,11 +197,17 @@ mod tests {
 
     #[test]
     fn every_option_is_read() {
-        let line = "--stores memory,pli --keys 500 --pattern drifting --seed 9 \
+        let line =
+            "--stores memory,faulty,pli --check-keys 77 --keys 500 --pattern drifting --seed 9 \
                     --value-size 24 --lookups 70 --scans 8 --scan-widths 3,12,5 \
                     --bucket-capacity 32 --open-buckets 4 --folder some/where";
         let expected = Config {
-            stores: vec!["memory".to_string(), "pli".to_string()],
+            stores: vec![
+                "memory".to_string(),
+                "faulty".to_string(),
+                "pli".to_string(),
+            ],
+            check_keys: 77,
             keys: 500,
             pattern: Pattern::Drifting,
             seed: 9,
@@ -224,9 +236,10 @@ mod tests {
 
     #[test]
     fn the_lowest_values_are_taken() {
-        let line = "--keys 0 --seed 0 --value-size 0 --lookups 0 --scans 0 \
+        let line = "--check-keys 0 --keys 0 --seed 0 --value-size 0 --lookups 0 --scans 0 \
                     --scan-widths 1 --bucket-capacity 1 --open-buckets 1";
         let expected = Config {
+            check_keys: 0,
             keys: 0,
             seed: 0,
             value_size: 0,
@@ -238,6 +251,12 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(parse(&arguments(line)), Ok(Command::Run(expected)));
+    }
+
+    #[test]
+    fn the_store_for_testing_the_check_is_never_in_the_default_list() {
+        assert!(!Config::default().stores.iter().any(|name| name == "faulty"));
+        assert!(STORE_NAMES.contains(&"faulty"));
     }
 
     #[test]
@@ -258,6 +277,7 @@ mod tests {
     #[test]
     fn a_wrong_value_is_refused_with_its_reason() {
         assert!(error("--keys many").contains("\"many\" of --keys is not a number"));
+        assert!(error("--check-keys few").contains("\"few\" of --check-keys is not a number"));
         assert!(error("--seed -1").contains("\"-1\" of --seed is not a number"));
         assert!(error("--value-size 1.5").contains("of --value-size is not a number"));
         assert!(error("--lookups x").contains("of --lookups is not a number"));
@@ -281,7 +301,7 @@ mod tests {
     fn an_unknown_store_name_is_refused_with_the_names_that_exist() {
         let message = error("--stores pli,leveldb");
         assert!(message.contains("unknown store \"leveldb\""), "{message}");
-        assert!(message.contains("pli or memory"), "{message}");
+        assert!(message.contains("pli or memory or faulty"), "{message}");
         assert!(error("--stores pli,").contains("is not a list"));
         assert!(error("--stores pli,memory,pli").contains("\"pli\" is named twice"));
     }

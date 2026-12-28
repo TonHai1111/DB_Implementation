@@ -40,7 +40,9 @@ with the performance program `pli-bench`, which has the options
 `--sync-writes`, `--deletes`, `--writers` and `--readers`, and the `cli` crate with the command-line program `pli`,
 and the `compare` crate with the comparison program `pli-compare`, which
 runs one workload against this project's store and a plain map in memory,
-and its end-to-end test, a small run for each load pattern.
+after a check that each store gives the answers of a plain map,
+and its end-to-end tests, a small run for each load pattern and a small run
+with a store that answers wrongly on purpose and is left out.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -91,7 +93,9 @@ cli/           crate pli-cli: the command-line program pli, a library
 compare/       crate pli-compare: the comparison program, a library and
                a program that runs one workload against several
                key-value stores and prints one table; so far this
-               project's store and a plain map in memory
+               project's store and a plain map in memory; before a
+               store is timed, its answers are checked against a
+               plain map
 docs/          the roadmap, this file, and file-formats.md: the files of
                a store folder and the rule for a change of a format
 .gitattributes marks everything under e2e/tests/data/ as binary, so git
@@ -451,25 +455,30 @@ cli/
 The `compare` crate is a library and a program as well. The library has one
 public function, `run`, which takes the arguments and two writers, for the
 standard output and the error output, does the run and returns the exit
-code: 0, 1 for a run that failed, 2 for a wrong command line. It also has
-the public trait `KvStore` and the two stores behind it.
+code: 0, 1 for a store that was left out or a run that failed, 2 for a
+wrong command line. It also has the public trait `KvStore` and the stores
+behind it: the two that are compared, and `FaultyStore`, which answers
+wrongly on purpose, for testing the check.
 
 ```
 compare/
   Cargo.toml
   src/
     lib.rs         run, the public function: reads the command line, makes
-                   a new folder for each store, in the folder that was
+                   two new folders for each store, in the folder that was
                    named or in a temporary one that is removed, runs the
-                   workload against each store and prints the workload,
-                   the settings of every store and the table; the usage
+                   check and then the workload against each store, each
+                   on a new store, and prints the workload, the settings
+                   of every store, the difference of each store that was
+                   left out, the table, and the result when a store was
+                   left out, which is also the exit code 1; the usage
                    text that --help prints; an error is one line
     main.rs        the program pli-compare: calls run with the command
                    line, the standard output and the error output, and
                    ends with the exit code it returns
     args.rs        Config, the configuration of one run with its defaults,
                    and parse, which reads the command line by hand: the
-                   options --stores, --keys, --pattern, --seed,
+                   options --stores, --check-keys, --keys, --pattern, --seed,
                    --value-size, --lookups, --scans, --scan-widths,
                    --bucket-capacity, --open-buckets, --folder and
                    --help; a wrong option, a wrong value and an unknown
@@ -481,6 +490,20 @@ compare/
                    bucket capacity and the number of open buckets given
     memory.rs      MemoryStore: the adapter for a BTreeMap, which ignores
                    the folder and keeps its entries across a close
+    faulty.rs      FaultyStore, the store named faulty: the plain map
+                   with a wrong value for the first key that is put, in
+                   a lookup and in a scan; for testing the check
+    check.rs       Check, the workload of the check, worked out from the
+                   seed and --check-keys: puts, puts again to every third
+                   key with other values, lookups of keys that are there
+                   and of keys that are not, scans, some of an empty
+                   range; run: open, the puts, the lookups and the scans,
+                   close, open again, the lookups and the scans once
+                   more, every answer compared with that of a BTreeMap
+                   with the same puts; Difference, the first answer that
+                   differs, where the check stops: the store, the
+                   operation, the key or the range and both answers,
+                   shortened when they are long
     workload.rs    Workload: the keys of pli-bench for the pattern, the
                    value of a key, worked out from the key and the seed,
                    the lookups, half for keys that were put and half for
@@ -489,7 +512,8 @@ compare/
                    each answer checked against its value, the scans,
                    close, with the counts and the timings of one store
     table.rs       Measured, the exact counts and the timings of one
-                   store, and the table with one row for each store
+                   store, Row, which is those or a store that was left
+                   out, and the table with one row for each store
     rng.rs         the generator of the random numbers (SplitMix64)
   tests/
     program.rs     the real program run as a process: a small run with
@@ -622,6 +646,15 @@ e2e/
                        equals a value worked out in the test; the store
                        the run left holds the keys of pli-bench; no
                        timing is checked
+    compare_agreement.rs  the stores must agree: a small run of the
+                       comparison program with this project's store, the
+                       plain map and the store named faulty; faulty is
+                       left out, with a message that names the operation
+                       and the key and shows both answers; the other two
+                       are in the table with their exact counts; the
+                       result says that one store was left out, and the
+                       exit code is 1; a run with the two stores that
+                       agree has the exit code 0
     kept_store.rs      the kept stores: each folder under data/ is copied
                        to a temporary folder, the copy is checked and
                        opened, and every key and a scan of the whole key
