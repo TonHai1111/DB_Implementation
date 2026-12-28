@@ -1,9 +1,11 @@
 # Milestone 3: comparison, first part: the key-value store
 
 Part of the [milestones](milestones.md). Drafted by Claude on 2026-12-27 at
-Hai's request. Hai has not agreed to it yet.
+Hai's request, and agreed by Hai the same day.
 
-State: proposed. No issue is written and nothing is built.
+State: planned. The nine issues are #64 to #72 on GitHub, grouped under the
+milestone "Milestone 3: comparison, first part". The text of each issue is the
+specification; the table below is the summary. None is built yet.
 
 ## The goal
 
@@ -27,7 +29,7 @@ with which settings, and what was left out.
 
 ## Choices
 
-Claude recommends these. Hai has not agreed to them yet.
+Claude recommended these and Hai agreed to them on 2026-12-27.
 
 | Question | Choice | Why |
 | -------- | ------ | --- |
@@ -58,20 +60,21 @@ Claude writes both as ordinary pull requests.
 
 ## The issues, in order
 
-Each row becomes one GitHub issue once Hai agrees. They run in this order,
-one at a time.
+Each row is one GitHub issue. They run in this order, one at a time. The six
+for the factory have the label `factory`; the three that Claude writes do
+not, so the factory does not take them.
 
-| # | Issue | What it adds | End-to-end test | Who |
-| - | ----- | ------------ | --------------- | --- |
-| 1 | The container can build RocksDB | The Clang library in the factory's container, and the image rebuilt. | None: it changes no code. A build of the RocksDB crate in the container is shown in the pull request. | Claude writes, Hai merges |
-| 2 | The comparison program, with this store and the plain map | The crate `pli-compare`: one small interface that every store is used through (open, put, get, scan, close), an adapter for this store and one for a plain map in memory, the workloads (the load patterns of `pli-bench`, lookups that hit and miss, scans), and a table with one row for each store. | A small run with both: the table has both rows, and their answers are equal. | Factory |
-| 3 | The stores must agree | Before the timed run, every store runs a fixed workload of puts, overwrites, lookups and scans, and its answers are compared with the plain map's. A store that differs is named, and its numbers are left out. | A store that is made to answer wrongly on purpose is caught and left out; the others are reported. | Factory |
-| 4 | redb | An adapter for redb, and a set of tests that every adapter must pass: put, overwrite, get, a missing key, scan in key order, reopen. | The small run with three stores; all agree. | Factory |
-| 5 | RocksDB | An adapter for RocksDB behind the switch `rocksdb`, with fixed, printed settings. The same set of adapter tests, run with the switch on. | The small run with four stores, with the switch on; all agree. Run in the container, since everyday CI has the switch off. | Factory |
-| 6 | One store at a time, and what it cost | The program starts itself again for each store, in a fresh folder, and reports bytes on disk, bytes written for each byte stored and the most memory used. Outside Linux the last two say "not measured". | The small run in this mode: one row for each store, with bytes on disk that match the folder. | Factory |
-| 7 | Timings as a spread | Lookup and scan times as the median and the slowest 1 in 100, not only an average. | The small run: the counts behind each figure are exact, and the median is never above the slowest 1 in 100. | Factory |
-| 8 | The comparison workflow | A workflow started by hand with the size as its input, which builds with RocksDB, runs every store and saves the tables. On a pull request that changes `compare/`, it does a small run instead. | None: it changes CI. The first run by hand is shown in the pull request. | Claude writes, Hai merges |
-| 9 | The first report | A run at 1 million and at 10 million keys, and the page `docs/comparison-1.md`: the tables, the settings, what was left out, and where this store is behind. | None: it is a page. | Claude writes, Hai merges |
+| # | GitHub | Issue | What it adds | End-to-end test | Who |
+| - | ------ | ----- | ------------ | --------------- | --- |
+| 1 | #64 | The container can build RocksDB | The Clang library in the factory's container, and the image rebuilt. | None: it changes no code. A build of the RocksDB crate in the container is shown in the pull request. | Claude writes, Hai merges |
+| 2 | #65 | The comparison program, with this store and the plain map | The crate `pli-compare`: one small interface that every store is used through (open, put, get, scan, close), an adapter for this store and one for a plain map in memory, the workloads (the load patterns of `pli-bench`, lookups that hit and miss, scans), and a table with one row for each store. | A small run with both: the table has both rows, and their answers are equal. | Factory |
+| 3 | #66 | The stores must agree | Before the timed run, every store runs a fixed workload of puts, overwrites, lookups and scans, and its answers are compared with the plain map's. A store that differs is named, and its numbers are left out. | A store that is made to answer wrongly on purpose is caught and left out; the others are reported. | Factory |
+| 4 | #67 | redb | An adapter for redb, and a set of tests that every adapter must pass: put, overwrite, get, a missing key, scan in key order, reopen. | The small run with three stores; all agree. | Factory |
+| 5 | #68 | RocksDB | An adapter for RocksDB behind the switch `rocksdb`, with fixed, printed settings. The same set of adapter tests, run with the switch on. | The small run with four stores, with the switch on; all agree. Run in the container, since everyday CI has the switch off. | Factory |
+| 6 | #69 | One store at a time, and what it cost | The program starts itself again for each store, in a fresh folder, and reports bytes on disk, bytes written for each byte stored and the most memory used. Outside Linux the last two say "not measured". | The small run in this mode: one row for each store, with bytes on disk that match the folder. | Factory |
+| 7 | #70 | Timings as a spread | Lookup and scan times as the median and the slowest 1 in 100, not only an average. | The small run: the counts behind each figure are exact, and the median is never above the slowest 1 in 100. | Factory |
+| 8 | #71 | The comparison workflow | A workflow started by hand with the size as its input, which builds with RocksDB, runs every store and saves the tables. On a pull request that changes `compare/`, it does a small run instead. | None: it changes CI. The first run by hand is shown in the pull request. | Claude writes, Hai merges |
+| 9 | #72 | The first report | A run at 1 million and at 10 million keys, and the page `docs/comparison-1.md`: the tables, the settings, what was left out, and where this store is behind. | None: it is a page. | Claude writes, Hai merges |
 
 Rules that apply to every issue come from [`code-layout.md`](code-layout.md).
 Issues 2 to 7 add dependencies to `pli-compare` only: redb, and RocksDB behind
@@ -108,11 +111,11 @@ once its checks, its review and CI have passed, and the run stops at the first
 issue that fails or ends as a draft. A small finding of the reviewer goes back
 to the factory without asking (Hai, 2026-12-27).
 
-It starts after milestone 2 and the [skills step](skills-step.md). Issue 1
-can be merged at any time before that; nothing else depends on it.
+It starts after milestone 2 and the [skills step](skills-step.md). #64 can
+be merged at any time before that; only #68 depends on it.
 
 ## When it is done
 
-- The nine issues are closed.
+- The nine issues, #64 to #72, are closed.
 - `docs/comparison-1.md` is merged, with numbers from one run on one machine.
 - [`milestones.md`](milestones.md) and the roadmap are updated.
