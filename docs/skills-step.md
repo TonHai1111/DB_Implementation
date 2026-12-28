@@ -4,7 +4,8 @@ The short step between milestones 2 and 3 of the [milestones](milestones.md).
 Drafted by Claude on 2026-12-27 at Hai's request. Hai read the list of
 skills the same day and asked for two more, which are skills 6 and 7 below.
 
-State: proposed. Nothing is built.
+State: being built. The seven issues are #76 to #82 on GitHub, grouped under
+the milestone "Skills for the work". Skill 1, `run-tests`, is built.
 
 ## The goal
 
@@ -57,15 +58,15 @@ row "Who merges" the same day.
 Seven, in the order they are written. Each is one pull request. Hai asked
 for skills 6 and 7 on 2026-12-27.
 
-| # | Skill | What the agent can do with it | Scripts |
-| - | ----- | ----------------------------- | ------- |
-| 1 | `run-tests` | Run all checks as the factory does, the end-to-end tests, the tests of one crate, or one test by name, and report what failed with the failing output. | `run.sh`: runs any `cargo` command directly or in the container. `checks.sh`: runs the commands of `factory.json`. |
-| 2 | `run-bench` | Build the performance program in release mode, run it for the three load patterns at the sizes CI uses or at given sizes, and set the table next to the numbers in the milestone pages. | `bench.sh` |
-| 3 | `read-ci` | Say, for a pull request or for `main`, which jobs passed, which really failed and which GitHub cancelled; show the end of a failed job's log; start cancelled jobs again, a limited number of times. | `ci-state.sh`, `rerun-cancelled.sh` |
-| 4 | `run-factory` | Take one issue through the mini factory to a merged pull request: check that the project names a factory release, run the issue, wait, start cancelled jobs again, bring `main` up to date. It says when to stop and ask: a draft, a real failure, a change to CI or to the factory's settings. | `run-issue.sh`, `watch-pr.sh` |
-| 5 | `write-issues` | Turn the rows of a milestone page into GitHub issues the factory can build: the parts of an issue, a "Done when" list that names an end-to-end test and that a reviewer can check before the pull request exists, the label, the GitHub milestone, the order. | A template of an issue. |
-| 6 | `sort-findings` | Read what the reviewer left open on a factory pull request and sort each finding: small, which goes back to the factory as a comment, or a decision, which goes to Hai. It gives the reason for each, and the text of the comment for the small ones. | `findings.sh`: prints the reviewer's verdict and open findings of a pull request. |
-| 7 | `report-status` | Say in a few lines where the work stands: which issues of the milestone are merged, open or stopped, which pull requests wait for Hai, the state of CI on `main`, what is running now and what comes next. For a short check-in. | `status.sh` |
+| # | GitHub | Skill | What the agent can do with it | Scripts |
+| - | ------ | ----- | ----------------------------- | ------- |
+| 1 | #76 | `run-tests` | Run all checks as the factory does, the end-to-end tests, the tests of one crate, or one test by name, and report what failed with the failing output. | `run.sh`: runs any `cargo` command directly or in the container. `checks.sh`: runs the commands of `factory.json`. |
+| 2 | #77 | `run-bench` | Build the performance program in release mode, run it for the three load patterns at the sizes CI uses or at given sizes, and set the table next to the numbers in the milestone pages. | `bench.sh` |
+| 3 | #78 | `read-ci` | Say, for a pull request or for `main`, which jobs passed, which really failed and which GitHub cancelled; show the end of a failed job's log; start cancelled jobs again, a limited number of times. | `ci-state.sh`, `rerun-cancelled.sh` |
+| 4 | #79 | `run-factory` | Take one issue through the mini factory to a merged pull request: check that the project names a factory release, run the issue, wait, start cancelled jobs again, bring `main` up to date. It says when to stop and ask: a draft, a real failure, a change to CI or to the factory's settings. | `run-issue.sh`, `watch-pr.sh` |
+| 5 | #80 | `write-issues` | Turn the rows of a milestone page into GitHub issues the factory can build: the parts of an issue, a "Done when" list that names an end-to-end test and that a reviewer can check before the pull request exists, the label, the GitHub milestone, the order. | A template of an issue. |
+| 6 | #81 | `sort-findings` | Read what the reviewer left open on a factory pull request and sort each finding: small, which goes back to the factory as a comment, or a decision, which goes to Hai. It gives the reason for each, and the text of the comment for the small ones. | `findings.sh`: prints the reviewer's verdict and open findings of a pull request. |
+| 7 | #82 | `report-status` | Say in a few lines where the work stands: which issues of the milestone are merged, open or stopped, which pull requests wait for Hai, the state of CI on `main`, what is running now and what comes next. For a short check-in. | `status.sh` |
 
 The scripts of skills 3 and 4 exist today as working drafts outside the
 repository. They were written and used during milestone 2.
