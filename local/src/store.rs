@@ -98,6 +98,12 @@ pub struct Counts {
     /// deletes that were in the log and not yet in the list of the store's
     /// state. It is 0 for a new store and for one that was closed.
     pub log_records_applied: u64,
+    /// The times the log was forced to disk for a write, a put or a delete,
+    /// since the store was opened. With [`Options::sync_writes`] off it
+    /// stays 0. With it on it is the number of puts and deletes that
+    /// returned without an error. The forcing of a save point is not
+    /// counted.
+    pub log_forced_to_disk: u64,
 }
 
 /// A bucket in memory that new entries go into, and the part of the key
@@ -125,20 +131,38 @@ struct OpenBucket {
 /// a store that is dropped without [`Store::close`]. [`Store::open`] on the
 /// folder applies the records of the log again and gives the data back.
 ///
-/// The record has been handed to the operating system, but it has not been
-/// forced to disk. So a power cut, or a crash of the operating system, can
-/// still lose the last writes. An option to force every write to disk comes
-/// with a later change.
+/// Without [`Options::sync_writes`], the record has been handed to the
+/// operating system, but it has not been forced to disk. So a power cut, or
+/// a crash of the operating system, can still lose the last writes. With
+/// [`Options::sync_writes`], a put or a delete returns only after the log
+/// has been forced to disk with its record, so a confirmed write survives a
+/// power cut too. That is slower: see the table at the option.
 ///
-/// Data is safe from a power cut too after a save point: [`Store::close`],
-/// or the save point the store makes by itself when the log has grown past
-/// [`Options::max_log_bytes`]. A save point writes the open buckets and the
-/// list of the store's state into the folder and forces them to disk.
+/// Data is safe from a power cut under both settings after a save point:
+/// [`Store::close`], or the save point the store makes by itself when the
+/// log has grown past [`Options::max_log_bytes`]. A save point writes the
+/// open buckets and the list of the store's state into the folder and
+/// forces them to disk.
 ///
-/// When a put or a delete returns an error from the log, nothing was
-/// written and the store is unchanged. When it returns an error after that,
-/// because a full bucket or a save point could not be written, its record
-/// is in the log and the entry is in the store.
+/// When a put or a delete returns an error because its record could not be
+/// added to the log, nothing was written and the store is unchanged. When
+/// it returns an error after that, because the log could not be forced to
+/// disk, or a full bucket or a save point could not be written, its record
+/// is in the log and the entry is in the store. A write whose forcing
+/// failed is not confirmed: it may not survive a power cut.
+///
+/// After a forcing that failed, the log on disk may have a hole where that
+/// record is, and a record after a hole is lost with it. So the store then
+/// refuses every later put and delete with [`Error::LogNotForced`], until
+/// the store is closed, which is a save point, or opened again. For the
+/// same reason [`Store::open`] with [`Options::sync_writes`] does not build
+/// on a log that an earlier store left: it makes a save point when the log
+/// held a record, before any new write is confirmed.
+///
+/// With [`Options::sync_writes`], [`Store::open`] also forces the folder of
+/// the store to disk, which is what makes the name of a new log file last,
+/// and, when it created the folder, the folder above it. On Windows a
+/// folder cannot be forced to disk, and this is left out there.
 ///
 /// No bucket file and no list is ever half-written under its real name:
 /// each is written under a temporary name and renamed when it is complete.
@@ -175,9 +199,20 @@ pub struct Store {
     max_log_bytes: u64,
     /// The records of the log that `open` applied.
     log_records_applied: u64,
+    /// Whether a put or a delete forces the log to disk before it returns.
+    sync_writes: bool,
+    /// The times the log was forced to disk for a put or a delete.
+    log_forced_to_disk: u64,
+    /// Whether a forcing of the log for a write failed since the last save
+    /// point. The log on disk may then have a hole, so no later write is
+    /// taken until a save point has made the folder complete without it.
+    log_not_forced: bool,
     /// Makes the next write to the log fail, like a disk that is full.
     #[cfg(test)]
     fail_next_log_write: bool,
+    /// Makes the next forcing of the log for a write fail.
+    #[cfg(test)]
+    fail_next_log_sync: bool,
     /// The bucket files `get` has read since the store was opened.
     files_read_by_get: AtomicU64,
     /// The bucket files `scan` has read since the store was opened.
@@ -221,6 +256,15 @@ impl Store {
     /// A folder with a list and no log is a store that was closed before the
     /// store had a log. It opens as a closed store, and gets a log.
     ///
+    /// With [`Options::sync_writes`] there are two more steps, so that a
+    /// write this store confirms cannot be lost with the log it is in. The
+    /// folder is forced to disk, and when `open` created it, the folder
+    /// above it too: that makes the name of the log file last. And when the
+    /// log held a record, the store makes a save point after it applied the
+    /// log: the records of an earlier store may never have reached the
+    /// disk, and a new record behind them would be lost with them. Neither
+    /// is counted in [`Counts::log_forced_to_disk`].
+    ///
     /// These are errors, and nothing in the folder is changed: the folder
     /// holds bucket files but neither a list nor a log, which is a store of
     /// the format before the log that was not closed
@@ -251,6 +295,11 @@ impl Store {
             return Err(Error::ZeroMaxLogBytes);
         }
         let folder = folder.as_ref();
+        // The folders that are created here: `folder` and those above it.
+        let created: Vec<&Path> = folder
+            .ancestors()
+            .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
+            .collect();
         fs::create_dir_all(folder)?;
         let list = read_store_list(folder)?;
         let log_path = folder.join(LOG_FILE_NAME);
@@ -291,6 +340,16 @@ impl Store {
         // The list and the log have been read: from here the folder changes.
         remove_leftover_files(folder, &list.buckets)?;
         let log = LogWriter::open(&log_path)?;
+        if options.sync_writes {
+            // The name of the log file must be on disk before a write in it
+            // is confirmed. An earlier open without the option may have
+            // created the log, so this is done at every open.
+            sync_folder(folder)?;
+            for path in created {
+                sync_folder(folder_above(path))?;
+            }
+        }
+        let log_held_records = logged.as_ref().is_some_and(|records| !records.is_empty());
         let first_sequence = list.next_sequence;
         let mut store = Store {
             folder: folder.to_path_buf(),
@@ -312,8 +371,13 @@ impl Store {
             log,
             max_log_bytes: options.max_log_bytes,
             log_records_applied: 0,
+            sync_writes: options.sync_writes,
+            log_forced_to_disk: 0,
+            log_not_forced: false,
             #[cfg(test)]
             fail_next_log_write: false,
+            #[cfg(test)]
+            fail_next_log_sync: false,
             files_read_by_get: AtomicU64::new(0),
             files_read_by_scan: AtomicU64::new(0),
         };
@@ -334,6 +398,12 @@ impl Store {
                 store.log_records_applied += 1;
             }
         }
+        if store.sync_writes && log_held_records {
+            // The records of the earlier store may not be on disk, and
+            // forcing the log now does not say that they are. After the
+            // save point nothing depends on them.
+            store.save_point()?;
+        }
         Ok(store)
     }
 
@@ -343,7 +413,11 @@ impl Store {
     /// The entry gets the next sequence number. Its record is first added
     /// to the log, with one write to the file, and only then the entry goes
     /// into the open bucket that owns the key. When the log cannot be
-    /// written, the error is returned and the store is unchanged. When the
+    /// written, the error is returned and the store is unchanged. With
+    /// [`Options::sync_writes`] the log is then forced to disk, and the put
+    /// returns only after that. When that forcing fails, the put returns
+    /// the error, and every later put and delete returns
+    /// [`Error::LogNotForced`] and changes nothing. When the
     /// entry fills the bucket, the bucket is written to disk, and its range
     /// is split in two while the store has fewer open buckets than
     /// [`Options::max_open_buckets`]. When the log has grown past
@@ -362,8 +436,9 @@ impl Store {
     ///
     /// A delete is written like a put, as an entry that says "this key is
     /// gone". The entry gets the next sequence number, its record is added
-    /// to the log first, and it goes into the open bucket that owns the key.
-    /// It can fill that bucket, which is then written to disk as after a
+    /// to the log first, the log is forced to disk with
+    /// [`Options::sync_writes`], and it goes into the open bucket that owns
+    /// the key. It can fill that bucket, which is then written to disk as after a
     /// put. No bucket file is changed.
     ///
     /// So a delete does not give space back. The delete entry takes a place
@@ -377,8 +452,13 @@ impl Store {
     /// Adds an entry for `key` with the next sequence number: a put with
     /// `Some` value, or a delete with `None`. The record goes into the log
     /// first, and then the entry into the store, as [`Store::apply`] does
-    /// it. Makes a save point when the log has grown past its limit.
+    /// it. With [`Options::sync_writes`] the log is forced to disk before
+    /// this returns. Makes a save point when the log has grown past its
+    /// limit.
     fn add(&mut self, key: u64, value: Option<&[u8]>) -> Result<(), Error> {
+        if self.log_not_forced {
+            return Err(Error::LogNotForced);
+        }
         // Only after an earlier write of the full bucket failed. It is done
         // before the record is logged, so that an error here leaves the
         // store unchanged.
@@ -396,7 +476,13 @@ impl Store {
             None => LogRecord::Delete { key, sequence },
         };
         self.append_to_log(&record)?;
+        // The record is in the log from here, so the entry goes into the
+        // store too, whether the log could be forced to disk or not: the
+        // store in memory and the log must say the same.
+        let forced = self.force_log_for_write();
+        self.log_not_forced = forced.is_err();
         self.apply(key, sequence, value)?;
+        forced?;
         if self.log.file_len() > self.max_log_bytes {
             self.save_point()?;
         }
@@ -410,6 +496,22 @@ impl Store {
             return Err(io::Error::other("the test made the write to the log fail").into());
         }
         self.log.append(std::slice::from_ref(record))?;
+        Ok(())
+    }
+
+    /// Forces the log to disk for a put or a delete, and counts it, when
+    /// the store was opened with [`Options::sync_writes`]. Does nothing
+    /// without it.
+    fn force_log_for_write(&mut self) -> Result<(), Error> {
+        if !self.sync_writes {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if mem::take(&mut self.fail_next_log_sync) {
+            return Err(io::Error::other("the test made the forcing of the log fail").into());
+        }
+        self.log.sync()?;
+        self.log_forced_to_disk += 1;
         Ok(())
     }
 
@@ -549,6 +651,9 @@ impl Store {
         sync_folder(&self.folder)?;
         self.buckets_at_save_point = self.buckets.len();
         self.log.clear()?;
+        // Everything is in bucket files that were forced to disk, and the
+        // log is empty: a forcing that failed before has lost nothing.
+        self.log_not_forced = false;
         Ok(())
     }
 
@@ -563,13 +668,15 @@ impl Store {
 
     /// Returns the counts of this store since it was opened: the bucket
     /// files read by [`Store::get`] and by [`Store::scan`], the bucket files
-    /// on disk, and the records of the log that [`Store::open`] applied.
+    /// on disk, the records of the log that [`Store::open`] applied, and the
+    /// times the log was forced to disk for a write.
     pub fn counts(&self) -> Counts {
         Counts {
             files_read_by_get: self.files_read_by_get.load(Ordering::Relaxed),
             files_read_by_scan: self.files_read_by_scan.load(Ordering::Relaxed),
             bucket_files: self.buckets.len() as u64,
             log_records_applied: self.log_records_applied,
+            log_forced_to_disk: self.log_forced_to_disk,
         }
     }
 
@@ -709,16 +816,36 @@ fn remove_leftover_files(folder: &Path, named: &[(BucketId, Interval)]) -> io::R
 }
 
 /// Forces `folder` itself to disk, so that the files created in it and
-/// renamed in it keep their names after a power loss.
-#[cfg(not(windows))]
+/// renamed in it keep their names after a power loss. Does nothing on
+/// Windows: a folder cannot be forced to disk there.
 fn sync_folder(folder: &Path) -> io::Result<()> {
-    fs::File::open(folder)?.sync_all()
+    #[cfg(test)]
+    FOLDERS_FORCED.with(|forced| forced.borrow_mut().push(folder.to_path_buf()));
+    #[cfg(not(windows))]
+    {
+        fs::File::open(folder)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        let _ = folder;
+        Ok(())
+    }
 }
 
-/// Does nothing: on Windows a folder cannot be forced to disk.
-#[cfg(windows)]
-fn sync_folder(_folder: &Path) -> io::Result<()> {
-    Ok(())
+#[cfg(test)]
+thread_local! {
+    /// The folders `sync_folder` was called for on this thread, in order.
+    static FOLDERS_FORCED: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The folder that holds `path`. For a relative path of one name that is
+/// the current folder.
+fn folder_above(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 /// Adds the entries of `bucket` whose keys are in `range` to `newest`, a
@@ -1229,6 +1356,311 @@ mod tests {
         );
     }
 
+    /// A store with buckets of `bucket_capacity` entries that forces every
+    /// write to disk.
+    fn open_with_sync_writes(folder: &tempfile::TempDir, bucket_capacity: usize) -> Store {
+        let options = Options {
+            bucket_capacity,
+            sync_writes: true,
+            ..Options::default()
+        };
+        Store::open_with(folder.path(), options).expect("open the store")
+    }
+
+    #[test]
+    fn without_sync_writes_no_write_forces_the_log_to_disk() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        assert_eq!(store.counts().log_forced_to_disk, 0);
+        for key in 0..5 {
+            store.put(key, b"value").expect("put");
+        }
+        store.delete(3).expect("delete");
+        assert_eq!(store.counts().log_forced_to_disk, 0);
+    }
+
+    #[test]
+    fn with_sync_writes_every_put_and_delete_forces_the_log_to_disk_once() {
+        let folder = folder();
+        let mut store = open_with_sync_writes(&folder, 2);
+        assert_eq!(store.counts().log_forced_to_disk, 0);
+        store.put(1, b"one").expect("put");
+        assert_eq!(store.counts().log_forced_to_disk, 1);
+        // The record was in the log when it was forced.
+        assert_eq!(logged(&folder), [put_record(1, 1, b"one")]);
+        store.delete(1).expect("delete");
+        assert_eq!(store.counts().log_forced_to_disk, 2);
+        // A write that fills a bucket, which is written to disk, counts
+        // once like any other, and a get and a scan count nothing.
+        store.put(2, b"two").expect("put");
+        store.put(3, b"three").expect("put");
+        assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
+        store.get(2).expect("get");
+        store.scan(range(0, u64::MAX)).expect("scan");
+        assert_eq!(store.counts().log_forced_to_disk, 4);
+    }
+
+    #[test]
+    fn the_count_of_forcings_starts_at_0_when_a_store_is_opened() {
+        let folder = folder();
+        let mut store = open_with_sync_writes(&folder, 4);
+        store.put(1, b"one").expect("put");
+        store.put(2, b"two").expect("put");
+        drop(store);
+        // The two records are applied from the log, which forces nothing.
+        let mut store = open_with_sync_writes(&folder, 4);
+        assert_eq!(store.counts().log_records_applied, 2);
+        assert_eq!(store.counts().log_forced_to_disk, 0);
+        store.put(3, b"three").expect("put");
+        assert_eq!(store.counts().log_forced_to_disk, 1);
+        // The setting is that of the open, not of the folder.
+        store.close().expect("close");
+        let mut store = open_with_capacity(&folder, 4);
+        store.put(4, b"four").expect("put");
+        assert_eq!(store.counts().log_forced_to_disk, 0);
+    }
+
+    #[test]
+    fn a_save_point_is_not_counted_as_a_forcing_for_a_write() {
+        let folder = folder();
+        let options = Options {
+            max_log_bytes: 102,
+            sync_writes: true,
+            ..Options::default()
+        };
+        let mut store = Store::open_with(folder.path(), options).expect("open the store");
+        // Records of 30 bytes: the fourth leaves the log past 102 bytes,
+        // and the store makes a save point.
+        for key in 0..4 {
+            store.put(key, b"12345").expect("put");
+        }
+        assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
+        assert_eq!(store.counts().log_forced_to_disk, 4);
+    }
+
+    #[test]
+    fn a_write_that_cannot_be_logged_forces_nothing() {
+        let folder = folder();
+        let mut store = open_with_sync_writes(&folder, 2);
+        store.put(1, b"one").expect("put");
+        store.fail_next_log_write = true;
+        assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
+        assert_eq!(store.counts().log_forced_to_disk, 1);
+    }
+
+    #[test]
+    fn a_write_whose_forcing_fails_returns_the_error_and_is_in_the_log_and_the_store() {
+        let folder = folder();
+        let mut store = open_with_sync_writes(&folder, 4);
+        store.put(1, b"one").expect("put");
+
+        store.fail_next_log_sync = true;
+        assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
+        // The forcing that failed is not counted. The record is in the log,
+        // so the entry is in the store, and its sequence number is used.
+        assert_eq!(store.counts().log_forced_to_disk, 1);
+        assert_eq!(
+            logged(&folder),
+            [put_record(1, 1, b"one"), put_record(2, 2, b"two")]
+        );
+        assert_eq!(store.get(2).expect("get"), Some(b"two".to_vec()));
+        assert_eq!(store.last_sequence, 2);
+    }
+
+    #[test]
+    fn after_a_forcing_that_failed_every_later_write_is_refused_and_changes_nothing() {
+        let folder = folder();
+        let mut store = open_with_sync_writes(&folder, 4);
+        store.put(1, b"one").expect("put");
+        store.fail_next_log_sync = true;
+        assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
+        let log_before = log_bytes(&folder);
+
+        // The forcing itself would work again, and still no write is taken:
+        // the log on disk may have a hole where the record of key 2 is.
+        for _ in 0..2 {
+            assert!(matches!(store.put(3, b"three"), Err(Error::LogNotForced)));
+            assert!(matches!(store.delete(1), Err(Error::LogNotForced)));
+        }
+        assert_eq!(log_bytes(&folder), log_before);
+        assert_eq!(store.counts().log_forced_to_disk, 1);
+        assert_eq!(store.last_sequence, 2);
+        // Reading goes on.
+        assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
+        assert_eq!(store.get(3).expect("get"), None);
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[(1, "one"), (2, "two")])
+        );
+    }
+
+    #[test]
+    fn a_save_point_after_a_forcing_that_failed_lets_the_store_write_again() {
+        let folder = folder();
+        let mut store = open_with_sync_writes(&folder, 4);
+        store.put(1, b"one").expect("put");
+        store.fail_next_log_sync = true;
+        assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
+        assert!(matches!(store.put(3, b"three"), Err(Error::LogNotForced)));
+
+        // The save point puts both entries into a bucket file that is
+        // forced to disk, and empties the log.
+        store.save_point().expect("a save point");
+        assert_eq!(entries_of(&folder, "bucket-000001"), [(1, 1), (2, 2)]);
+        assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
+        store.put(3, b"three").expect("put");
+        assert_eq!(store.counts().log_forced_to_disk, 2);
+        assert_eq!(logged(&folder), [put_record(3, 3, b"three")]);
+    }
+
+    #[test]
+    fn a_store_closed_after_a_forcing_that_failed_has_the_write_and_takes_new_ones() {
+        let folder = folder();
+        let mut store = open_with_sync_writes(&folder, 4);
+        store.put(1, b"one").expect("put");
+        store.fail_next_log_sync = true;
+        assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
+        store.close().expect("close");
+
+        let mut store = open_with_sync_writes(&folder, 4);
+        store.put(3, b"three").expect("put");
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[(1, "one"), (2, "two"), (3, "three")])
+        );
+    }
+
+    #[test]
+    fn open_with_sync_writes_makes_a_save_point_when_the_log_holds_records() {
+        // The store before may have failed to force these records to disk,
+        // with or without the option, so no new record is put behind them.
+        for sync_writes_before in [false, true] {
+            let folder = folder();
+            let mut store = if sync_writes_before {
+                open_with_sync_writes(&folder, 4)
+            } else {
+                open_with_capacity(&folder, 4)
+            };
+            store.put(1, b"one").expect("put");
+            store.put(2, b"two").expect("put");
+            if sync_writes_before {
+                store.fail_next_log_sync = true;
+                assert!(matches!(store.put(3, b"three"), Err(Error::Io(_))));
+            } else {
+                store.put(3, b"three").expect("put");
+            }
+            drop(store);
+            assert_eq!(logged(&folder).len(), 3);
+            assert_eq!(files(&folder), [] as [&str; 0]);
+
+            let mut store = open_with_sync_writes(&folder, 4);
+            // The records were applied, and then went into a bucket file
+            // that the list names. The log is empty.
+            assert_eq!(store.counts().log_records_applied, 3);
+            assert_eq!(store.counts().log_forced_to_disk, 0);
+            assert_eq!(files(&folder), ["bucket-000001", store_list::FILE_NAME]);
+            assert_eq!(
+                entries_of(&folder, "bucket-000001"),
+                [(1, 1), (2, 2), (3, 3)]
+            );
+            assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
+            store.put(4, b"four").expect("put");
+            assert_eq!(store.counts().log_forced_to_disk, 1);
+            assert_eq!(logged(&folder), [put_record(4, 4, b"four")]);
+            assert_eq!(
+                store.scan(range(0, u64::MAX)).expect("scan"),
+                pairs(&[(1, "one"), (2, "two"), (3, "three"), (4, "four")])
+            );
+        }
+    }
+
+    #[test]
+    fn open_makes_no_save_point_for_an_empty_log_or_without_sync_writes() {
+        let folder = folder();
+        drop(open_with_sync_writes(&folder, 4));
+        drop(open_with_sync_writes(&folder, 4));
+        assert_eq!(all_files(&folder), [LOG_FILE_NAME]);
+
+        let mut store = open_with_capacity(&folder, 4);
+        store.put(1, b"one").expect("put");
+        drop(store);
+        drop(open_with_capacity(&folder, 4));
+        assert_eq!(all_files(&folder), [LOG_FILE_NAME]);
+        assert_eq!(logged(&folder), [put_record(1, 1, b"one")]);
+    }
+
+    /// The folders forced to disk on this thread since the last call.
+    fn folders_forced() -> Vec<PathBuf> {
+        FOLDERS_FORCED.with(|forced| mem::take(&mut *forced.borrow_mut()))
+    }
+
+    #[test]
+    fn open_with_sync_writes_forces_the_folder_of_the_log_to_disk_at_every_open() {
+        let folder = folder();
+        folders_forced();
+        // A new store: the log file is created.
+        let mut store = open_with_sync_writes(&folder, 4);
+        assert_eq!(folders_forced(), [folder.path()]);
+        // No write forces the folder again, and none is counted.
+        store.put(1, b"one").expect("put");
+        assert_eq!(folders_forced(), [] as [&Path; 0]);
+        assert_eq!(store.counts().log_forced_to_disk, 1);
+        store.close().expect("close");
+        folders_forced();
+
+        // A store with a log that an open without the option may have
+        // created: forced again, before any write, and not counted.
+        let store = open_with_sync_writes(&folder, 4);
+        assert_eq!(folders_forced(), [folder.path()]);
+        assert_eq!(store.counts().log_forced_to_disk, 0);
+    }
+
+    #[test]
+    fn open_without_sync_writes_forces_no_folder_to_disk() {
+        let folder = folder();
+        folders_forced();
+        let mut store = open_with_capacity(&folder, 4);
+        store.put(1, b"one").expect("put");
+        drop(store);
+        drop(open_with_capacity(&folder, 4));
+        let missing = folder.path().join("a").join("b");
+        drop(Store::open(&missing).expect("open the store"));
+        assert_eq!(folders_forced(), [] as [&Path; 0]);
+    }
+
+    #[test]
+    fn open_with_sync_writes_forces_the_folders_above_the_ones_it_created() {
+        let folder = folder();
+        let path = folder.path().join("a").join("b");
+        let options = Options {
+            sync_writes: true,
+            ..Options::default()
+        };
+        folders_forced();
+        drop(Store::open_with(&path, options).expect("open the store"));
+        // The store's folder for the log, then the folder above each
+        // folder that was created: above `b`, and above `a`.
+        assert_eq!(
+            folders_forced(),
+            [
+                path.as_path(),
+                folder.path().join("a").as_path(),
+                folder.path()
+            ]
+        );
+        // The folders are there now, so only the store's folder is forced.
+        drop(Store::open_with(&path, options).expect("open the store"));
+        assert_eq!(folders_forced(), [path.as_path()]);
+    }
+
+    #[test]
+    fn the_folder_above_a_path_of_one_name_is_the_current_folder() {
+        assert_eq!(folder_above(Path::new("store")), Path::new("."));
+        assert_eq!(folder_above(Path::new("data/store")), Path::new("data"));
+        assert_eq!(folder_above(Path::new("/store")), Path::new("/"));
+        assert_eq!(folder_above(Path::new("/")), Path::new("."));
+    }
+
     #[test]
     fn dropping_a_store_makes_no_save_point() {
         let folder = folder();
@@ -1272,6 +1704,7 @@ mod tests {
             bucket_capacity: 4,
             max_open_buckets: 2,
             max_log_bytes,
+            ..Options::default()
         };
         Store::open_with(folder.path(), options).expect("open the store")
     }

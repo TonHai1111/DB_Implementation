@@ -19,14 +19,16 @@ const BUCKET_FILE_PREFIX: &str = "bucket-";
 ///
 /// One run: open a store on the folder, put the keys, close, reopen, run
 /// the lookups, run the scans, close. The store has the bucket capacity of
-/// the configuration and the default number of open buckets. The value of a key is the key itself,
+/// the configuration and the default number of open buckets, and it forces
+/// every put to disk when the configuration says so. The value of a key is the key itself,
 /// as eight bytes. Every lookup looks for a key that was put, chosen at
 /// random. Every scan covers `scan_width` of the keys that were put, from a
 /// key chosen at random up to the key that many places above it in key
 /// order, so it returns that many entries; with fewer keys than that it
 /// covers all of them. The bucket files the lookups and the scans read
 /// are counted by the store, and reported as an average for one lookup and
-/// for one scan.
+/// for one scan. The times the log was forced to disk for a put are counted
+/// by the store too.
 ///
 /// The folder must be missing or empty. It holds the closed store when the
 /// run is over. A bucket capacity of 0 is an error of the store.
@@ -42,6 +44,7 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
     }
     let options = Options {
         bucket_capacity: config.bucket_capacity,
+        sync_writes: config.sync_writes,
         ..Options::default()
     };
     let keys = keys(config.pattern, config.keys, config.seed);
@@ -52,6 +55,8 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
     for &key in &keys {
         store.put(key, &value_of(key))?;
     }
+    // The count is that of this store: it starts again at the reopen.
+    let log_forced_to_disk = store.counts().log_forced_to_disk;
     store.close()?;
     let put_time = started.elapsed();
 
@@ -111,6 +116,7 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
         bytes_on_disk,
         files_read_per_lookup: average(files_read_by_lookups, lookups),
         files_read_per_scan: average(files_read_by_scans, scans),
+        log_forced_to_disk,
         puts_per_second: per_second(keys.len(), put_time),
         lookups_per_second: per_second(lookups, lookup_time),
         average_scan_time: if scans == 0 {
@@ -159,6 +165,7 @@ mod tests {
             lookups: 40,
             scans: 6,
             scan_width: 9,
+            sync_writes: false,
         }
     }
 
@@ -186,6 +193,31 @@ mod tests {
             let files = report.bucket_files as f64;
             assert!((1.0..=files).contains(&report.files_read_per_lookup));
             assert!((1.0..=files).contains(&report.files_read_per_scan));
+            assert_eq!(report.log_forced_to_disk, 0);
+        }
+    }
+
+    #[test]
+    fn with_sync_writes_the_log_is_forced_to_disk_once_for_every_put() {
+        for pattern in Pattern::ALL {
+            let with = Config {
+                sync_writes: true,
+                ..config(pattern)
+            };
+            let forced = run(&with, folder().path()).expect("run");
+            assert_eq!(forced.config, with);
+            assert_eq!(forced.log_forced_to_disk, 250, "{pattern}");
+
+            // Every other count is that of the run without the option.
+            let plain = run(&config(pattern), folder().path()).expect("run");
+            assert_eq!(plain.log_forced_to_disk, 0, "{pattern}");
+            assert_eq!(forced.keys_put, plain.keys_put);
+            assert_eq!(forced.lookups_found, plain.lookups_found);
+            assert_eq!(forced.scan_entries, plain.scan_entries);
+            assert_eq!(forced.bucket_files, plain.bucket_files);
+            assert_eq!(forced.bytes_on_disk, plain.bytes_on_disk);
+            assert_eq!(forced.files_read_per_lookup, plain.files_read_per_lookup);
+            assert_eq!(forced.files_read_per_scan, plain.files_read_per_scan);
         }
     }
 

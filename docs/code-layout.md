@@ -10,8 +10,9 @@ key space, writes full buckets to disk, deletes a key, scans a key range,
 counts the bucket files it reads, keeps its data across a clean close, writes
 every bucket file and list under a temporary name first and removes leftover
 temporary files when it is opened, adds every put and delete to a log before
-it confirms it, makes save points, and gets back what the log holds when it
-is opened after a crash of its program, its
+it confirms it, makes save points, gets back what the log holds when it
+is opened after a crash of its program, and, with an option, forces the log
+to disk before it confirms a write and counts those forcings, its
 `Options` and its store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
@@ -20,8 +21,10 @@ put again, a test of scans of a key range, a test of reopening a closed
 store, a small run of the performance program, a test of the several open
 buckets, a test of keys that are deleted, a test of leftover temporary
 files, a test of the engine's log and a test of recovery after a store is
-dropped without a close, and the `bench` crate
-with the performance program `pli-bench`.
+dropped without a close, run under both settings of the option to force
+writes to disk, and the `bench` crate
+with the performance program `pli-bench`, which has the option
+`--sync-writes`.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -177,10 +180,15 @@ local/
                    whose newest entry is a delete; scan returns
                    the entries of a key range, sorted by key, one per key;
                    Counts: the bucket files read by get and by scan, the
-                   bucket files on disk, and the log records that open
-                   applied; a put or a delete adds its record to the log,
+                   bucket files on disk, the log records that open
+                   applied, and the times the log was forced to disk for
+                   a write; a put or a delete adds its record to the log,
                    the file `store-log`, before it changes the store in
-                   memory; a save point writes the open buckets, forces
+                   memory, and with the option sync_writes it forces the
+                   log to disk before it returns, refuses every write
+                   after a forcing that failed, and at open forces the
+                   folder to disk and makes a save point when the log
+                   held a record; a save point writes the open buckets, forces
                    the bucket files written since the last one, the store
                    list and, except on Windows, the folder to disk, and
                    starts the log again, empty; close is a save point, and
@@ -203,8 +211,10 @@ local/
                    list is written as `store-list.tmp`, forced to disk,
                    closed and renamed to `store-list`
     options.rs     Options: the bucket capacity, the highest number of
-                   open buckets, and the size of the log past which the
-                   store makes a save point
+                   open buckets, the size of the log past which the
+                   store makes a save point, and sync_writes, whether a
+                   put or a delete forces the log to disk before it
+                   returns, with a table of what each setting survives
     error.rs       Error, the error type of every Store function
   tests/
     store.rs       integration test of the public API
@@ -233,6 +243,11 @@ local/
                    neither a list nor a log are refused, and nothing is
                    changed; a list with no log opens; a half-written last
                    record is left out; the count of log records applied
+    store_sync_writes.rs  the option to force writes to disk, under both
+                   settings: the same data, also after a drop, and the
+                   count of the times the log was forced to disk for a
+                   write, 0 with the option off and the number of writes
+                   with it on
 ```
 
 The `bench` crate is a library and a program. The library has one public
@@ -244,7 +259,8 @@ bench/
   src/
     lib.rs         declares the modules and the public API
     main.rs        the program pli-bench: reads the configuration from the
-                   command line, calls run and prints the report
+                   command line, the option --sync-writes too, calls run
+                   and prints the report
     config.rs      Config, the configuration of one run, and Pattern, the
                    three load patterns: sequential, random, drifting
     keys.rs        the keys of each pattern for a seed, each key once
@@ -253,13 +269,15 @@ bench/
                    reopen, run the lookups, run the scans, close, and
                    count the files and the bytes in the folder, the
                    empty log of the store among them, and the
-                   bucket files a lookup and a scan read, on average
+                   bucket files a lookup and a scan read, on average,
+                   and the times the store forced its log to disk for a
+                   put, which is 0 without sync_writes in the Config
     report.rs      Report: the exact counts and the timings of a run, and
                    the table it is printed as
     error.rs       Error, the error type of run
   tests/
     run.rs         integration test of the public API: a run, its counts
-                   and its table
+                   and its table, without and with sync_writes
 ```
 
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
@@ -291,8 +309,9 @@ e2e/
     bench_small.rs     the performance program at a small size: one run of
                        each load pattern, its exact counts checked against
                        values worked out in the test, the bucket files
-                       with a model of the open buckets; no timing is
-                       checked
+                       with a model of the open buckets; a run with
+                       --sync-writes, where the log is forced to disk
+                       once for every key; no timing is checked
     store_routing.rs   the portable store with several open buckets:
                        100,000 evenly spread random keys, scans of a
                        hundredth of the key range; with 16 open buckets a
@@ -319,7 +338,10 @@ e2e/
                        opened again, and every get and several scans are
                        compared with the map; several rounds, one closed
                        cleanly, and one with the last bytes cut off the
-                       log, which loses the last write and nothing else
+                       log, which loses the last write and nothing else;
+                       the whole scenario runs under both settings of
+                       sync_writes, and the count of the times the log was
+                       forced to disk is checked in each
 ```
 
 ## The three kinds of test

@@ -71,6 +71,9 @@ pub struct Config {
     /// that were put, from one of them up to the one this many places above
     /// it in key order. With fewer keys than this, a scan covers them all.
     pub scan_width: usize,
+    /// Whether the store forces every put to disk before it confirms it:
+    /// `Options::sync_writes` of the store. Off unless asked for.
+    pub sync_writes: bool,
 }
 
 impl Default for Config {
@@ -83,6 +86,7 @@ impl Default for Config {
             lookups: 1000,
             scans: 100,
             scan_width: 100,
+            sync_writes: false,
         }
     }
 }
@@ -117,5 +121,6 @@ mod tests {
         assert_eq!(config.lookups, 1000);
         assert_eq!(config.scans, 100);
         assert_eq!(config.scan_width, 100);
+        assert!(!config.sync_writes);
     }
 }

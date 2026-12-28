@@ -139,6 +139,7 @@ fn the_store_counts_the_bucket_files_it_reads_and_the_ones_on_disk() -> Result<(
         files_read_by_scan: 0,
         bucket_files: 0,
         log_records_applied: 0,
+        log_forced_to_disk: 0,
     };
     assert_eq!(store.counts(), none);
 
@@ -180,6 +181,7 @@ fn the_store_counts_the_bucket_files_it_reads_and_the_ones_on_disk() -> Result<(
         files_read_by_scan: 0,
         bucket_files: 3,
         log_records_applied: 0,
+        log_forced_to_disk: 0,
     };
     assert_eq!(store.counts(), reopened);
     assert_eq!(store.get(60)?, Some(b"value".to_vec()));

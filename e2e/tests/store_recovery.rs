@@ -7,6 +7,18 @@
 //! several scans are compared with the map. Several rounds: one is closed
 //! cleanly, and in one the last bytes are cut off the log before the open,
 //! which loses the last write and nothing else.
+//!
+//! The whole scenario runs twice: once as the store is by default, and once
+//! with the option to force every write to disk. In each, the count of the
+//! times the log was forced to disk for a write is checked: 0 without the
+//! option, and with it the number of the puts and deletes of the store
+//! since it was opened. With the option, an open that applied log records
+//! makes a save point before it takes new writes, so the log is empty after
+//! it; without the option the log is kept.
+//!
+//! No test here cuts the power. So this shows that the forcing happens, by
+//! its count, and that the store behaves the same under both settings. It
+//! does not show that the disk kept the data.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -53,11 +65,22 @@ impl Numbers {
     }
 }
 
-fn options() -> Options {
+fn options(sync_writes: bool) -> Options {
     Options {
         bucket_capacity: BUCKET_CAPACITY,
         max_open_buckets: MAX_OPEN_BUCKETS,
         max_log_bytes: MAX_LOG_BYTES,
+        sync_writes,
+    }
+}
+
+/// The times a store must have forced its log to disk for a write, after
+/// this many puts and deletes since it was opened.
+fn forced(sync_writes: bool, writes: usize) -> u64 {
+    if sync_writes {
+        writes as u64
+    } else {
+        0
     }
 }
 
@@ -175,13 +198,25 @@ fn check(store: &Store, expected: &BTreeMap<u64, Vec<u8>>, when: &str) {
 
 #[test]
 fn a_store_dropped_without_a_close_has_every_confirmed_write_after_it_is_opened_again() {
+    scenario(false);
+}
+
+#[test]
+fn a_store_that_forces_its_writes_to_disk_has_them_too_and_counts_the_forcings() {
+    scenario(true);
+}
+
+/// The whole scenario, with or without the option to force every write to
+/// disk.
+fn scenario(sync_writes: bool) {
     let folder = tempfile::tempdir().expect("a temporary folder");
     let path = folder.path().join("store");
 
     // The plain map beside the store: the value of every key that is there.
     let mut expected: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut numbers = Numbers(SEED);
-    let mut store = Store::open_with(&path, options()).expect("open a new store");
+    let mut store = Store::open_with(&path, options(sync_writes)).expect("open a new store");
+    assert_eq!(store.counts().log_forced_to_disk, 0);
     // The records that are in the log when a round starts.
     let mut writes_in_the_log = 0;
     let mut dropped_rounds = 0;
@@ -207,6 +242,15 @@ fn a_store_dropped_without_a_close_has_every_confirmed_write_after_it_is_opened_
         assert!(written >= OPERATIONS / BUCKET_CAPACITY, "{when}: {written}");
         assert_eq!(store.counts().bucket_files as usize, bucket_files(&path));
         assert!(!expected.is_empty() && expected.len() < KEYS as usize);
+        // Every put and delete of the round forced the log to disk once
+        // with the option, and none did without it. The save points and
+        // the gets and scans of the check are not counted.
+        assert_eq!(seen.puts + seen.deletes, OPERATIONS, "{when}");
+        assert_eq!(
+            store.counts().log_forced_to_disk,
+            forced(sync_writes, OPERATIONS),
+            "{when}"
+        );
 
         // What the store must hold after it is opened again, and the log
         // records the open applies for it.
@@ -230,6 +274,11 @@ fn a_store_dropped_without_a_close_has_every_confirmed_write_after_it_is_opened_
                 store.get(last_key).expect("get").as_deref(),
                 Some(&b"the last write"[..])
             );
+            assert_eq!(
+                store.counts().log_forced_to_disk,
+                forced(sync_writes, OPERATIONS + 1),
+                "{when}"
+            );
             drop(store);
             let log = path.join(LOG);
             let bytes = fs::read(&log).expect("read the log");
@@ -244,16 +293,31 @@ fn a_store_dropped_without_a_close_has_every_confirmed_write_after_it_is_opened_
         }
         assert!(round == CLOSED_ROUND || applied > 0, "{when}: {seen:?}");
 
-        store = Store::open_with(&path, options()).expect("open the store again");
+        store = Store::open_with(&path, options(sync_writes)).expect("open the store again");
         let when = format!("after the reopen of round {round}");
         assert_eq!(store.counts().log_records_applied, applied, "{when}");
+        // The count starts again: applying the log forces nothing.
+        assert_eq!(store.counts().log_forced_to_disk, 0, "{when}");
         check(&store, &expected, &when);
-        if round == CUT_ROUND {
-            // The damaged end is gone from the log.
-            let records = log_len(&path) - EMPTY_LOG_LEN;
-            assert!(records > 0 && records < MAX_LOG_BYTES, "{when}");
+        assert_eq!(store.counts().log_forced_to_disk, 0, "{when}");
+        if sync_writes {
+            // With the option the open does not build on the log of the
+            // store before, whose records may never have reached the disk:
+            // it made a save point after it applied them, so the log is
+            // empty, and the damaged end is gone with it.
+            assert_eq!(log_len(&path), EMPTY_LOG_LEN, "{when}");
+            writes_in_the_log = 0;
+        } else {
+            if round == CUT_ROUND {
+                // The damaged end is gone from the log.
+                let records = log_len(&path) - EMPTY_LOG_LEN;
+                assert!(records > 0 && records < MAX_LOG_BYTES, "{when}");
+            } else {
+                // The log is kept as it was, and new records follow it.
+                assert_eq!(log_len(&path) > EMPTY_LOG_LEN, applied > 0, "{when}");
+            }
+            writes_in_the_log = applied;
         }
-        writes_in_the_log = applied;
     }
     assert_eq!(dropped_rounds, ROUNDS - 1);
 
@@ -261,6 +325,7 @@ fn a_store_dropped_without_a_close_has_every_confirmed_write_after_it_is_opened_
     store.close().expect("close");
     let store = Store::open(&path).expect("open the closed store");
     assert_eq!(store.counts().log_records_applied, 0);
+    assert_eq!(store.counts().log_forced_to_disk, 0);
     check(&store, &expected, "after the last close");
     store.close().expect("close the store a last time");
 }
