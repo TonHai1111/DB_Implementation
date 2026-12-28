@@ -29,6 +29,19 @@ pub(crate) struct Measured {
     pub(crate) average_scan_times: Vec<Duration>,
 }
 
+/// The row of one store in the table.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Row {
+    /// The store was timed: its counts and its timings.
+    Measured(Measured),
+    /// The store of this name was not timed, because its answers in the
+    /// check differ from those of the plain map.
+    LeftOut(String),
+}
+
+/// What the row of a store that was left out says after the name.
+const LEFT_OUT: &str = "left out: its answers differ from the plain map";
+
 /// What stands between two columns. No heading and no value has two spaces
 /// in a row, so a line can be split at them.
 const GAP: &str = "  ";
@@ -36,8 +49,9 @@ const GAP: &str = "  ";
 /// The table of a run: a line of headings, a line of dashes, and one row
 /// for each store, in the order given. First the name of the store, then
 /// the timings, then the exact counts. `widths` are the widths of the
-/// scans; every row has a timing and a count for each.
-pub(crate) fn table(widths: &[usize], rows: &[Measured]) -> String {
+/// scans; every row has a timing and a count for each. The row of a store
+/// that was left out has its name and, in place of the numbers, the reason.
+pub(crate) fn table(widths: &[usize], rows: &[Row]) -> String {
     let mut headings = vec![
         "store".to_string(),
         "puts/s".to_string(),
@@ -49,6 +63,13 @@ pub(crate) fn table(widths: &[usize], rows: &[Measured]) -> String {
 
     let mut lines = vec![headings];
     for row in rows {
+        let row = match row {
+            Row::Measured(row) => row,
+            Row::LeftOut(store) => {
+                lines.push(vec![store.clone(), LEFT_OUT.to_string()]);
+                continue;
+            }
+        };
         let mut line = vec![
             row.store.clone(),
             format!("{:.0}", row.puts_per_second),
@@ -71,6 +92,8 @@ pub(crate) fn table(widths: &[usize], rows: &[Measured]) -> String {
         .map(|column| {
             lines
                 .iter()
+                // The reason of a row that was left out is not in a column.
+                .filter(|line| column == 0 || line.len() == columns)
                 .filter_map(|line| line.get(column))
                 .map(|cell| cell.chars().count())
                 .max()
@@ -85,6 +108,11 @@ pub(crate) fn table(widths: &[usize], rows: &[Measured]) -> String {
 
     let mut text = String::new();
     for line in lines {
+        if line.len() != columns {
+            let width = column_widths[0];
+            text.push_str(&format!("{:<width$}{GAP}{}\n", line[0], line[1]));
+            continue;
+        }
         let cells: Vec<String> = line
             .iter()
             .zip(&column_widths)
@@ -109,7 +137,11 @@ mod tests {
     use super::*;
 
     /// Rows with made-up numbers.
-    fn rows() -> Vec<Measured> {
+    fn rows() -> Vec<Row> {
+        measured().into_iter().map(Row::Measured).collect()
+    }
+
+    fn measured() -> Vec<Measured> {
         vec![
             Measured {
                 store: "pli".to_string(),
@@ -181,10 +213,10 @@ memory  9876543   12345679           1.5             0.0      1000            10
 
     #[test]
     fn a_table_with_one_width_and_with_no_row() {
-        let mut row = rows().remove(0);
+        let mut row = measured().remove(0);
         row.scan_entries.truncate(1);
         row.average_scan_times.truncate(1);
-        let text = table(&[10], &[row]);
+        let text = table(&[10], &[Row::Measured(row)]);
         assert_eq!(text.lines().count(), 3);
         assert!(text.contains("scan 10 (us)"));
         assert!(!text.contains("scan 1000"));
@@ -192,5 +224,40 @@ memory  9876543   12345679           1.5             0.0      1000            10
         let empty = table(&[10], &[]);
         assert_eq!(empty.lines().count(), 2);
         assert!(empty.starts_with("store  puts/s"), "{empty}");
+    }
+
+    #[test]
+    fn a_store_that_was_left_out_has_a_row_that_says_so() {
+        let mut rows = rows();
+        rows.insert(1, Row::LeftOut("faulty".to_string()));
+        let expected = "\
+store    puts/s  lookups/s  scan 10 (us)  scan 1000 (us)  keys put  lookups found  lookups not found  scan 10 entries  scan 1000 entries
+------  -------  ---------  ------------  --------------  --------  -------------  -----------------  ---------------  -----------------
+pli      123457       2345        1234.6         98765.4      1000            100                101              200              20000
+faulty  left out: its answers differ from the plain map
+memory  9876543   12345679           1.5             0.0      1000            100                101              200              20000
+";
+        assert_eq!(table(&[10, 1000], &rows), expected);
+
+        // A long name widens the first column, and the reason does not
+        // widen the second.
+        let rows = [
+            Row::LeftOut("a-long-name".to_string()),
+            Row::Measured(measured().remove(0)),
+        ];
+        let text = table(&[10, 1000], &rows);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].starts_with("store        puts/s  lookups/s"),
+            "{text}"
+        );
+        assert_eq!(
+            lines[2],
+            "a-long-name  left out: its answers differ from the plain map"
+        );
+        assert!(
+            lines[3].starts_with("pli          123457       2345"),
+            "{text}"
+        );
     }
 }

@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::args::Config;
+use crate::faulty::FaultyStore;
 use crate::memory::MemoryStore;
 use crate::pli::PliStore;
 
@@ -41,7 +42,8 @@ pub trait KvStore {
 }
 
 /// The names of the stores there are, in the order the program lists them.
-pub(crate) const STORE_NAMES: [&str; 2] = ["pli", "memory"];
+/// The last is there for testing the check, and is never a default.
+pub(crate) const STORE_NAMES: [&str; 3] = ["pli", "memory", "faulty"];
 
 /// The store of this name, closed, with the settings of `config`. `None`
 /// for a name that is not in [`STORE_NAMES`].
@@ -52,6 +54,7 @@ pub(crate) fn store_by_name(name: &str, config: &Config) -> Option<Box<dyn KvSto
             config.open_buckets,
         ))),
         "memory" => Some(Box::new(MemoryStore::new())),
+        "faulty" => Some(Box::new(FaultyStore::new())),
         _ => None,
     }
 }
