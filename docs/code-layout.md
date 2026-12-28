@@ -574,7 +574,10 @@ compare/
                    forced to disk; a scan is an iterator from the low key
                    to the high key, both included; its settings text
                    lists these choices and the version of RocksDB, which
-                   a test compares with Cargo.lock
+                   a test compares with Cargo.lock; its tests also find a
+                   put in the .log file before the close, and count with
+                   RocksDB's statistics that every write is logged and
+                   none is forced to disk
     faulty.rs      FaultyStore, the store named faulty: the plain map
                    with a wrong value for the first key that is put, in
                    a lookup and in a scan; for testing the check

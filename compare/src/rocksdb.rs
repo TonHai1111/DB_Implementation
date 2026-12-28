@@ -215,10 +215,80 @@ mod tests {
         let has = |line: &str| written.lines().any(|written| written.trim() == line);
         assert!(has("create_if_missing=true"), "{written}");
         assert!(has("compression=kNoCompression"), "{written}");
-        // No write is forced to disk, and the log is not kept back in
-        // memory: both are defaults.
-        assert!(has("use_fsync=false"), "{written}");
-        assert!(has("manual_wal_flush=false"), "{written}");
+        // The log and the forcing to disk are not in this file: they are
+        // chosen for each write, and the next two tests cover them.
+    }
+
+    /// The files in the folder whose name ends with the given text.
+    fn files_ending_with(folder: &Path, end: &str) -> Vec<std::path::PathBuf> {
+        fs::read_dir(folder)
+            .expect("read the folder")
+            .map(|entry| entry.expect("an entry").path())
+            .filter(|path| path.to_string_lossy().ends_with(end))
+            .collect()
+    }
+
+    #[test]
+    fn a_put_is_in_the_log_of_rocksdb_before_the_close() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let mut store = RocksdbStore::new();
+        store.open(folder.path()).expect("open");
+        let value = b"a value to find in the log of RocksDB";
+        store.put(0x0102_0304_0506_0708, value).expect("put");
+
+        // The store is still open. RocksDB has written no table file yet,
+        // so the folder holds the put only if it is in the log.
+        assert_eq!(files_ending_with(folder.path(), ".sst").len(), 0);
+        let logs = files_ending_with(folder.path(), ".log");
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        let log = fs::read(&logs[0]).expect("read the log");
+        let holds = |bytes: &[u8]| log.windows(bytes.len()).any(|window| window == bytes);
+        assert!(holds(value), "the log of {} bytes", log.len());
+        assert!(
+            holds(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            "the key is not in the log"
+        );
+        store.close().expect("close");
+    }
+
+    #[test]
+    fn a_write_is_logged_and_is_not_forced_to_disk() {
+        use rocksdb::statistics::Ticker;
+
+        // A database with the options of the adapter, which also counts
+        // what RocksDB does: the writes that went to the log, and the
+        // times the log was forced to disk.
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let mut counting = options();
+        counting.enable_statistics();
+        let database = DB::open(&counting, folder.path()).expect("open");
+        let logged = || counting.get_ticker_count(Ticker::WriteWithWal);
+        let forced = || counting.get_ticker_count(Ticker::WalFileSynced);
+
+        for key in 0..10u64 {
+            database
+                .put_opt(stored_key(key), b"value", &write_options())
+                .expect("put");
+        }
+        assert_eq!(logged(), 10);
+        assert_eq!(forced(), 0);
+
+        // The counts do tell the choices apart: a write that is forced to
+        // disk is counted, and a write with the log off is not logged.
+        let mut forcing = WriteOptions::default();
+        forcing.set_sync(true);
+        database
+            .put_opt(stored_key(10), b"value", &forcing)
+            .expect("put");
+        assert_eq!(logged(), 11);
+        assert_eq!(forced(), 1);
+        let mut without_log = WriteOptions::default();
+        without_log.disable_wal(true);
+        database
+            .put_opt(stored_key(11), b"value", &without_log)
+            .expect("put");
+        assert_eq!(logged(), 11);
+        assert_eq!(forced(), 1);
     }
 
     #[test]
