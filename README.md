@@ -36,8 +36,8 @@ repository (`/*.pdf` and `papers/` are ignored).
 
 The folder `.claude/skills/` holds skills for the agent that works on this
 repository: a page of instructions and small scripts for each routine job.
-So far: `run-tests`, `run-bench`, `read-ci`, `run-factory`,
-`write-issues` and `sort-findings`. Their scripts also work by hand,
+They are `run-tests`, `run-bench`, `read-ci`, `run-factory`,
+`write-issues`, `sort-findings` and `report-status`. Their scripts also work by hand,
 with or without a Rust toolchain on the machine:
 `.claude/skills/run-tests/scripts/checks.sh` runs every check and test the
 factory runs, and `.claude/skills/run-bench/scripts/bench.sh` runs the
