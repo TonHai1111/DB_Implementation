@@ -6,17 +6,20 @@ cloud version. This page breaks that into milestones, in the order they are
 built. Each milestone ends with something a person can use and measure.
 
 Written 2026-12-27. Milestone 1 is built; its page is
-[`milestone-1.md`](milestone-1.md). Milestone 2 is planned in detail in
-[`milestone-2.md`](milestone-2.md). Milestones 3 to 8 are sketches: their
-content and order can still change, and each gets its own detailed page before
-its first issue is written.
+[`milestone-1.md`](milestone-1.md). Milestone 2 is being built; its page is
+[`milestone-2.md`](milestone-2.md). Milestones 3 to 9 are sketches: their
+content can still change, and each gets its own detailed page before its first
+issue is written. Their order was agreed by Hai on 2026-12-27; see
+[The order, and what changed](#the-order-and-what-changed). Between
+milestones 2 and 3 there is one short step that is not a milestone:
+[skills for the work](#between-milestones-2-and-3-skills-for-the-work-sketch).
 
 ## The four things being built
 
 |                    | Portable (one device) | Cloud (many machines) |
 | ------------------ | --------------------- | --------------------- |
-| **Key-value store** | Milestones 1 to 4     | Milestones 6 and 7    |
-| **Columnar database** | Milestone 5         | Milestone 8           |
+| **Key-value store** | Milestones 1 to 3, tuned in 6 | Milestones 7 and 8 |
+| **Columnar database** | Milestones 4 and 5, tuned in 6 | Milestone 9 |
 
 All four share one engine: buckets, bucket files and the IB-Tree.
 
@@ -26,25 +29,49 @@ All four share one engine: buckets, bucket files and the IB-Tree.
 | - | --------- | ------------------ | ----- |
 | 0 | Foundations | Run one issue through the factory, with unit, integration and end-to-end tests checked in CI | Done 2026-12-27 |
 | 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Done 2026-12-27 |
-| 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Planned, issues #38 to #50 |
-| 3 | Comparison with other databases | See, in one report, how the store does against other open-source stores on the same workloads | Sketch |
-| 4 | Portable store, tuned | See it keep up with changing data, and see the comparison improve | Sketch |
-| 5 | Portable columnar database | Keep a table with typed columns on one device, and query it by a range on an indexed column | Sketch |
-| 6 | Cloud key-value store, one node | Talk to the store over the network | Sketch |
-| 7 | Cloud key-value store, many nodes | Spread the data over several machines and lose one without losing data | Sketch |
-| 8 | Cloud columnar database | Run the columnar database over several machines | Sketch |
+| 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Being built, issues #38 to #50 |
+| | Skills for the work (a short step, not a milestone) | Have the agent run the tests and read the logs the same way every time | Sketch |
+| 3 | Comparison, first part: the key-value store | See first numbers for the store against another open-source store on the same workloads | Sketch |
+| 4 | Portable columnar database | Keep a table with typed columns on one device, and query it by a range on an indexed column | Sketch |
+| 5 | Comparison, second part: both stores | See, in one report, how the key-value store and the columnar database do against others | Sketch |
+| 6 | Both portable stores, tuned | See both keep up with changing data, and see the comparison improve | Sketch |
+| 7 | Cloud key-value store, one node | Talk to the store over the network | Sketch |
+| 8 | Cloud key-value store, many nodes | Spread the data over several machines and lose one without losing data | Sketch |
+| 9 | Cloud columnar database | Run the columnar database over several machines | Sketch |
+
+## The order, and what changed
 
 The portable versions come first because the cloud versions are built on them:
 every node of a cloud store runs the same engine. The key-value store comes
 before the columnar database because it is the smaller of the two and proves
 the engine.
 
-The order of milestones 3 to 8 is a first proposal (Claude's). Hai added the
-columnar database and the comparison to the plan on 2026-12-27 and has not
-yet said where they come in the order. The comparison is placed after
-milestone 2, when the store is safe against a crash as the others are, so the
-comparison is fair, and before the tuning, so its results decide what is
-tuned first.
+Hai set the order of milestones 3 to 6 on 2026-12-27:
+
+- **The columnar database comes before the tuning.** Both stores index the
+  same way: rows go into approximately sorted buckets, and the IB-Tree covers
+  the buckets' ranges. They differ in how the data is laid out. The tuning
+  lives in the shared engine, so doing it once, after both stores exist, tunes
+  both. Tuning the key-value store alone first would mean doing it twice.
+- **The comparison is in two parts.** The first part gives a feeling of where
+  the key-value store stands, and is not the full study. The second part comes
+  after the columnar database, so both stores are compared, not only one. Its
+  results decide what is tuned first.
+
+- **Skills for the work come right after milestone 2**, before the first
+  comparison, so every later issue gains from them and the run of milestone 2
+  is not interrupted.
+
+In the first version of this page the tuning was milestone 4 and the columnar
+database milestone 5. What moved:
+
+| Was | Is now |
+| --- | ------ |
+| 3, comparison with other databases | 3, its first part (the key-value store), and 5, its second part (both stores) |
+| 4, portable store, tuned | 6, and it now tunes both stores |
+| "More key types", a part of 4 | A part of 4, the columnar database, which needs them |
+| 5, portable columnar database | 4 |
+| 6, 7 and 8, the cloud versions | 7, 8 and 9, unchanged in content |
 
 ## Milestone 0: foundations (done)
 
@@ -66,7 +93,7 @@ finds the buckets a lookup overlaps. Nothing is sorted and merged afterwards.
 Not in it: delete, crash recovery, more than one thread.
 Detail: [`milestone-1.md`](milestone-1.md).
 
-## Milestone 2: portable store you can rely on (planned)
+## Milestone 2: portable store you can rely on (being built)
 
 Detail: [`milestone-2.md`](milestone-2.md). Hai agreed to its choices on
 2026-12-27, and its thirteen issues are #38 to #50.
@@ -81,10 +108,33 @@ Detail: [`milestone-2.md`](milestone-2.md). Hai agreed to its choices on
 - **Several threads at once.** Several threads read and write at the same
   time. Writes are lined up and applied one at a time (Hai, 2026-12-27).
 
-## Milestone 3: comparison with other databases (sketch)
+## Between milestones 2 and 3: skills for the work (sketch)
+
+Asked for by Hai on 2026-12-27: the agent should not work out again, on every
+task, how to run the tests or read a log. A skill is a short page of
+instructions, kept in this repository, that the agent loads when the task
+calls for it.
+
+This step adds nothing to the stores, so it has no milestone number. It is
+done once, after milestone 2 and before milestone 3. Which skills are written
+is agreed with Hai first. Candidates, from what was done by hand in milestones
+1 and 2 (Claude's list):
+
+- **Run the checks and the tests.** There is no Rust toolchain on the work
+  machine, so they run in the factory's container. The skill holds the exact
+  commands for the checks, the end-to-end tests and one single test.
+- **Run the performance program** and read its table.
+- **Read the log of a factory run** and say where it stopped and why.
+- **Read a failed CI job**, and tell a real failure from a job that GitHub
+  cancelled because no machine was free, which is run again.
+
+This repository is public, so a skill holds no password, key or private path.
+
+## Milestone 3: comparison, first part: the key-value store (sketch)
 
 Asked for by Hai on 2026-12-27: know how the store does against others, to
-see where to improve it.
+see where to improve it. This part is a first look, to get a feeling of where
+the store stands. The full comparison is milestone 5.
 
 - **A comparison program.** It runs the same workloads against this store and
   against each other store, through one small adapter per store. It lives with
@@ -99,61 +149,91 @@ see where to improve it.
   the same run on the same machine, because numbers from different machines
   cannot be compared. The small performance job of milestone 1 stays on every
   pull request; it takes seconds.
-- **The result**: a report page in `docs/` with the tables, and a list of
-  where this store is behind. That list sets the order of work in milestone 4.
+- **The result**: a first report page in `docs/` with the tables.
+- **What to expect.** The store is not tuned yet. On random keys a lookup
+  reads about 16 bucket files today (see [`milestone-1.md`](milestone-1.md)),
+  and the first numbers will show that.
 
 Candidates. All are free and open source, and none needs a paid licence to
 install or run. Licences as GitHub showed them on 2026-12-27:
 
 | Store | Kind | Licence | For |
 | ----- | ---- | ------- | --- |
-| RocksDB | LSM tree, the papers' kind of baseline | GPLv2 or Apache 2.0, at the user's choice | this milestone |
-| LevelDB | LSM tree, simpler | BSD 3-Clause | this milestone |
-| LMDB | B-tree, memory-mapped | OpenLDAP Public License 2.8 | this milestone |
-| redb | B-tree, written in Rust | Apache 2.0 | this milestone |
-| sled | Log-structured, written in Rust | Apache 2.0 | this milestone |
+| RocksDB | LSM tree, the papers' kind of baseline | GPLv2 or Apache 2.0, at the user's choice | milestone 3 |
+| LevelDB | LSM tree, simpler | BSD 3-Clause | milestone 3 or 5 |
+| LMDB | B-tree, memory-mapped | OpenLDAP Public License 2.8 | milestone 3 or 5 |
+| redb | B-tree, written in Rust | Apache 2.0 | milestone 3 or 5 |
+| sled | Log-structured, written in Rust | Apache 2.0 | milestone 3 or 5 |
 | DuckDB | Columnar database on one device | MIT | milestone 5 |
-| TiKV, FoundationDB | Distributed key-value stores | Apache 2.0 | milestone 7 |
-| ClickHouse | Distributed columnar database | Apache 2.0 | milestone 8 |
+| TiKV, FoundationDB | Distributed key-value stores | Apache 2.0 | milestone 8 |
+| ClickHouse | Distributed columnar database | Apache 2.0 | milestone 9 |
 
-Which of them are used is chosen when this milestone is planned in detail. A
-first set could be RocksDB, as the LSM tree, and one B-tree store.
+Which of them are used is chosen when each part is planned in detail. The
+first part starts with RocksDB, as the LSM tree.
 
 Learned indexes such as PGM-index (Apache 2.0) and ALEX (MIT) are index
-structures, not stores. Comparing the IB-Tree with them belongs to milestone 4.
+structures, not stores. Comparing the IB-Tree with them belongs to milestone 6.
 
-## Milestone 4: portable store, tuned (sketch)
+## Milestone 4: portable columnar database (sketch)
 
-This is where the later papers come in.
+The PLI paper is about clustered indexes for databases, and the Min-Max and
+LDI papers are about column stores, so this is the papers' own setting.
+
+How the papers index a column store. A table is split into groups of columns,
+called projections. Each projection has one indexed column and its own index:
+a row goes into the bucket for the interval that the indexed column's value
+falls in, a full bucket is written to disk, and the IB-Tree records the
+bucket's lowest and highest value. That is the key-value store with the
+indexed column's value as the key and the projection's other columns as the
+value. The LDI paper's experiments use three projections of one table, of 29,
+4 and 5 columns, indexed on three different columns.
+
+- **Tables with typed columns**, stored column by column, not row by row.
+- **Projections**, each with a PLI index on its indexed column. Rows are
+  grouped into buckets by that column's value, approximately sorted, so a
+  query with a range on it reads few buckets.
+- **Queries**: select some columns of the rows where the indexed column is in
+  a range, and simple sums and counts over them.
+- **The same engine** as the key-value store. What the engine must learn for
+  columns is designed at the start of this milestone:
+  - **Keys of more types** than `u64`: signed integers, floating point,
+    strings. An indexed column such as a distance or an amount is not a whole
+    number.
+  - **Keys that repeat.** The key-value store keeps the newest value of a key.
+    A projection keeps every row, and many rows have the same value in the
+    indexed column.
+  - **One row in several indexes**, one per projection. The papers use a
+    simple model: no column is in two projections, and no projection holds
+    all columns.
+  - **A column layout inside a bucket file**, so that a query that needs few
+    columns reads less. The papers do not describe one, and the research code
+    in `cpp/` has none.
+- **The performance program** gets a columnar workload.
+
+## Milestone 5: comparison, second part: both stores (sketch)
+
+- **The comparison program of milestone 3** gets columnar workloads, and an
+  adapter for a columnar database on one device. DuckDB is the candidate.
+- **The key-value comparison is run again** in the same run, with more of the
+  candidate stores if the first part showed they are worth it.
+- **The result**: one report page for both stores, and a list of where each is
+  behind. That list sets the order of work in milestone 6.
+
+## Milestone 6: both portable stores, tuned (sketch)
+
+This is where the later papers come in. The work is in the shared engine, so
+it serves the key-value store and the columnar database.
 
 - **Interval tuning (LDI).** Bucket ranges that split and merge as the data
   drifts, as in Algorithm 1 of the LDI paper. Today that exists only in the
   Python prototype.
-- **Merging buckets at low cost (Min-Max).** Reclaiming the space of
-  overwritten and deleted keys.
-- **The comparison of milestone 3 is run again**, to show what the tuning
-  gained.
-- **More key types** than `u64`: signed integers, floating point, strings.
+- **Merging buckets at low cost (Min-Max).** Rewriting the buckets whose keys
+  spread too wide, and reclaiming the space of overwritten and deleted keys.
 - **The index on disk**, for stores whose index does not fit in memory.
+- **The comparison of milestone 5 is run again**, to show what the tuning
+  gained, and the IB-Tree is compared with learned indexes.
 
-## Milestone 5: portable columnar database (sketch)
-
-The PLI paper is about clustered indexes for databases, and the LDI paper is
-about column stores, so this is the papers' own setting.
-
-- **Tables with typed columns**, stored column by column, not row by row.
-- **A PLI index on a chosen column.** Rows are grouped into buckets by that
-  column's value, approximately sorted, so a query with a range on it reads
-  few buckets.
-- **Queries**: select some columns of the rows where the indexed column is in
-  a range, and simple sums and counts over them.
-- **The same engine** as the key-value store. What the engine must learn for
-  columns (several values per row, a column file format) is designed at the
-  start of this milestone.
-- **The performance program** gets a columnar workload, and the comparison
-  gets a columnar database to compare with.
-
-## Milestone 6: cloud key-value store, one node (sketch)
+## Milestone 7: cloud key-value store, one node (sketch)
 
 - A server program that wraps the portable store and answers put, get and scan
   over the network.
@@ -162,17 +242,17 @@ about column stores, so this is the papers' own setting.
   code: how data is partitioned, how it is replicated, and what consistency a
   reader gets.
 
-## Milestone 7: cloud key-value store, many nodes (sketch)
+## Milestone 8: cloud key-value store, many nodes (sketch)
 
 - Data partitioned over several nodes by key range.
 - Each partition kept on more than one node.
 - A node can fail and come back without losing data.
 - End-to-end tests that run several nodes and stop one.
 
-## Milestone 8: cloud columnar database (sketch)
+## Milestone 9: cloud columnar database (sketch)
 
 - The columnar database on the partitioning and replication built in
-  milestone 7.
+  milestone 8.
 - A query that runs on several nodes and puts the answers together.
 - End-to-end tests with a table spread over several nodes.
 
