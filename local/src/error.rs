@@ -19,6 +19,12 @@ pub enum Error {
     /// read or changed. The folder can be opened when that store is closed
     /// or dropped, or when its program has ended.
     InUse,
+    /// The folder holds no store, or is not there: it has no list of a
+    /// store's state, no log and no bucket file. Only
+    /// [`Store::open_existing`](crate::Store::open_existing) and
+    /// [`check`](crate::check) return this; [`Store::open`](crate::Store::open)
+    /// makes a new store there. Nothing was created or changed.
+    NoStore,
     /// The folder holds bucket files but neither a list of the store's state
     /// nor a log: a store of the format before the log that was not closed,
     /// so it cannot be opened again.
@@ -54,6 +60,7 @@ impl fmt::Display for Error {
                 "the store is in use: a store is already open on this folder, \
                  in this program or in another"
             ),
+            Error::NoStore => write!(f, "there is no store in the folder"),
             Error::MissingList => write!(
                 f,
                 "the folder holds bucket files but no list of them and no log: \
@@ -90,6 +97,7 @@ impl std::error::Error for Error {
             Error::StoreList(error) => Some(error),
             Error::Log(error) => Some(error),
             Error::InUse
+            | Error::NoStore
             | Error::MissingList
             | Error::LogNotForced
             | Error::MissingBucketFile(_)
@@ -154,6 +162,13 @@ mod tests {
     fn the_missing_list_error_says_that_the_store_was_not_closed() {
         let error = Error::MissingList;
         assert!(error.to_string().contains("the store was not closed"));
+        assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn the_no_store_error_says_that_there_is_no_store() {
+        let error = Error::NoStore;
+        assert!(error.to_string().contains("there is no store"));
         assert!(error.source().is_none());
     }
 

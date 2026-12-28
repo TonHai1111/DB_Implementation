@@ -13,7 +13,9 @@ temporary files when it is opened, adds every put and delete to a log before
 it confirms it, makes save points, gets back what the log holds when it
 is opened after a crash of its program, and, with an option, forces the log
 to disk before it confirms a write and counts those forcings, and holds a
-lock on its folder, so that a second open of the folder is refused, its
+lock on its folder, so that a second open of the folder is refused, is
+opened only if it is there, says what it holds, and whose folder is checked
+for damage, its
 `Options` and its store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
@@ -23,10 +25,11 @@ store, a small run of the performance program, a test of the several open
 buckets, a test of keys that are deleted, a test of leftover temporary
 files, a test of the engine's log and a test of recovery after a store is
 dropped without a close, run under both settings of the option to force
-writes to disk, and a test of the lock on the store's folder, and the
+writes to disk, and a test of the lock on the store's folder, and a session of the
+command-line program, and the
 `bench` crate
 with the performance program `pli-bench`, which has the option
-`--sync-writes`.
+`--sync-writes`, and the `cli` crate with the command-line program `pli`.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -71,13 +74,16 @@ cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
                with one run and a program that prints its table
+cli/           crate pli-cli: the command-line program pli, a library
+               with one function that runs a command and a program
+               that calls it: put, get, delete, scan, stats, check
 docs/          the roadmap and this file
 .github/       the CI workflow (workflows/ci.yml)
 cpp/ python/ simulation/ data/ results/    the papers' research code
 ```
 
 - A crate is added only by the issue that first needs it. The workspace has
-  four members so far, `engine/`, `local/`, `bench/` and `e2e/`.
+  five members so far, `engine/`, `local/`, `bench/`, `cli/` and `e2e/`.
 - The research code is reference material. Rust work does not change anything
   under `cpp/`, `python/`, `simulation/`, `data/` or `results/`.
 - `/target/` (Cargo's build output) is never committed.
@@ -89,14 +95,16 @@ pli-local  ─┐
             ├─>  pli-engine
 pli-cloud  ─┘
 pli-bench  ──>  pli-local, and pli-cloud (later)
+pli-cli    ──>  pli-local
 pli-e2e    ──>  all of the above
 ```
 
-So far `pli-e2e` uses `pli-engine`, `pli-local` and `pli-bench`, the three
-crates there are. `pli-local` uses `pli-engine` for its buckets, bucket files
-and range index. `pli-bench` uses `pli-local` only.
+So far `pli-e2e` uses `pli-engine`, `pli-local`, `pli-bench` and `pli-cli`,
+the four crates there are. `pli-local` uses `pli-engine` for its buckets,
+bucket files and range index. `pli-bench` uses `pli-local` only, and so does
+`pli-cli`.
 Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
-all four so far. No crate has any other dependency from
+all five so far. No crate has any other dependency from
 outside the workspace; the CRC-32 of the bucket file is written in
 `pli-engine` itself, the log of `pli-engine` uses it for its records, and
 `pli-local` uses that same function, `crc32`, for its store list.
@@ -109,6 +117,10 @@ outside the workspace; the CRC-32 of the bucket file is written in
 - `pli-bench` uses the stores the way a user would, through their public
   functions only. Nothing uses it except `pli-e2e`, which runs it at a small
   size. Its random numbers come from a small generator written in the crate.
+- `pli-cli` uses the portable store through its public functions only, and
+  nothing from outside the workspace: it reads its arguments by hand, as
+  `pli-bench` does. Nothing uses it except `pli-e2e`, which runs a session
+  through its library function.
 
 ## Inside one crate
 
@@ -170,8 +182,9 @@ local/
     lib.rs         declares the modules and the public API; exports
                    Interval from pli-engine, so a user of the store needs
                    only this crate
-    store.rs       Store: open, open_with, put, delete, get, scan, counts,
-                   close;
+    store.rs       Store: open, open_with, open_existing,
+                   open_existing_with, put, delete, get, scan, counts,
+                   stats, close;
                    several open buckets in memory, each owning a part of
                    the key space, and a key goes to the one that owns it;
                    full buckets as files in the folder, found through the
@@ -208,9 +221,28 @@ local/
                    open on the folder, in this program or in another; the
                    lock is released by close, by a drop and by the end of
                    the program; the file `lock` holds no data and is
-                   never removed; the
+                   never removed; open_existing and open_existing_with
+                   open a store only if it is there, a folder with a list,
+                   a log or a bucket file, and fail with Error::NoStore
+                   otherwise, with nothing created; Stats, from stats:
+                   the bucket files, the bytes of the files in the
+                   folder, the open buckets, the entries that wait in
+                   memory, the size of the log and the next sequence
+                   number; the
                    names of the files and their temporary names are listed
                    at the top of the file
+    check.rs       check: reads the list, every bucket file and the log
+                   of a folder, without opening the store, and returns a
+                   list of Problem: a checksum that does not match, a
+                   file that is cut short, a bucket file the list names
+                   that is missing, a bucket file with a key outside the
+                   range the list gives for it, a log with a damaged end,
+                   bucket files with no list whose entries the log does
+                   not hold, a file that is unusable for another reason;
+                   it changes
+                   nothing in the folder, takes the lock when the file
+                   `lock` is there, and fails with Error::InUse on an
+                   open store and Error::NoStore on a folder with none
     store_list.rs  the store list, the file `store-list` in the folder,
                    written at a save point:
                    every bucket file with its id and key range, the owned
@@ -225,7 +257,8 @@ local/
                    store makes a save point, and sync_writes, whether a
                    put or a delete forces the log to disk before it
                    returns, with a table of what each setting survives
-    error.rs       Error, the error type of every Store function
+    error.rs       Error, the error type of every Store function and of
+                   check
   tests/
     store.rs       integration test of the public API
     store_flush.rs full buckets become files, and the keys are still found
@@ -266,6 +299,11 @@ local/
                    the test program is started a second time, holds a
                    store open and is killed: the folder is in use, and
                    opens after that
+    store_check.rs the check of a folder: a sound store, closed or
+                   dropped, has no problem; every kind of damage is
+                   reported, a closed store whose list is missing
+                   included; nothing in the folder is changed; a folder
+                   with no store and a store in use are errors
 ```
 
 The `bench` crate is a library and a program. The library has one public
@@ -296,6 +334,41 @@ bench/
   tests/
     run.rs         integration test of the public API: a run, its counts
                    and its table, without and with sync_writes
+```
+
+The `cli` crate is a library and a program too. The library has one public
+function, `run`, which takes the arguments and two writers, for the standard
+output and the error output, runs the command and returns the exit code: 0,
+1 for a `get` of a key that is not there and for a `check` of a damaged
+store, 2 for an error.
+
+```
+cli/
+  Cargo.toml
+  src/
+    lib.rs         run, the one public function, and the usage text that
+                   --help prints; --version; an argument that is not
+                   valid UTF-8 text is an error
+    main.rs        the program pli: calls run with the command line, the
+                   standard output and the error output, and ends with
+                   the exit code it returns
+    args.rs        Command, what the command line asks for, and parse,
+                   which reads it by hand: the command, the folder, the
+                   keys, the value, the options --hex, --help and
+                   --version, and `--`, after which nothing is an option;
+                   an error is a message of one line
+    command.rs     execute: put, get, delete, scan and stats open the
+                   store, do their work and close it; put and delete with
+                   Store::open, which makes a store, the others with
+                   Store::open_existing, which never does; check calls
+                   the check of pli-local and prints its problems and a
+                   last line that says whether the store is sound
+    hex.rs         bytes as hexadecimal digits, and back
+  tests/
+    program.rs     the real program run as a process: a put and a get in
+                   two separate runs, a missing key and its exit code,
+                   errors and their exit code, --help and --version, and
+                   on Unix an argument that is not valid UTF-8
 ```
 
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
@@ -366,6 +439,12 @@ e2e/
                        first and open again; the same with a store that
                        is dropped and not closed; two different folders
                        open at once
+    cli.rs             the command-line program pli, through the library
+                       function of pli-cli: a whole session on a temporary
+                       folder, with puts, gets, a delete, scans, a value
+                       given and read with --hex, stats, and check on the
+                       sound store; then one byte of a bucket file is
+                       damaged, and check reports it with exit code 1
 ```
 
 ## The three kinds of test
@@ -458,5 +537,5 @@ cargo run --release -p pli-bench -- --help
 ## Not settled yet
 
 - The crate name `pli-cloud` is proposed. It can still change before the
-  first issue uses it. `pli-engine`, `pli-local`, `pli-bench` and `pli-e2e` are in use.
+  first issue uses it. `pli-engine`, `pli-local`, `pli-bench`, `pli-cli` and `pli-e2e` are in use.
 - Where benchmarks against the research code live, and how they are run.

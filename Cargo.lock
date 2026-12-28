@@ -68,10 +68,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pli-cli"
+version = "0.1.0"
+dependencies = [
+ "pli-local",
+ "tempfile",
+]
+
+[[package]]
 name = "pli-e2e"
 version = "0.1.0"
 dependencies = [
  "pli-bench",
+ "pli-cli",
  "pli-engine",
  "pli-local",
  "tempfile",
