@@ -55,7 +55,7 @@ fn a_scan_of_a_new_store_is_an_empty_list() -> Result<(), Error> {
 #[test]
 fn a_scan_returns_the_keys_in_the_range_sorted_from_memory_and_from_files() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), one_open_bucket(4))?;
+    let store = Store::open_with(folder.path(), one_open_bucket(4))?;
 
     // Ten entries: two full buckets on disk, two entries in memory.
     for key in [50u64, 10, 90, 30, 70, 20, 80, 40, 60, 0] {
@@ -99,7 +99,7 @@ fn a_scan_returns_the_keys_in_the_range_sorted_from_memory_and_from_files() -> R
 #[test]
 fn a_scan_returns_an_overwritten_key_once_with_its_newest_value() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), one_open_bucket(3))?;
+    let store = Store::open_with(folder.path(), one_open_bucket(3))?;
 
     // Old and new value in the open bucket.
     store.put(1, b"first")?;

@@ -38,7 +38,7 @@ fn a_folder_is_open_in_one_store_at_a_time() {
     let path = folder.path().join("store");
 
     // A store that is closed.
-    let mut first = Store::open(&path).expect("open");
+    let first = Store::open(&path).expect("open");
     for key in 0..KEYS {
         first.put(key, &value_of(key, 1)).expect("put");
     }
@@ -47,7 +47,7 @@ fn a_folder_is_open_in_one_store_at_a_time() {
     check(&first, 1);
     first.close().expect("close");
 
-    let mut second = Store::open(&path).expect("open after the close");
+    let second = Store::open(&path).expect("open after the close");
     check(&second, 1);
 
     // A store that is dropped and not closed.
@@ -70,8 +70,8 @@ fn a_folder_is_open_in_one_store_at_a_time() {
 
     // Two different folders at once: both open, and each is in use.
     let other_path = folder.path().join("other store");
-    let mut one = Store::open(&path).expect("open the first folder");
-    let mut other = Store::open(&other_path).expect("open the second folder");
+    let one = Store::open(&path).expect("open the first folder");
+    let other = Store::open(&other_path).expect("open the second folder");
     one.put(0, b"in the first folder").expect("put");
     other.put(0, b"in the second folder").expect("put");
     assert_in_use(&path);

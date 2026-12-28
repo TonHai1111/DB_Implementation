@@ -85,13 +85,13 @@ fn refused(folder: &Path) -> Error {
 /// name the bucket file of the keys 70 to 100, and the log holds the six
 /// writes since the close.
 fn dropped_store(folder: &Path) -> Result<(), Error> {
-    let mut store = Store::open_with(folder, options())?;
+    let store = Store::open_with(folder, options())?;
     for key in [10u64, 20, 30, 40, 50, 60] {
         store.put(key, &value_of(key))?;
     }
     store.close()?;
     let files_of_the_close = bucket_files(folder);
-    let mut store = Store::open_with(folder, options())?;
+    let store = Store::open_with(folder, options())?;
     for key in [70u64, 80, 90, 100, 110] {
         store.put(key, &value_of(key))?;
     }
@@ -109,7 +109,7 @@ fn kept_by_the_dropped_store() -> Vec<(u64, Vec<u8>)> {
 #[test]
 fn a_store_dropped_before_its_first_save_point_holds_what_its_log_holds() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), options())?;
+    let store = Store::open_with(folder.path(), options())?;
     // Six puts: one full bucket in a file, and two entries in memory.
     for key in [30u64, 10, 40, 20, 5, 35] {
         store.put(key, &value_of(key))?;
@@ -174,14 +174,14 @@ fn bucket_ids_and_sequence_numbers_go_on_after_a_recovery() -> Result<(), Error>
     // not. Both get the same writes.
     let recovered = tempfile::tempdir().expect("a temporary folder");
     let straight = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(recovered.path(), one_bucket)?;
-    let mut other = Store::open_with(straight.path(), one_bucket)?;
+    let store = Store::open_with(recovered.path(), one_bucket)?;
+    let other = Store::open_with(straight.path(), one_bucket)?;
     for key in [1u64, 2, 3, 4, 5] {
         store.put(key, &value_of(key))?;
         other.put(key, &value_of(key))?;
     }
     drop(store);
-    let mut store = Store::open_with(recovered.path(), one_bucket)?;
+    let store = Store::open_with(recovered.path(), one_bucket)?;
     assert_eq!(store.counts().bucket_files, 2);
     for key in [6u64, 7, 8, 1] {
         store.put(key, &value_of(key + 100))?;
@@ -224,7 +224,7 @@ fn the_store_makes_save_points_by_itself_when_the_log_is_large() -> Result<(), E
         max_log_bytes: 100,
         ..Options::default()
     };
-    let mut store = Store::open_with(folder.path(), options)?;
+    let store = Store::open_with(folder.path(), options)?;
     store.put(1, b"value 01")?;
     store.put(2, b"value 02")?;
     // No save point yet: no list, and no bucket is full.
@@ -317,7 +317,7 @@ fn bucket_files_with_neither_a_list_nor_a_log_are_refused_as_before() -> Result<
     // A store of the format before the log that was not closed: its full
     // buckets are files, and nothing else is in the folder.
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), options())?;
+    let store = Store::open_with(folder.path(), options())?;
     for key in [1u64, 2, 3, 4, 5] {
         store.put(key, &value_of(key))?;
     }
@@ -361,7 +361,7 @@ fn a_failed_open_removes_no_bucket_file_that_the_list_does_not_name() -> Result<
 fn a_store_closed_before_the_store_had_a_log_opens_as_before() -> Result<(), Error> {
     // A list and no log: what a close of the earlier code left.
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), options())?;
+    let store = Store::open_with(folder.path(), options())?;
     for key in [10u64, 20, 30, 40, 50, 60] {
         store.put(key, &value_of(key))?;
     }
@@ -369,7 +369,7 @@ fn a_store_closed_before_the_store_had_a_log_opens_as_before() -> Result<(), Err
     fs::remove_file(folder.path().join(LOG)).expect("remove the log");
     let before = contents(folder.path());
 
-    let mut store = Store::open_with(folder.path(), options())?;
+    let store = Store::open_with(folder.path(), options())?;
     assert_eq!(store.counts().log_records_applied, 0);
     assert_eq!(store.scan(everything())?, pairs(&[10, 20, 30, 40, 50, 60]));
     // No file of the closed store was changed, and it has a log now.
@@ -388,7 +388,7 @@ fn a_store_closed_before_the_store_had_a_log_opens_as_before() -> Result<(), Err
 #[test]
 fn a_log_that_ends_in_a_half_written_record_opens_without_that_record() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), options())?;
+    let store = Store::open_with(folder.path(), options())?;
     for key in [10u64, 20, 30] {
         store.put(key, &value_of(key))?;
     }
@@ -400,7 +400,7 @@ fn a_log_that_ends_in_a_half_written_record_opens_without_that_record() -> Resul
     let bytes = fs::read(&log).expect("read the log");
     fs::write(&log, &bytes[..bytes.len() - 1]).expect("cut the log");
 
-    let mut store = Store::open_with(folder.path(), options())?;
+    let store = Store::open_with(folder.path(), options())?;
     assert_eq!(store.counts().log_records_applied, 3);
     assert_eq!(store.scan(everything())?, pairs(&[10, 20, 30]));
     // The damaged end was cut off, and new records follow the good ones.
@@ -419,14 +419,14 @@ fn a_log_that_ends_in_a_half_written_record_opens_without_that_record() -> Resul
 #[test]
 fn the_counts_say_how_many_log_records_open_applied() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), options())?;
+    let store = Store::open_with(folder.path(), options())?;
     assert_eq!(store.counts().log_records_applied, 0);
     store.put(1, b"one")?;
     store.delete(1)?;
     // The count is of the records `open` applied, not of the writes since.
     assert_eq!(store.counts().log_records_applied, 0);
     drop(store);
-    let mut store = Store::open_with(folder.path(), options())?;
+    let store = Store::open_with(folder.path(), options())?;
     assert_eq!(store.counts().log_records_applied, 2);
     store.put(2, b"two")?;
     assert_eq!(store.counts().log_records_applied, 2);

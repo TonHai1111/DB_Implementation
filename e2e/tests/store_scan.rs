@@ -85,7 +85,7 @@ fn scans_return_what_a_sorted_map_beside_the_store_returns() {
         max_open_buckets: 1,
         ..Options::default()
     };
-    let mut store = Store::open_with(&path, options).expect("open the store");
+    let store = Store::open_with(&path, options).expect("open the store");
 
     // Nothing was put: every scan is an empty list, not an error.
     let everything = Interval::new(0, u64::MAX).expect("low <= high");

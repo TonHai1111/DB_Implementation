@@ -100,7 +100,7 @@ fn load_and_scan(max_open_buckets: usize) -> (f64, f64) {
         ..Options::default()
     };
 
-    let mut store = Store::open_with(&path, options).expect("open the store");
+    let store = Store::open_with(&path, options).expect("open the store");
     let mut expected = BTreeMap::new();
     let mut state = SEED;
     for _ in 0..KEYS {

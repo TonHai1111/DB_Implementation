@@ -87,7 +87,7 @@ fn a_store_with_leftover_temporary_files_opens_and_reads_every_key() {
     let folder = tempfile::tempdir().expect("a temporary folder");
     let mut expected = BTreeMap::new();
 
-    let mut store = Store::open_with(folder.path(), options()).expect("open");
+    let store = Store::open_with(folder.path(), options()).expect("open");
     for position in 0..KEYS {
         let key = mixed(position) * 3;
         store.put(key, &value_of(key, 1)).expect("put");
@@ -129,7 +129,7 @@ fn a_store_with_leftover_temporary_files_opens_and_reads_every_key() {
         fs::write(folder.path().join(name), bytes).expect("write a leftover");
     }
 
-    let mut store = Store::open_with(folder.path(), options()).expect("open with leftovers");
+    let store = Store::open_with(folder.path(), options()).expect("open with leftovers");
     assert_eq!(
         contents(folder.path()),
         before,

@@ -4,7 +4,7 @@ use pli_local::{Error, Store};
 fn a_program_opens_a_store_writes_and_reads_it() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
 
-    let mut store = Store::open(folder.path())?;
+    let store = Store::open(folder.path())?;
     store.put(1, b"one")?;
     store.put(2, b"two")?;
     store.put(1, b"uno")?;

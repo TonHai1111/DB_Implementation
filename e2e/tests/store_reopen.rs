@@ -87,7 +87,7 @@ fn the_data_is_there_after_close_and_open_and_a_damaged_list_is_refused() {
     let mut expected: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
 
     // Round 1: write keys and close.
-    let mut store = Store::open_with(&path, options()).expect("open a new store");
+    let store = Store::open_with(&path, options()).expect("open a new store");
     for position in 0..FIRST_KEYS {
         let key = mixed(position, FIRST_KEYS) * 3;
         store.put(key, &value_of(key, 1)).expect("put");
@@ -109,7 +109,7 @@ fn the_data_is_there_after_close_and_open_and_a_damaged_list_is_refused() {
     );
 
     // Reopen and read everything back.
-    let mut store = Store::open_with(&path, options()).expect("open the closed store");
+    let store = Store::open_with(&path, options()).expect("open the closed store");
     check(&store, &expected);
 
     // Round 2: write new keys, overwrite every fourth old key, and close.
@@ -128,7 +128,7 @@ fn the_data_is_there_after_close_and_open_and_a_damaged_list_is_refused() {
     store.close().expect("close");
 
     // Reopen again, with the default options this time, and check all of it.
-    let mut store = Store::open(&path).expect("open the closed store again");
+    let store = Store::open(&path).expect("open the closed store again");
     check(&store, &expected);
 
     // A value put now is newer than every value written before the reopens.

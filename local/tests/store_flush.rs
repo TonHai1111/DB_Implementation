@@ -31,7 +31,7 @@ fn the_default_bucket_capacity_is_1000() {
 fn full_buckets_become_files_and_every_key_is_still_found() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
     let options = one_open_bucket(4);
-    let mut store = Store::open_with(folder.path(), options)?;
+    let store = Store::open_with(folder.path(), options)?;
 
     // Ten entries: two full buckets on disk, two entries in memory.
     for key in [50u64, 10, 90, 30, 70, 20, 80, 40, 60, 0] {

@@ -41,7 +41,7 @@ fn contents(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 /// files `bucket-000001`, `bucket-000002`, `store-list` and the empty log,
 /// `store-log`.
 fn closed_store(folder: &Path) -> Result<(), Error> {
-    let mut store = Store::open_with(folder, options())?;
+    let store = Store::open_with(folder, options())?;
     store.put(1, b"one")?;
     store.put(2, b"two")?;
     store.put(3, b"three")?;
@@ -66,7 +66,7 @@ fn open_removes_the_leftovers_and_leaves_every_other_file_untouched() -> Result<
         fs::write(folder.path().join(name), b"half-written").expect("a leftover");
     }
 
-    let mut store = Store::open_with(folder.path(), options())?;
+    let store = Store::open_with(folder.path(), options())?;
     assert_eq!(contents(folder.path()), before);
     let expected = [
         (1u64, b"one".to_vec()),
@@ -113,7 +113,7 @@ fn a_folder_with_leftovers_and_nothing_else_of_a_store_opens_as_a_new_store() ->
         fs::write(folder.path().join(name), b"half-written").expect("a leftover");
     }
 
-    let mut store = Store::open(folder.path())?;
+    let store = Store::open(folder.path())?;
     // The leftovers are gone. The new store has its log, and nothing else.
     let names: Vec<String> = contents(folder.path()).into_keys().collect();
     assert_eq!(names, ["store-log"]);

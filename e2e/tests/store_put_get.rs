@@ -6,7 +6,7 @@ use pli_local::Store;
 #[test]
 fn keys_put_into_a_store_come_back_and_a_missing_key_gives_none() {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open(folder.path().join("store")).expect("open the store");
+    let store = Store::open(folder.path().join("store")).expect("open the store");
 
     let entries: [(u64, &[u8]); 4] = [
         (0, b"zero"),

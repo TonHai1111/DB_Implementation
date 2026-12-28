@@ -54,7 +54,7 @@ fn a_limit_of_zero_open_buckets_is_refused() {
 #[test]
 fn keys_go_to_the_bucket_that_owns_them_before_and_after_a_reopen() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), two_open_buckets())?;
+    let store = Store::open_with(folder.path(), two_open_buckets())?;
 
     // The first bucket owns every key. It is full after four keys, is
     // written, and its range is split at the median, 30.
@@ -88,7 +88,7 @@ fn keys_go_to_the_bucket_that_owns_them_before_and_after_a_reopen() -> Result<()
 
     // The reopened store has the same two ranges: three keys on each side
     // of 30 fill no bucket, and the fourth on one side does.
-    let mut store = Store::open_with(folder.path(), two_open_buckets())?;
+    let store = Store::open_with(folder.path(), two_open_buckets())?;
     for key in [5u64, 80, 6, 90, 7, 100] {
         store.put(key, b"fourth")?;
     }
@@ -114,7 +114,7 @@ fn with_one_open_bucket_the_buckets_fill_one_after_the_other() -> Result<(), Err
         max_open_buckets: 1,
         ..Options::default()
     };
-    let mut store = Store::open_with(folder.path(), options)?;
+    let store = Store::open_with(folder.path(), options)?;
     // The same ten keys as above: with one open bucket, every fourth put
     // writes a file, wherever its key is.
     for (position, key) in [40u64, 10, 30, 20, 1, 50, 2, 60, 3, 70]
@@ -133,7 +133,7 @@ fn with_one_open_bucket_the_buckets_fill_one_after_the_other() -> Result<(), Err
 #[test]
 fn the_store_counts_the_bucket_files_it_reads_and_the_ones_on_disk() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), two_open_buckets())?;
+    let store = Store::open_with(folder.path(), two_open_buckets())?;
     let none = Counts {
         files_read_by_get: 0,
         files_read_by_scan: 0,

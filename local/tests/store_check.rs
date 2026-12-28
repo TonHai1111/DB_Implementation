@@ -15,7 +15,7 @@ fn closed_store(folder: &Path) {
         max_open_buckets: 1,
         ..Options::default()
     };
-    let mut store = Store::open_with(folder, options).expect("open the store");
+    let store = Store::open_with(folder, options).expect("open the store");
     for key in 0..40u64 {
         store
             .put(key, format!("value {key}").as_bytes())
@@ -52,7 +52,7 @@ fn a_sound_store_has_no_problem_closed_or_dropped() {
         bucket_capacity: 8,
         ..Options::default()
     };
-    let mut store = Store::open_with(folder.path(), options).expect("open the store");
+    let store = Store::open_with(folder.path(), options).expect("open the store");
     for key in 100..120u64 {
         store.put(key, b"more").expect("put");
     }
