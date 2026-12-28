@@ -44,7 +44,7 @@ in_list && /^- / {
   if (line ~ /CI/ && line ~ /(pass|green|succeed)/) rule("a \"Done when\" line waits for CI, which the reviewer cannot see before the pull request exists: " line)
   if (line ~ /(is|are|gets|was) merged/) rule("a \"Done when\" line waits for a merge: " line)
   if (line ~ /[Pp]ull request/ && line !~ /person merges/) rule("a \"Done when\" line is about the pull request, which does not exist when the reviewer reads the change: " line)
-  if (line ~ /(than|as) before/ && line ~ /(long|fast|slow|quick|time)/) look("this line compares a time with before, and nothing says what before was: " line)
+  if (line ~ /(longer|faster|slower|quicker|more time|less time) than before/) look("this line compares a time with before, and nothing says what before was: " line)
   if (line ~ /only required|is not required/) look("is this a line to tick, or a note for under the list? " line)
   if (line ~ /(works|is correct|is fast|as expected|properly)\.?$/) look("can a reviewer check this line? " line)
 }
