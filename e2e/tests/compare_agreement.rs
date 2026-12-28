@@ -38,6 +38,7 @@ fn a_store_that_answers_wrongly_is_left_out_and_the_others_are_reported() {
     let folder = tempfile::tempdir().expect("a temporary folder");
     let base = folder.path().join("run");
     let arguments: Vec<String> = [
+        "--in-process",
         "--stores",
         "pli,faulty,memory",
         "--check-keys",
@@ -145,6 +146,7 @@ fn a_store_that_answers_wrongly_is_left_out_and_the_others_are_reported() {
 #[test]
 fn stores_that_agree_are_all_timed_and_the_exit_code_is_0() {
     let arguments: Vec<String> = [
+        "--in-process",
         "--stores",
         "pli,memory,redb",
         "--check-keys",

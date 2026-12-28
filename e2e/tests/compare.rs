@@ -8,6 +8,13 @@
 //! configuration. Every store must pass the check that the stores agree,
 //! which runs before a store is timed. No timing is checked: timings are
 //! reported and never fail anything.
+//!
+//! Every store runs in the one process of the test, with `--in-process`:
+//! the test program is not `pli-compare` and cannot be started again for a
+//! store. So the bytes on disk of each store must be the sizes of the files
+//! in its folder, and the bytes written and the memory must say "not
+//! measured". The run with a process for each store is in
+//! `compare/tests/program.rs`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -63,7 +70,9 @@ fn rows(output: &str) -> Vec<(String, BTreeMap<String, String>)> {
     let headings = cells(lines.next().expect("the line of headings"));
     let dashes = lines.next().expect("the line of dashes");
     assert!(dashes.chars().all(|c| c == '-' || c == ' '), "{output}");
+    // The table ends at the first empty line.
     lines
+        .take_while(|line| !line.is_empty())
         .map(|line| {
             let row = cells(line);
             assert_eq!(row.len(), headings.len(), "{output}");
@@ -71,6 +80,19 @@ fn rows(output: &str) -> Vec<(String, BTreeMap<String, String>)> {
             (row[0].clone(), by_heading)
         })
         .collect()
+}
+
+/// The sizes of all files in `folder`, each file asked for its own size.
+fn sizes_of_files(folder: &Path) -> u64 {
+    fs::read_dir(folder)
+        .expect("read the folder")
+        .map(|entry| entry.expect("an entry").path())
+        .map(|path| {
+            let metadata = fs::metadata(&path).expect("the file");
+            assert!(metadata.is_file(), "{}", path.display());
+            metadata.len()
+        })
+        .sum()
 }
 
 fn bucket_files(folder: &Path) -> usize {
@@ -86,6 +108,7 @@ fn small_run(pattern: Pattern) {
     let base = folder.path().join("run");
     let widths: Vec<String> = SCAN_WIDTHS.iter().map(u64::to_string).collect();
     let arguments: Vec<String> = [
+        "--in-process",
         "--stores",
         "pli,memory,redb",
         "--check-keys",
@@ -166,12 +189,43 @@ fn small_run(pattern: Pattern) {
     // The timings are there and are numbers. Their values are not checked.
     let mut timings = vec!["puts/s".to_string(), "lookups/s".to_string()];
     timings.extend(SCAN_WIDTHS.map(|width| format!("scan {width} (us)")));
-    assert_eq!(pli.len(), 1 + timings.len() + expected_counts().len());
+    assert_eq!(pli.len(), 1 + timings.len() + 3 + expected_counts().len());
     for heading in timings {
         for row in [pli, memory, redb] {
             let timing = row.get(&heading).expect("the column");
             assert!(timing.parse::<f64>().is_ok(), "{heading}: {timing}");
         }
+    }
+
+    // What was measured from the system. The bytes on disk of each store
+    // are the sizes of the files in its folder, which was kept: every key
+    // and value is there for the two stores on disk, and the plain map has
+    // no file. The bytes written and the memory are not measured in one
+    // process for all stores, and the table says so: it shows no number.
+    for (name, row) in &rows {
+        let on_disk = sizes_of_files(&base.join(name));
+        let said = row.get("bytes on disk").expect("the column");
+        assert_eq!(said, &on_disk.to_string(), "{pattern}, {name}");
+        if name == "memory" {
+            assert_eq!(on_disk, 0, "{pattern}");
+        } else {
+            assert!(on_disk >= KEYS * (8 + VALUE_SIZE), "{pattern}, {name}");
+        }
+        for heading in ["written per stored byte", "most memory (KiB)"] {
+            let said = row.get(heading).expect("the column");
+            assert_eq!(said, "not measured", "{pattern}, {name}, {heading}");
+        }
+    }
+    // The table says which numbers are of which kind.
+    for kind in [
+        "timings, which change from run to run: puts/s, lookups/s, scan 10 (us), ",
+        "measured from the system: bytes on disk, written per stored byte, most memory (KiB)",
+        "exact counts, the same in every run: keys put, lookups found, lookups not found, ",
+    ] {
+        assert!(
+            output.lines().any(|line| line.starts_with(kind)),
+            "{kind}: {output}"
+        );
     }
 
     // The store of this project wrote bucket files: every key is in one,
