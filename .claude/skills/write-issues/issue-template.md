@@ -13,3 +13,7 @@ Depends on #<number>.
 - `README.md` says <what a user must know about the new behaviour>.
 - `README.md` and `docs/code-layout.md` describe the code as it is after this change.
 - Nothing under `.github/`, `.sandcastle/`, `cpp/`, `python/`, `simulation/`, `data/` or `results/` is changed.
+
+<Only if there is something the reviewer cannot check before the pull request exists:>
+Notes, not lines for the review:
+- <For example: CI on the pull request checks macOS and Windows.>

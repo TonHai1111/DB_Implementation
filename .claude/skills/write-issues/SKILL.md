@@ -24,12 +24,24 @@ fill it in.
 2. **What and why**, in two to four sentences. What can a user do afterwards
    that they could not do before? Leave out how to build it, unless the
    milestone page already made a choice; then name the choice.
-3. **"Depends on #N"**, only when another issue must be merged first.
+3. **"Depends on #N."**, only when another issue must be merged first. One
+   line for each such issue.
 4. **"## Done when"**, a list. See the rules below.
+5. **"Notes, not lines for the review:"**, under the list, only when there
+   is something true that the reviewer cannot check.
+
+The title is a short noun phrase that names what is added: "Delete a key",
+"The stores must agree". No number, no "Add", no "Implement".
 
 Keep an issue small: one piece of behaviour that can be reviewed in one
-sitting. If the "Done when" list grows past about twelve lines, the row
-was two issues.
+sitting. If the "Done when" list grows past about twelve lines, not
+counting the sub-lines and the two standing lines at the end, look whether
+the row was two issues.
+
+Before writing, read the issues this one builds on, with
+`gh issue view <N>`. Until they are built, their text is the only place
+that names the options, the exit codes, the files and the tests the new
+issue must fit. Use the same names.
 
 ## Rules for "Done when"
 
@@ -38,8 +50,10 @@ Each was learned in milestone 1 or 2.
 - **A reviewer can check every line before the pull request exists**, by
   reading the change and running the project's commands. A line such as "CI
   passes on macOS" cannot be checked then: the reviewer cannot tick it, and
-  the pull request ends as a draft though nothing is wrong. Put such a
-  thing in a note under the list, not in the list.
+  the pull request ends as a draft though nothing is wrong. The same holds
+  for "the pull request shows ..." and for "no slower than before", when
+  nothing says what before was. Put such a thing in the notes under the
+  list, not in the list.
 - **Every change of behaviour names one end-to-end test with its file**:
   `End-to-end test: e2e/tests/<name>.rs` and what it does and checks. The
   test uses the store or the program as a user would. Unit tests alone are
@@ -68,11 +82,14 @@ Each was learned in milestone 1 or 2.
 .claude/skills/write-issues/scripts/check-issue.sh --issue 66
 ```
 
-It prints a line that begins with `must:` for each broken rule and with
-`look:` for each thing to look at, and `No rule is broken.` when no `must:`
-line was printed. It cannot tell whether the issue says the right thing;
-it only finds the mistakes above. Read each issue once more as the
-reviewer would: could you tick every line?
+It prints a line that begins with `must:` for each broken rule. A line
+that begins with `look:` names something the script cannot judge, such as
+a missing line about unit tests in an issue that may not need one: read
+the line and decide. It finds only the plainest mistakes, by their words.
+It cannot tell whether the issue says the right thing, and it misses a
+line that cannot be checked when the line uses other words. So read each
+issue once more as the reviewer would, before the pull request exists:
+could you tick every line?
 
 ## Create the issues
 
@@ -80,6 +97,9 @@ reviewer would: could you tick every line?
    them in order. Does each build only on issues before it?
 2. Make the GitHub milestone, if it is not there:
    `gh api repos/{owner}/{repo}/milestones -f title="Milestone 4: ..." -f description="..."`.
+   The titles that exist: `gh api repos/{owner}/{repo}/milestones --jq '.[].title'`.
+   The title on GitHub may differ from the heading of the page; use the one
+   on GitHub.
 3. Create the issues **in the order they are built**, so that the numbers
    rise in that order:
    `gh issue create --title "<title>" --body-file <file> --milestone "<title of the milestone>" --label factory`.
@@ -92,6 +112,26 @@ reviewer would: could you tick every line?
 An issue is named by its GitHub number, everywhere: "issue 38", never
 "issue 1 of 13" (Hai, 2026-12-27). Do not count the issues inside the text
 either.
+
+## One more issue for a milestone that has its issues
+
+1. The piece is agreed by Hai first, as the milestone was.
+2. Write the issue as above. Its number will be higher than the others,
+   though it may be built earlier. So say where it goes with "Depends on
+   #N." for the issue before it, and add "Depends on" the new number to
+   the issue after it, if that one has not been started.
+3. In one pull request, add the row to the table of the milestone page and
+   correct every count and range of numbers there and in
+   `docs/milestones.md`.
+
+## Check an issue that is already up
+
+Run `check-issue.sh --issue <N>`, then read the issue against the rules
+above. Report what you found, with the line and the rule. An issue may be
+corrected while it is open and has no pull request and the factory is not
+running on it: `gh issue edit <N> --body-file <file>`. A correction keeps
+what the issue asks for; it only makes the lines checkable. A change of
+what is asked is Hai's to agree.
 
 ## After the issues are up
 
