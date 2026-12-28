@@ -26,7 +26,8 @@ buckets, a test of keys that are deleted, a test of leftover temporary
 files, a test of the engine's log and a test of recovery after a store is
 dropped without a close, run under both settings of the option to force
 writes to disk, and a test of the lock on the store's folder, and a session of the
-command-line program, and the
+command-line program, and a test that kills a program that writes to a
+store, at many moments, and checks the store each time, and the
 `bench` crate
 with the performance program `pli-bench`, which has the option
 `--sync-writes`, and the `cli` crate with the command-line program `pli`.
@@ -439,6 +440,19 @@ e2e/
                        first and open again; the same with a store that
                        is dropped and not closed; two different folders
                        open at once
+    store_crash.rs     the portable store across real crashes: the test
+                       program is started a second time as a child, which
+                       writes to a store with a small bucket capacity and
+                       a small log limit and reports each write; the
+                       parent kills it, 44 times at moments from a fixed
+                       seed, early, around flushes and around save points,
+                       half with sync_writes on, and checks that the lock
+                       is free, that the store opens and holds the
+                       reported writes, with or without the one in
+                       flight, and nothing else, and that it still works;
+                       in every second round the store is killed again
+                       while it recovers; it kills the program and not
+                       the machine, so it says nothing about a power cut
     cli.rs             the command-line program pli, through the library
                        function of pli-cli: a whole session on a temporary
                        folder, with puts, gets, a delete, scans, a value
