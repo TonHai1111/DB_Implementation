@@ -544,6 +544,8 @@ compare/
                    open, put the keys, close, open again, the lookups,
                    each answer checked against its value, the scans,
                    close, with the counts and the timings of one store,
+                   every lookup and every scan timed on its own as well,
+                   and the times given as spreads,
                    the bytes on disk, and the bytes written during the
                    puts and the close after them and the most memory, as
                    the Meter it is given counts them
@@ -555,21 +557,33 @@ compare/
                    read from text and both nothing on a system other than
                    Linux or when the file cannot be read; Meter, which
                    asks the system or measures nothing
+    spread.rs      Spread, how the times of one kind of operation are
+                   spread: how many were measured, the median, the time
+                   that 99 in 100 are at or below, and the longest; the
+                   rule for picking a value from the sorted times, which
+                   is always one of them, and its tests on small lists
+                   with known answers
     outcome.rs     Outcome, what the check and the timed run of one store
                    gave: its numbers, or that it was left out, with the
                    message; the result file, plain text with a name and a
-                   value on each line, written and read back
+                   value on each line, written and read back; a spread is
+                   a line of four numbers, the count and three times in
+                   nanoseconds
     child.rs       one store in a process of its own: starts a program,
                    waits for its end and reads the result file, which is
                    removed before and after; the reason when the program
                    cannot be started, fails, ends without a result or
                    leaves a result that cannot be read
-    table.rs       Measured, the exact counts, the timings and what was
+    table.rs       Measured, the exact counts, the timings, with the
+                   spreads of the times of the lookups that found their
+                   key, of those that found nothing and of the scans of
+                   each width, and what was
                    measured from the system for one store, Row, which is
                    those, a store that was left out or a store that
                    failed, with the reason, the table with one row for
                    each store, where a number that was not measured says
-                   "not measured", and the lines that say which columns
+                   "not measured" and a spread of no times says "no
+                   times", and the lines that say which columns
                    are timings, which are measured from the system and
                    which are exact counts
     rng.rs         the generator of the random numbers (SplitMix64)
@@ -724,6 +738,11 @@ e2e/
                        written and the memory say "not measured"; the
                        store the run left holds the keys of pli-bench,
                        and redb left its one file; no timing is checked
+                       against a value: of the spreads of the times, the
+                       test checks for every store that there are as many
+                       times as lookups and as scans, that the median is
+                       not above the time that 99 in 100 are at or below,
+                       and that this time is not above the longest
     compare_agreement.rs  the stores must agree: a small run of the
                        comparison program, in one process, with this
                        project's store, the plain map and the store named

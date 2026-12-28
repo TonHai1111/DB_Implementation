@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::args::Config;
 use crate::rng::Rng;
+use crate::spread::Spread;
 use crate::store::KvStore;
 use crate::system::{self, Meter};
 use crate::table::Measured;
@@ -128,6 +129,11 @@ impl Workload {
     /// time to work the values out, and the time of the lookups has the
     /// time to check each answer; both are the same for every store.
     ///
+    /// Every lookup and every scan is timed on its own as well: the call
+    /// of the store and nothing else. The times of the lookups that found
+    /// their key, of those that found nothing and of the scans of each
+    /// width are each reported as a spread, by the rule of `crate::spread`.
+    ///
     /// A lookup that returns a value other than the one worked out from its
     /// key is an error: no numbers are reported for a store that answers
     /// wrongly.
@@ -163,9 +169,15 @@ impl Workload {
 
         store.open(folder)?;
         let (mut found, mut not_found) = (0, 0);
+        // The time of every lookup on its own: of the call of the store
+        // only, without the check of the answer.
+        let (mut found_times, mut not_found_times) = (Vec::new(), Vec::new());
         let started = Instant::now();
         for &key in &self.lookups {
-            match store.get(key)? {
+            let asked = Instant::now();
+            let answer = store.get(key)?;
+            let time = asked.elapsed();
+            match answer {
                 Some(answer) => {
                     self.fill_value(key, &mut value);
                     if answer != value {
@@ -174,19 +186,29 @@ impl Workload {
                         ));
                     }
                     found += 1;
+                    found_times.push(time);
                 }
-                None => not_found += 1,
+                None => {
+                    not_found += 1;
+                    not_found_times.push(time);
+                }
             }
         }
         let lookup_time = started.elapsed();
 
         let mut scan_entries = Vec::new();
         let mut average_scan_times = Vec::new();
+        let mut scan_times = Vec::new();
         for scans in &self.scans {
             let mut entries = 0;
+            // The time of every scan on its own.
+            let mut times = Vec::with_capacity(scans.ranges.len());
             let started = Instant::now();
             for &(low, high) in &scans.ranges {
-                entries += store.scan(low, high)?.len() as u64;
+                let asked = Instant::now();
+                let answer = store.scan(low, high)?;
+                times.push(asked.elapsed());
+                entries += answer.len() as u64;
             }
             let scan_time = started.elapsed();
             scan_entries.push(entries);
@@ -195,6 +217,7 @@ impl Workload {
             } else {
                 scan_time.div_f64(scans.ranges.len() as f64)
             });
+            scan_times.push(Spread::of(times));
         }
         store.close()?;
 
@@ -207,6 +230,9 @@ impl Workload {
             puts_per_second: per_second(self.keys.len(), put_time),
             lookups_per_second: per_second(self.lookups.len(), lookup_time),
             average_scan_times,
+            found_times: Spread::of(found_times),
+            not_found_times: Spread::of(not_found_times),
+            scan_times,
             bytes_stored: self.keys.len() as u64 * (KEY_SIZE + self.value_size as u64),
             bytes_on_disk: system::bytes_on_disk(folder)?,
             bytes_written,
@@ -394,6 +420,45 @@ mod tests {
         }
     }
 
+    /// The spread is of `count` times, and its three times are in order.
+    /// Their values depend on the machine and are not checked.
+    fn assert_spread(spread: &Spread, count: u64, what: &str) {
+        assert_eq!(spread.count, count, "{what}");
+        assert!(spread.median <= spread.ninety_nine, "{what}: {spread:?}");
+        assert!(spread.ninety_nine <= spread.longest, "{what}: {spread:?}");
+    }
+
+    #[test]
+    fn every_lookup_and_every_scan_is_timed_on_its_own() {
+        for pattern in Pattern::ALL {
+            let workload = Workload::new(&config(pattern));
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let stores: [(&str, Box<dyn KvStore>); 3] = [
+                ("pli", Box::new(PliStore::new(16, 4))),
+                ("memory", Box::new(MemoryStore::new())),
+                ("redb", Box::new(RedbStore::new())),
+            ];
+            for (name, mut store) in stores {
+                let of_store = folder.path().join(name);
+                std::fs::create_dir(&of_store).expect("a folder");
+                let measured = workload
+                    .run(store.as_mut(), &of_store, Meter::NOTHING)
+                    .expect("run");
+                let what = format!("{pattern}, {name}");
+                // As many times as lookups of each kind: 25 and 26 of 51.
+                assert_spread(&measured.found_times, 25, &what);
+                assert_spread(&measured.not_found_times, 26, &what);
+                assert_eq!(measured.found_times.count, measured.lookups_found);
+                assert_eq!(measured.not_found_times.count, measured.lookups_not_found);
+                // As many times as scans of each width: 6.
+                assert_eq!(measured.scan_times.len(), 3, "{what}");
+                for spread in &measured.scan_times {
+                    assert_spread(spread, 6, &what);
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_run_leaves_the_store_closed_with_every_key_and_its_value() {
         let workload = Workload::new(&config(Pattern::Random));
@@ -433,6 +498,10 @@ mod tests {
         assert_eq!(measured.puts_per_second, 0.0);
         assert_eq!(measured.lookups_per_second, 0.0);
         assert_eq!(measured.average_scan_times, [Duration::ZERO; 3]);
+        // Nothing was timed.
+        assert_eq!(measured.found_times, Spread::NOTHING);
+        assert_eq!(measured.not_found_times, Spread::NOTHING);
+        assert_eq!(measured.scan_times, [Spread::NOTHING; 3]);
     }
 
     /// A store that answers every lookup with the same bytes.

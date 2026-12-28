@@ -6,8 +6,16 @@
 //! table must have a row for each store, every exact count must be equal
 //! for the three, and it must equal a value worked out here from the
 //! configuration. Every store must pass the check that the stores agree,
-//! which runs before a store is timed. No timing is checked: timings are
-//! reported and never fail anything.
+//! which runs before a store is timed. No timing is checked against a
+//! value: timings are reported and never fail anything.
+//!
+//! Every lookup and every scan is timed on its own, and the table gives
+//! how the times are spread: for the lookups that found their key, for
+//! those that found nothing and for the scans of each width, the median,
+//! the time that 99 in 100 are at or below, and the longest. What does not
+//! depend on the machine is checked for every store: there are as many
+//! times as lookups and as scans, the median is not above the time of 99
+//! in 100, and that time is not above the longest.
 //!
 //! Every store runs in the one process of the test, with `--in-process`:
 //! the test program is not `pli-compare` and cannot be started again for a
@@ -50,7 +58,21 @@ fn expected_counts() -> Vec<(String, u64)> {
         // A scan covers its width of the keys, or all of them.
         counts.push((format!("scan {width} entries"), SCANS * width.min(KEYS)));
     }
+    // One time is measured for each lookup and for each scan.
+    counts.push(("found times".to_string(), LOOKUPS / 2));
+    counts.push(("not found times".to_string(), LOOKUPS - LOOKUPS / 2));
+    for width in SCAN_WIDTHS {
+        counts.push((format!("scan {width} times"), SCANS));
+    }
     counts
+}
+
+/// What is timed one by one, as the headings say it: the lookups that
+/// found their key, those that found nothing, and the scans of each width.
+fn timed_one_by_one() -> Vec<String> {
+    let mut timed = vec!["found".to_string(), "not found".to_string()];
+    timed.extend(SCAN_WIDTHS.map(|width| format!("scan {width}")));
+    timed
 }
 
 /// The cells of one line of the table. Two spaces or more stand between two
@@ -189,11 +211,54 @@ fn small_run(pattern: Pattern) {
     // The timings are there and are numbers. Their values are not checked.
     let mut timings = vec!["puts/s".to_string(), "lookups/s".to_string()];
     timings.extend(SCAN_WIDTHS.map(|width| format!("scan {width} (us)")));
+    for what in timed_one_by_one() {
+        timings
+            .extend(["median", "99 in 100", "longest"].map(|value| format!("{what} {value} (us)")));
+    }
     assert_eq!(pli.len(), 1 + timings.len() + 3 + expected_counts().len());
     for heading in timings {
         for row in [pli, memory, redb] {
             let timing = row.get(&heading).expect("the column");
             assert!(timing.parse::<f64>().is_ok(), "{heading}: {timing}");
+        }
+    }
+
+    // How the times are spread, for every store: as many times as there
+    // were lookups of the kind or scans of the width, and the three times
+    // in order. How long they are depends on the machine and is not
+    // checked.
+    for (name, row) in &rows {
+        for what in timed_one_by_one() {
+            let time = |value: &str| -> f64 {
+                let heading = format!("{what} {value} (us)");
+                let cell = row.get(&heading).expect("the column");
+                cell.parse().expect("a time")
+            };
+            let (median, most, longest) = (time("median"), time("99 in 100"), time("longest"));
+            assert!(median <= most, "{pattern}, {name}, {what}: {output}");
+            assert!(most <= longest, "{pattern}, {name}, {what}: {output}");
+        }
+        // The times of the lookups are as many as the lookups that found
+        // their key and that found nothing, and those of the scans of a
+        // width as many as the scans.
+        let count = |heading: &str| -> u64 {
+            let cell = row.get(heading).expect("the column");
+            cell.parse().expect("a count")
+        };
+        assert_eq!(count("found times"), count("lookups found"), "{name}");
+        assert_eq!(
+            count("not found times"),
+            count("lookups not found"),
+            "{name}"
+        );
+        assert_eq!(
+            count("found times") + count("not found times"),
+            LOOKUPS,
+            "{pattern}, {name}"
+        );
+        for width in SCAN_WIDTHS {
+            let heading = format!("scan {width} times");
+            assert_eq!(count(&heading), SCANS, "{pattern}, {name}");
         }
     }
 
@@ -218,7 +283,7 @@ fn small_run(pattern: Pattern) {
     }
     // The table says which numbers are of which kind.
     for kind in [
-        "timings, which change from run to run: puts/s, lookups/s, scan 10 (us), ",
+        "timings, which change from run to run: puts/s, lookups/s, found median (us), ",
         "measured from the system: bytes on disk, written per stored byte, most memory (KiB)",
         "exact counts, the same in every run: keys put, lookups found, lookups not found, ",
     ] {

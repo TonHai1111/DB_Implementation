@@ -107,8 +107,20 @@ fn a_small_run_with_the_three_stores_prints_their_settings_and_one_row_for_each(
         "store",
         "puts/s",
         "lookups/s",
+        "found median (us)",
+        "found 99 in 100 (us)",
+        "found longest (us)",
+        "not found median (us)",
+        "not found 99 in 100 (us)",
+        "not found longest (us)",
         "scan 4 (us)",
+        "scan 4 median (us)",
+        "scan 4 99 in 100 (us)",
+        "scan 4 longest (us)",
         "scan 25 (us)",
+        "scan 25 median (us)",
+        "scan 25 99 in 100 (us)",
+        "scan 25 longest (us)",
         "keys put",
         "lookups found",
         "lookups not found",
@@ -119,7 +131,7 @@ fn a_small_run_with_the_three_stores_prints_their_settings_and_one_row_for_each(
     }
     let headings = cells(lines[5]);
     assert_eq!(
-        headings[5..8],
+        headings[17..20],
         [
             "bytes on disk",
             "written per stored byte",
@@ -127,18 +139,34 @@ fn a_small_run_with_the_three_stores_prints_their_settings_and_one_row_for_each(
         ]
     );
     // Each store ran in a process of its own, and there is one row for
-    // each: the name, four timings, what was measured from the system, and
-    // the exact counts: 300 keys, 20 lookups of each kind, and 5 scans of
-    // 4 and of 25 entries.
+    // each: the name, sixteen timings, what was measured from the system,
+    // and the exact counts: 300 keys, 20 lookups of each kind, 5 scans of
+    // 4 and of 25 entries, and the times that were measured: one for each
+    // lookup and each scan.
     for (row, name) in lines[7..10].iter().zip(["pli", "memory", "redb"]) {
         let cells = cells(row);
-        assert_eq!(cells.len(), 13, "{output}");
+        assert_eq!(cells.len(), 29, "{output}");
         assert_eq!(cells[0], name);
-        assert_eq!(cells[8..], ["300", "20", "20", "20", "125"]);
+        assert_eq!(
+            cells[20..],
+            ["300", "20", "20", "20", "125", "20", "20", "5", "5"]
+        );
+        // The spreads came through the result file of the process: each
+        // has its three times, in order. The first of the lookups is at 3,
+        // and that of a width comes after the average of the width.
+        for first in [3, 6, 10, 14] {
+            assert!(headings[first].ends_with(" median (us)"), "{output}");
+            let times: Vec<f64> = cells[first..first + 3]
+                .iter()
+                .map(|cell| cell.parse().expect("a time"))
+                .collect();
+            assert!(times[0] <= times[1], "{name}, {}", headings[first]);
+            assert!(times[1] <= times[2], "{name}, {}", headings[first]);
+        }
         // The bytes on disk are the sizes of the files in the folder of
         // the store, which was kept.
         let on_disk = sizes_of_files(&base.join(name));
-        assert_eq!(cells[5], on_disk.to_string(), "{name}: {output}");
+        assert_eq!(cells[17], on_disk.to_string(), "{name}: {output}");
         // 300 keys of 8 bytes with values of 32 bytes.
         let stored = 300 * (8 + 32);
         if name == "memory" {
@@ -149,17 +177,17 @@ fn a_small_run_with_the_three_stores_prints_their_settings_and_one_row_for_each(
         if the_system_measures() {
             // The process of the plain map wrote nothing while it loaded.
             // A store on disk wrote every byte it was given at least once.
-            let written: f64 = cells[6].parse().expect("a number");
+            let written: f64 = cells[18].parse().expect("a number");
             if name == "memory" {
-                assert_eq!(cells[6], "0.00");
+                assert_eq!(cells[18], "0.00");
             } else {
                 assert!(written >= 1.0, "{name}: {output}");
             }
-            let memory: u64 = cells[7].parse().expect("a number");
+            let memory: u64 = cells[19].parse().expect("a number");
             assert!(memory > 0, "{name}: {output}");
         } else {
             // Never a made-up number.
-            assert_eq!(cells[6..8], ["not measured", "not measured"], "{output}");
+            assert_eq!(cells[18..20], ["not measured", "not measured"], "{output}");
         }
     }
     // Under the table: which numbers are timings, which are measured from
@@ -167,7 +195,11 @@ fn a_small_run_with_the_three_stores_prints_their_settings_and_one_row_for_each(
     assert_eq!(lines[10], "");
     assert_eq!(
         lines[11],
-        "timings, which change from run to run: puts/s, lookups/s, scan 4 (us), scan 25 (us)"
+        "timings, which change from run to run: puts/s, lookups/s, \
+         found median (us), found 99 in 100 (us), found longest (us), \
+         not found median (us), not found 99 in 100 (us), not found longest (us), \
+         scan 4 (us), scan 4 median (us), scan 4 99 in 100 (us), scan 4 longest (us), \
+         scan 25 (us), scan 25 median (us), scan 25 99 in 100 (us), scan 25 longest (us)"
     );
     assert_eq!(
         lines[12],
@@ -176,7 +208,8 @@ fn a_small_run_with_the_three_stores_prints_their_settings_and_one_row_for_each(
     assert_eq!(
         lines[13],
         "exact counts, the same in every run: keys put, lookups found, lookups not found, \
-         scan 4 entries, scan 25 entries"
+         scan 4 entries, scan 25 entries, found times, not found times, scan 4 times, \
+         scan 25 times"
     );
     // Each store has its two folders, and no result file is left.
     assert_eq!(
@@ -233,8 +266,11 @@ fn a_store_whose_process_fails_is_reported_as_failed_and_the_others_are_reported
         let cells = cells(row);
         assert_eq!(cells.len(), headings.len(), "{output}");
         assert_eq!(cells[0], name);
-        assert_eq!(cells[cells.len() - 4..], ["100", "5", "5", "10"]);
-        assert_eq!(cells[4], sizes_of_files(&base.join(name)).to_string());
+        assert_eq!(
+            cells[cells.len() - 7..],
+            ["100", "5", "5", "10", "5", "5", "2"]
+        );
+        assert_eq!(cells[13], sizes_of_files(&base.join(name)).to_string());
     }
     // The row of the store that failed says so, with the reason.
     let failed = cells(lines[8]);
@@ -279,10 +315,10 @@ fn in_one_process_the_bytes_written_and_the_memory_are_not_measured() {
     let lines: Vec<&str> = output.lines().collect();
     for (row, name) in lines[7..10].iter().zip(["pli", "memory", "redb"]) {
         let cells = cells(row);
-        assert_eq!(cells.len(), 11, "{output}");
+        assert_eq!(cells.len(), 23, "{output}");
         assert_eq!(cells[0], name);
-        assert_eq!(cells[4], sizes_of_files(&base.join(name)).to_string());
-        assert_eq!(cells[5..7], ["not measured", "not measured"], "{output}");
+        assert_eq!(cells[13], sizes_of_files(&base.join(name)).to_string());
+        assert_eq!(cells[14..16], ["not measured", "not measured"], "{output}");
     }
 }
 
@@ -379,5 +415,8 @@ fn a_store_that_differs_from_the_plain_map_is_left_out_and_the_exit_code_is_1() 
         .find(|line| line.starts_with("memory "))
         .expect("the row of memory");
     let cells: Vec<&str> = memory.split_whitespace().collect();
-    assert_eq!(cells[cells.len() - 4..], ["100", "5", "5", "10"]);
+    assert_eq!(
+        cells[cells.len() - 7..],
+        ["100", "5", "5", "10", "5", "5", "2"]
+    );
 }

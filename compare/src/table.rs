@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::spread::Spread;
+
 /// What one store did in a run: exact counts, timings and what the run
 /// cost, measured from the system.
 ///
@@ -29,6 +31,14 @@ pub(crate) struct Measured {
     pub(crate) lookups_per_second: f64,
     /// Timing: the average time of one scan, for each width in turn.
     pub(crate) average_scan_times: Vec<Duration>,
+    /// The spread of the times of the lookups that found their key, each
+    /// timed on its own. Its count is `lookups_found`.
+    pub(crate) found_times: Spread,
+    /// The spread of the times of the lookups that found nothing.
+    pub(crate) not_found_times: Spread,
+    /// The spread of the times of the scans of one width, for each width
+    /// in turn.
+    pub(crate) scan_times: Vec<Spread>,
     /// Count: the bytes of the keys and the values that were put, 8 for
     /// each key. Not a column: the bytes written are divided by it.
     pub(crate) bytes_stored: u64,
@@ -46,8 +56,9 @@ pub(crate) struct Measured {
 /// The row of one store in the table.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Row {
-    /// The store was timed: its counts and its timings.
-    Measured(Measured),
+    /// The store was timed: its counts and its timings. In a box, so that
+    /// a row is not as large as all the numbers of a store.
+    Measured(Box<Measured>),
     /// The store of this name was not timed, because its answers in the
     /// check differ from those of the plain map.
     LeftOut(String),
@@ -67,10 +78,41 @@ pub(crate) const NOT_MEASURED: &str = "not measured";
 /// is nothing to divide by.
 const NOTHING_STORED: &str = "nothing stored";
 
-/// The headings of the timings.
+/// What the cell of a time says when no operation of its kind was timed:
+/// there is no time to pick.
+const NO_TIMES: &str = "no times";
+
+/// The headings of the three times of a spread: the median, the time that
+/// 99 in 100 are at or below, and the longest. `what` says of which
+/// operations.
+fn spread_headings(what: &str) -> [String; 3] {
+    ["median", "99 in 100", "longest"].map(|value| format!("{what} {value} (us)"))
+}
+
+/// The three times of a spread, in microseconds, under the headings of
+/// `spread_headings`.
+fn spread_cells(spread: &Spread) -> [String; 3] {
+    [spread.median, spread.ninety_nine, spread.longest].map(|time| {
+        if spread.count == 0 {
+            NO_TIMES.to_string()
+        } else {
+            format!("{:.3}", time.as_secs_f64() * 1_000_000.0)
+        }
+    })
+}
+
+/// The headings of the timings: the rate of the puts, then the rate of the
+/// lookups with the spread of those that found their key and of those that
+/// found nothing, then for each width the average time of a scan with the
+/// spread next to it.
 fn timing_headings(widths: &[usize]) -> Vec<String> {
     let mut headings = vec!["puts/s".to_string(), "lookups/s".to_string()];
-    headings.extend(widths.iter().map(|width| format!("scan {width} (us)")));
+    headings.extend(spread_headings("found"));
+    headings.extend(spread_headings("not found"));
+    for width in widths {
+        headings.push(format!("scan {width} (us)"));
+        headings.extend(spread_headings(&format!("scan {width}")));
+    }
     headings
 }
 
@@ -91,6 +133,9 @@ fn count_headings(widths: &[usize]) -> Vec<String> {
         .map(String::from)
         .to_vec();
     headings.extend(widths.iter().map(|width| format!("scan {width} entries")));
+    // How many times each spread is of.
+    headings.extend(["found times", "not found times"].map(String::from));
+    headings.extend(widths.iter().map(|width| format!("scan {width} times")));
     headings
 }
 
@@ -114,8 +159,9 @@ const GAP: &str = "  ";
 /// The table of a run: a line of headings, a line of dashes, and one row
 /// for each store, in the order given. First the name of the store, then
 /// the timings, then what is measured from the system, then the exact
-/// counts. `widths` are the widths of the scans; every row has a timing and
-/// a count for each. The row of a store that was left out or that failed
+/// counts. `widths` are the widths of the scans; every row has timings and
+/// counts for each. A time of a spread is in microseconds with three
+/// places, so down to the nanosecond. The row of a store that was left out or that failed
 /// has its name and, in place of the numbers, the reason.
 pub(crate) fn table(widths: &[usize], rows: &[Row]) -> String {
     let mut headings = vec!["store".to_string()];
@@ -141,11 +187,12 @@ pub(crate) fn table(widths: &[usize], rows: &[Row]) -> String {
             format!("{:.0}", row.puts_per_second),
             format!("{:.0}", row.lookups_per_second),
         ];
-        line.extend(
-            row.average_scan_times
-                .iter()
-                .map(|time| format!("{:.1}", time.as_secs_f64() * 1_000_000.0)),
-        );
+        line.extend(spread_cells(&row.found_times));
+        line.extend(spread_cells(&row.not_found_times));
+        for (time, spread) in row.average_scan_times.iter().zip(&row.scan_times) {
+            line.push(format!("{:.1}", time.as_secs_f64() * 1_000_000.0));
+            line.extend(spread_cells(spread));
+        }
         line.push(row.bytes_on_disk.to_string());
         line.push(match row.bytes_written {
             None => NOT_MEASURED.to_string(),
@@ -160,6 +207,10 @@ pub(crate) fn table(widths: &[usize], rows: &[Row]) -> String {
             [row.keys_put, row.lookups_found, row.lookups_not_found].map(|count| count.to_string()),
         );
         line.extend(row.scan_entries.iter().map(u64::to_string));
+        line.extend(
+            [row.found_times.count, row.not_found_times.count].map(|count| count.to_string()),
+        );
+        line.extend(row.scan_times.iter().map(|spread| spread.count.to_string()));
         lines.push(line);
     }
 
@@ -214,7 +265,20 @@ mod tests {
 
     /// Rows with made-up numbers.
     fn rows() -> Vec<Row> {
-        measured().into_iter().map(Row::Measured).collect()
+        measured()
+            .into_iter()
+            .map(|row| Row::Measured(Box::new(row)))
+            .collect()
+    }
+
+    /// A spread of this count and of times of these nanoseconds.
+    fn times(count: u64, median: u64, ninety_nine: u64, longest: u64) -> Spread {
+        Spread {
+            count,
+            median: Duration::from_nanos(median),
+            ninety_nine: Duration::from_nanos(ninety_nine),
+            longest: Duration::from_nanos(longest),
+        }
     }
 
     fn measured() -> Vec<Measured> {
@@ -231,6 +295,12 @@ mod tests {
                     Duration::from_nanos(1_234_560),
                     Duration::from_nanos(98_765_432),
                 ],
+                found_times: times(100, 301_200, 912_400, 2_000_001),
+                not_found_times: times(101, 15_100, 40_249, 40_250),
+                scan_times: vec![
+                    times(20, 1_200_000, 1_269_120, 1_300_000),
+                    times(20, 98_000_000, 99_000_000, 99_999_999),
+                ],
                 bytes_stored: 100_000,
                 bytes_on_disk: 123_000,
                 bytes_written: Some(234_567),
@@ -245,6 +315,9 @@ mod tests {
                 puts_per_second: 9_876_543.2,
                 lookups_per_second: 12_345_678.9,
                 average_scan_times: vec![Duration::from_nanos(1_500), Duration::ZERO],
+                found_times: times(100, 45, 80, 12_345),
+                not_found_times: times(101, 40, 40, 40),
+                scan_times: vec![times(20, 1_400, 1_600, 1_601), times(20, 0, 0, 1)],
                 bytes_stored: 100_000,
                 bytes_on_disk: 0,
                 bytes_written: None,
@@ -256,10 +329,10 @@ mod tests {
     #[test]
     fn the_table_has_one_row_for_each_store_in_the_order_given() {
         let expected = "\
-store    puts/s  lookups/s  scan 10 (us)  scan 1000 (us)  bytes on disk  written per stored byte  most memory (KiB)  keys put  lookups found  lookups not found  scan 10 entries  scan 1000 entries
-------  -------  ---------  ------------  --------------  -------------  -----------------------  -----------------  --------  -------------  -----------------  ---------------  -----------------
-pli      123457       2345        1234.6         98765.4         123000                     2.35               5000      1000            100                101              200              20000
-memory  9876543   12345679           1.5             0.0              0             not measured       not measured      1000            100                101              200              20000
+store    puts/s  lookups/s  found median (us)  found 99 in 100 (us)  found longest (us)  not found median (us)  not found 99 in 100 (us)  not found longest (us)  scan 10 (us)  scan 10 median (us)  scan 10 99 in 100 (us)  scan 10 longest (us)  scan 1000 (us)  scan 1000 median (us)  scan 1000 99 in 100 (us)  scan 1000 longest (us)  bytes on disk  written per stored byte  most memory (KiB)  keys put  lookups found  lookups not found  scan 10 entries  scan 1000 entries  found times  not found times  scan 10 times  scan 1000 times
+------  -------  ---------  -----------------  --------------------  ------------------  ---------------------  ------------------------  ----------------------  ------------  -------------------  ----------------------  --------------------  --------------  ---------------------  ------------------------  ----------------------  -------------  -----------------------  -----------------  --------  -------------  -----------------  ---------------  -----------------  -----------  ---------------  -------------  ---------------
+pli      123457       2345            301.200               912.400            2000.001                 15.100                    40.249                  40.250        1234.6             1200.000                1269.120              1300.000         98765.4              98000.000                 99000.000               99999.999         123000                     2.35               5000      1000            100                101              200              20000          100              101             20               20
+memory  9876543   12345679              0.045                 0.080              12.345                  0.040                     0.040                   0.040           1.5                1.400                   1.600                 1.601             0.0                  0.000                     0.000                   0.001              0             not measured       not measured      1000            100                101              200              20000          100              101             20               20
 ";
         assert_eq!(table(&[10, 1000], &rows()), expected);
 
@@ -286,7 +359,7 @@ memory  9876543   12345679           1.5             0.0              0         
         };
         let lines: Vec<Vec<String>> = text.lines().map(cells).collect();
         assert_eq!(lines.len(), 4);
-        assert!(lines.iter().all(|line| line.len() == 13));
+        assert!(lines.iter().all(|line| line.len() == 29));
         let column = lines[0]
             .iter()
             .position(|heading| heading == "scan 1000 entries")
@@ -300,9 +373,11 @@ memory  9876543   12345679           1.5             0.0              0         
         let mut row = measured().remove(0);
         row.scan_entries.truncate(1);
         row.average_scan_times.truncate(1);
-        let text = table(&[10], &[Row::Measured(row)]);
+        row.scan_times.truncate(1);
+        let text = table(&[10], &[Row::Measured(Box::new(row))]);
         assert_eq!(text.lines().count(), 3);
         assert!(text.contains("scan 10 (us)"));
+        assert!(text.contains("scan 10 median (us)"));
         assert!(!text.contains("scan 1000"));
 
         let empty = table(&[10], &[]);
@@ -315,11 +390,11 @@ memory  9876543   12345679           1.5             0.0              0         
         let mut rows = rows();
         rows.insert(1, Row::LeftOut("faulty".to_string()));
         let expected = "\
-store    puts/s  lookups/s  scan 10 (us)  scan 1000 (us)  bytes on disk  written per stored byte  most memory (KiB)  keys put  lookups found  lookups not found  scan 10 entries  scan 1000 entries
-------  -------  ---------  ------------  --------------  -------------  -----------------------  -----------------  --------  -------------  -----------------  ---------------  -----------------
-pli      123457       2345        1234.6         98765.4         123000                     2.35               5000      1000            100                101              200              20000
+store    puts/s  lookups/s  found median (us)  found 99 in 100 (us)  found longest (us)  not found median (us)  not found 99 in 100 (us)  not found longest (us)  scan 10 (us)  scan 10 median (us)  scan 10 99 in 100 (us)  scan 10 longest (us)  scan 1000 (us)  scan 1000 median (us)  scan 1000 99 in 100 (us)  scan 1000 longest (us)  bytes on disk  written per stored byte  most memory (KiB)  keys put  lookups found  lookups not found  scan 10 entries  scan 1000 entries  found times  not found times  scan 10 times  scan 1000 times
+------  -------  ---------  -----------------  --------------------  ------------------  ---------------------  ------------------------  ----------------------  ------------  -------------------  ----------------------  --------------------  --------------  ---------------------  ------------------------  ----------------------  -------------  -----------------------  -----------------  --------  -------------  -----------------  ---------------  -----------------  -----------  ---------------  -------------  ---------------
+pli      123457       2345            301.200               912.400            2000.001                 15.100                    40.249                  40.250        1234.6             1200.000                1269.120              1300.000         98765.4              98000.000                 99000.000               99999.999         123000                     2.35               5000      1000            100                101              200              20000          100              101             20               20
 faulty  left out: its answers differ from the plain map
-memory  9876543   12345679           1.5             0.0              0             not measured       not measured      1000            100                101              200              20000
+memory  9876543   12345679              0.045                 0.080              12.345                  0.040                     0.040                   0.040           1.5                1.400                   1.600                 1.601             0.0                  0.000                     0.000                   0.001              0             not measured       not measured      1000            100                101              200              20000          100              101             20               20
 ";
         assert_eq!(table(&[10, 1000], &rows), expected);
 
@@ -327,7 +402,7 @@ memory  9876543   12345679           1.5             0.0              0         
         // widen the second.
         let rows = [
             Row::LeftOut("a-long-name".to_string()),
-            Row::Measured(measured().remove(0)),
+            Row::Measured(Box::new(measured().remove(0))),
         ];
         let text = table(&[10, 1000], &rows);
         let lines: Vec<&str> = text.lines().collect();
@@ -369,7 +444,7 @@ memory  9876543   12345679           1.5             0.0              0         
     #[test]
     fn what_was_not_measured_says_so_and_is_never_a_number() {
         let cell = |row: Measured, heading: &str| -> String {
-            let text = table(&[10, 1000], &[Row::Measured(row)]);
+            let text = table(&[10, 1000], &[Row::Measured(Box::new(row))]);
             let lines: Vec<Vec<String>> = text
                 .lines()
                 .map(|line| {
@@ -416,16 +491,93 @@ memory  9876543   12345679           1.5             0.0              0         
     }
 
     #[test]
+    fn a_spread_is_next_to_its_rate_in_microseconds_and_no_times_says_so() {
+        let cells = |row: Measured| -> Vec<(String, String)> {
+            let text = table(&[10, 1000], &[Row::Measured(Box::new(row))]);
+            let lines: Vec<Vec<String>> = text
+                .lines()
+                .map(|line| {
+                    line.split(GAP)
+                        .map(str::trim)
+                        .filter(|cell| !cell.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .collect();
+            lines[0]
+                .iter()
+                .cloned()
+                .zip(lines[2].iter().cloned())
+                .collect()
+        };
+        let pair = |heading: &str, cell: &str| (heading.to_string(), cell.to_string());
+        let of_pli = cells(measured().remove(0));
+        // The rate of the lookups, then the two spreads of the lookups.
+        assert_eq!(
+            of_pli[2..9],
+            [
+                pair("lookups/s", "2345"),
+                pair("found median (us)", "301.200"),
+                pair("found 99 in 100 (us)", "912.400"),
+                pair("found longest (us)", "2000.001"),
+                pair("not found median (us)", "15.100"),
+                pair("not found 99 in 100 (us)", "40.249"),
+                pair("not found longest (us)", "40.250"),
+            ]
+        );
+        // The average of the scans of a width, then their spread.
+        assert_eq!(
+            of_pli[9..13],
+            [
+                pair("scan 10 (us)", "1234.6"),
+                pair("scan 10 median (us)", "1200.000"),
+                pair("scan 10 99 in 100 (us)", "1269.120"),
+                pair("scan 10 longest (us)", "1300.000"),
+            ]
+        );
+        // How many times each spread is of, with the exact counts.
+        assert_eq!(
+            of_pli[25..],
+            [
+                pair("found times", "100"),
+                pair("not found times", "101"),
+                pair("scan 10 times", "20"),
+                pair("scan 1000 times", "20"),
+            ]
+        );
+
+        // Where nothing was timed there is no time, and never a number.
+        let mut row = measured().remove(0);
+        row.found_times = Spread::NOTHING;
+        row.scan_times[1] = Spread::NOTHING;
+        let of_none = cells(row);
+        for (heading, cell) in &of_none {
+            let none = heading.starts_with("found ") || heading.starts_with("scan 1000 ");
+            let time = heading.ends_with("median (us)")
+                || heading.ends_with("99 in 100 (us)")
+                || heading.ends_with("longest (us)");
+            assert_eq!(cell == NO_TIMES, none && time, "{heading}: {cell}");
+        }
+        assert!(of_none.contains(&pair("found times", "0")));
+        assert!(of_none.contains(&pair("scan 1000 times", "0")));
+    }
+
+    #[test]
     fn the_kinds_name_every_column_but_the_first_once() {
         let text = kinds(&[10, 1000]);
         assert_eq!(
             text,
-            "timings, which change from run to run: puts/s, lookups/s, scan 10 (us), \
-             scan 1000 (us)\n\
+            "timings, which change from run to run: puts/s, lookups/s, \
+             found median (us), found 99 in 100 (us), found longest (us), \
+             not found median (us), not found 99 in 100 (us), not found longest (us), \
+             scan 10 (us), scan 10 median (us), scan 10 99 in 100 (us), scan 10 longest (us), \
+             scan 1000 (us), scan 1000 median (us), scan 1000 99 in 100 (us), \
+             scan 1000 longest (us)\n\
              measured from the system: bytes on disk, written per stored byte, \
              most memory (KiB)\n\
              exact counts, the same in every run: keys put, lookups found, \
-             lookups not found, scan 10 entries, scan 1000 entries\n"
+             lookups not found, scan 10 entries, scan 1000 entries, found times, \
+             not found times, scan 10 times, scan 1000 times\n"
         );
         let table = table(&[10, 1000], &rows());
         let headings: Vec<&str> = table
