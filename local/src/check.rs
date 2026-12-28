@@ -5,12 +5,15 @@
 //! of [`Problem`]s. It only reads: nothing in the folder is created, changed
 //! or removed.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
 
-use pli_engine::{read_bucket_file, read_log, BucketFileError, BucketId, Interval, LogError};
+use pli_engine::{
+    read_bucket_file, read_log, BucketFileError, BucketId, Interval, LogError, LogRecord,
+};
 
 use crate::store::{
     bucket_file_name, bucket_id_of, holds_store, lock_folder_unchanged, LOG_FILE_NAME,
@@ -60,7 +63,11 @@ pub enum Problem {
         /// records.
         good_bytes: u64,
     },
-    /// The folder holds bucket files but neither a list of them nor a log.
+    /// The folder holds bucket files and no list of them, and the log does
+    /// not hold their entries: there is no log, or a bucket file has an
+    /// entry that is not in it. A store that stopped before its first save
+    /// point has no list either, but every entry of its bucket files is in
+    /// its log, and that is no problem.
     MissingList,
     /// The file cannot be used for another reason: it is not a file of its
     /// kind, it has an unknown version, its content does not describe a
@@ -100,7 +107,8 @@ impl fmt::Display for Problem {
             ),
             Problem::MissingList => write!(
                 f,
-                "{}: the folder holds bucket files but no list of them and no log",
+                "{}: the list of the store's state is missing, and the log does not hold \
+                 the entries of the bucket files",
                 store_list::FILE_NAME
             ),
             Problem::Unusable { file, reason } => write!(f, "{file}: {reason}"),
@@ -123,8 +131,9 @@ impl fmt::Display for Problem {
 /// - the log: whether it is a log, and whether it ends with a damaged or
 ///   half-written record.
 ///
-/// A folder with bucket files and neither a list nor a log is a problem
-/// too. Temporary files and files that are not the store's are left alone.
+/// A folder with bucket files and no list is a problem too, unless the log
+/// holds every entry of these bucket files, as it does in a store that
+/// stopped before its first save point. Temporary files and files that are not the store's are left alone.
 ///
 /// Nothing in the folder is changed: the store is not opened, the log is
 /// not cut, no file is removed, and the file `lock` is not created.
@@ -190,34 +199,65 @@ pub fn check(folder: impl AsRef<Path>) -> Result<Vec<Problem>, Error> {
         }
     }
     unnamed.sort();
-    let has_unnamed = !unnamed.is_empty();
+    // The entries of the bucket files the list does not name, as pairs of
+    // key and sequence number.
+    let mut unnamed_entries = Vec::new();
     for file in unnamed {
-        if let Err(error) = read_bucket_file(folder.join(&file)) {
-            problems.push(bucket_file_problem(file, error));
+        match read_bucket_file(folder.join(&file)) {
+            Ok(bucket) => unnamed_entries.extend(
+                bucket
+                    .entries()
+                    .iter()
+                    .map(|entry| (entry.key(), entry.sequence())),
+            ),
+            Err(error) => problems.push(bucket_file_problem(file, error)),
         }
     }
 
     let file = LOG_FILE_NAME.to_string();
-    let mut has_log = true;
-    match read_log(folder.join(LOG_FILE_NAME)) {
-        Ok(contents) if contents.damaged_end => problems.push(Problem::DamagedLogEnd {
-            file,
-            good_bytes: contents.good_len,
-        }),
-        Ok(_) => {}
+    // The entries the log holds, as pairs of key and sequence number, or
+    // `None` for a log that cannot be used, which is a problem by itself.
+    let logged: Option<HashSet<(u64, u64)>> = match read_log(folder.join(LOG_FILE_NAME)) {
+        Ok(contents) => {
+            if contents.damaged_end {
+                problems.push(Problem::DamagedLogEnd {
+                    file,
+                    good_bytes: contents.good_len,
+                });
+            }
+            Some(contents.records.iter().map(key_and_sequence).collect())
+        }
         // A store that was closed before the store had a log has none.
-        Err(LogError::Io(error)) if error.kind() == io::ErrorKind::NotFound => has_log = false,
-        Err(error) => problems.push(Problem::Unusable {
-            file,
-            reason: error.to_string(),
-        }),
-    }
+        Err(LogError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Some(HashSet::new()),
+        Err(error) => {
+            problems.push(Problem::Unusable {
+                file,
+                reason: error.to_string(),
+            });
+            None
+        }
+    };
 
+    // With no list, the folder is a store that stopped before its first
+    // save point, and every entry of its bucket files is in the log. An
+    // entry that is not there was named by a list that is gone: the next
+    // open of the store would remove the bucket file and lose the entry.
     let has_list = folder.join(store_list::FILE_NAME).exists();
-    if !has_list && !has_log && has_unnamed {
-        problems.push(Problem::MissingList);
+    if let (false, Some(logged)) = (has_list, logged) {
+        if unnamed_entries.iter().any(|entry| !logged.contains(entry)) {
+            problems.push(Problem::MissingList);
+        }
     }
     Ok(problems)
+}
+
+/// The key and the sequence number of a record of the log.
+fn key_and_sequence(record: &LogRecord) -> (u64, u64) {
+    match *record {
+        LogRecord::Put { key, sequence, .. } | LogRecord::Delete { key, sequence } => {
+            (key, sequence)
+        }
+    }
 }
 
 /// The problem of a list that could not be read.
@@ -528,6 +568,41 @@ mod tests {
         closed_store(&folder);
         fs::remove_file(folder.path().join("store-list")).expect("remove the list");
         fs::remove_file(folder.path().join("store-log")).expect("remove the log");
+        assert_eq!(problems(&folder), [Problem::MissingList]);
+    }
+
+    #[test]
+    fn a_closed_store_with_no_list_is_reported_and_the_check_changes_nothing() {
+        let folder = folder();
+        closed_store(&folder);
+        // The log of a closed store is there, and holds no record.
+        fs::remove_file(folder.path().join("store-list")).expect("remove the list");
+        let before = contents(&folder);
+        assert!(before.contains_key("store-log"));
+        assert_eq!(problems(&folder), [Problem::MissingList]);
+        assert_eq!(contents(&folder), before);
+    }
+
+    #[test]
+    fn a_bucket_file_with_an_entry_that_is_not_in_the_log_is_reported_with_no_list() {
+        let folder = folder();
+        let options = Options {
+            bucket_capacity: 2,
+            ..Options::default()
+        };
+        let mut store = Store::open_with(folder.path(), options).expect("open the store");
+        for key in 1..=5 {
+            store.put(key, b"value").expect("put");
+        }
+        store.delete(3).expect("delete");
+        drop(store);
+        // No save point yet: every entry of a bucket file is in the log.
+        assert_eq!(problems(&folder), []);
+        // One more bucket file, with an entry the log does not hold.
+        let mut bucket = Bucket::new(2);
+        bucket.insert(77, 99, b"lost").expect("insert");
+        write_bucket_file(folder.path().join("bucket-000009"), &bucket)
+            .expect("write the bucket file");
         assert_eq!(problems(&folder), [Problem::MissingList]);
     }
 

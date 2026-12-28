@@ -237,8 +237,9 @@ local/
                    file that is cut short, a bucket file the list names
                    that is missing, a bucket file with a key outside the
                    range the list gives for it, a log with a damaged end,
-                   bucket files with neither a list nor a log, a file
-                   that is unusable for another reason; it changes
+                   bucket files with no list whose entries the log does
+                   not hold, a file that is unusable for another reason;
+                   it changes
                    nothing in the folder, takes the lock when the file
                    `lock` is there, and fails with Error::InUse on an
                    open store and Error::NoStore on a folder with none
@@ -300,7 +301,8 @@ local/
                    opens after that
     store_check.rs the check of a folder: a sound store, closed or
                    dropped, has no problem; every kind of damage is
-                   reported; nothing in the folder is changed; a folder
+                   reported, a closed store whose list is missing
+                   included; nothing in the folder is changed; a folder
                    with no store and a store in use are errors
 ```
 
@@ -345,7 +347,8 @@ cli/
   Cargo.toml
   src/
     lib.rs         run, the one public function, and the usage text that
-                   --help prints; --version
+                   --help prints; --version; an argument that is not
+                   valid UTF-8 text is an error
     main.rs        the program pli: calls run with the command line, the
                    standard output and the error output, and ends with
                    the exit code it returns
@@ -364,7 +367,8 @@ cli/
   tests/
     program.rs     the real program run as a process: a put and a get in
                    two separate runs, a missing key and its exit code,
-                   errors and their exit code, --help and --version
+                   errors and their exit code, --help and --version, and
+                   on Unix an argument that is not valid UTF-8
 ```
 
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.

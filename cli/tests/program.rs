@@ -90,3 +90,47 @@ fn help_prints_the_usage_text_and_version_the_version() {
         format!("pli {}", env!("CARGO_PKG_VERSION"))
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_utf8_is_an_error_with_exit_code_2() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let store = folder.path().join("store");
+    let not_text = OsStr::from_bytes(b"\xff");
+    let as_value = [
+        OsStr::new("put"),
+        store.as_os_str(),
+        OsStr::new("1"),
+        not_text,
+    ];
+    let as_folder = [
+        OsStr::new("put"),
+        not_text,
+        OsStr::new("1"),
+        OsStr::new("one"),
+    ];
+    for arguments in [as_value, as_folder] {
+        let run = Command::new(env!("CARGO_BIN_EXE_pli"))
+            .args(arguments)
+            .current_dir(folder.path())
+            .output()
+            .expect("run the program pli");
+        assert_eq!(run.status.code(), Some(2), "{arguments:?}");
+        assert_eq!(text(&run.stdout), "", "{arguments:?}");
+        let message = text(&run.stderr);
+        assert!(message.starts_with("pli: "), "{message}");
+        assert!(message.contains("UTF-8"), "{message}");
+        assert_eq!(message.lines().count(), 1, "{message}");
+    }
+    // No store was made.
+    assert!(!store.exists());
+    assert_eq!(
+        std::fs::read_dir(folder.path())
+            .expect("read the folder")
+            .count(),
+        0
+    );
+}

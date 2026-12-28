@@ -9,6 +9,7 @@ mod args;
 mod command;
 mod hex;
 
+use std::ffi::OsStr;
 use std::io::Write;
 
 /// What `pli --help` prints.
@@ -51,7 +52,8 @@ Exit codes: 0 done; 1 the key is not there (get), or the store is damaged
 
 /// Runs one command of `pli` and returns the exit code of the program.
 ///
-/// `arguments` is the command line without the name of the program.
+/// `arguments` is the command line without the name of the program, as
+/// `String`s or as the `OsString`s of `std::env::args_os`.
 /// `output` gets what the command prints, and `error_output` gets the
 /// message of an error, as one line that starts with `pli: `.
 ///
@@ -59,10 +61,15 @@ Exit codes: 0 done; 1 the key is not there (get), or the store is damaged
 /// found no value for the key, and when `check` found the store damaged.
 /// It is 2 for an error: a wrong command, a missing or extra argument, a
 /// key that is not a number, a store that is in use, a store that cannot be
-/// opened, and anything else that kept the command from its work. Then
+/// opened, an argument that is not valid UTF-8 text, and anything else that kept the command from its work. Then
 /// nothing was written to `output`.
-pub fn run(arguments: &[String], output: &mut dyn Write, error_output: &mut dyn Write) -> u8 {
-    let result = args::parse(arguments).and_then(|command| match command {
+pub fn run<A: AsRef<OsStr>>(
+    arguments: &[A],
+    output: &mut dyn Write,
+    error_output: &mut dyn Write,
+) -> u8 {
+    let result = text_arguments(arguments).and_then(|arguments| args::parse(&arguments));
+    let result = result.and_then(|command| match command {
         args::Command::Help => Ok((USAGE.to_string(), 0)),
         args::Command::Version => Ok((format!("pli {}\n", env!("CARGO_PKG_VERSION")), 0)),
         command => command::execute(&command),
@@ -82,6 +89,22 @@ pub fn run(arguments: &[String], output: &mut dyn Write, error_output: &mut dyn 
             2
         }
     }
+}
+
+/// The arguments as text. One that is not valid UTF-8 is an error that
+/// gives its place on the command line, counted from 1.
+fn text_arguments<A: AsRef<OsStr>>(arguments: &[A]) -> Result<Vec<String>, String> {
+    arguments
+        .iter()
+        .enumerate()
+        .map(|(index, argument)| match argument.as_ref().to_str() {
+            Some(text) => Ok(text.to_string()),
+            None => Err(format!(
+                "the argument {} is not valid UTF-8 text",
+                index + 1
+            )),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -152,6 +175,29 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_argument_that_is_not_utf8_is_an_error_that_says_which() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let arguments = [
+            OsString::from("put"),
+            OsString::from("folder-that-is-never-made"),
+            OsString::from("1"),
+            OsString::from_vec(vec![b'a', 0xff]),
+        ];
+        let (mut output, mut error_output) = (Vec::new(), Vec::new());
+        let code = run(&arguments, &mut output, &mut error_output);
+        assert_eq!(code, 2);
+        assert!(output.is_empty());
+        assert_eq!(
+            String::from_utf8(error_output).expect("text"),
+            "pli: the argument 4 is not valid UTF-8 text\n"
+        );
+        assert!(!std::path::Path::new("folder-that-is-never-made").exists());
     }
 
     #[test]

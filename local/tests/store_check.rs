@@ -160,3 +160,17 @@ fn a_folder_with_no_store_and_a_store_in_use_are_errors() {
     store.close().expect("close");
     assert_eq!(check(folder.path()).expect("check"), []);
 }
+
+#[test]
+fn a_closed_store_whose_list_is_missing_is_not_sound() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    closed_store(folder.path());
+    fs::remove_file(folder.path().join("store-list")).expect("remove the list");
+    let before = contents(folder.path());
+    // The log is still there: only the list is gone.
+    assert!(before.contains_key("store-log"));
+    let problems = check(folder.path()).expect("check");
+    assert_eq!(problems, [Problem::MissingList]);
+    assert!(problems[0].to_string().starts_with("store-list: "));
+    assert_eq!(contents(folder.path()), before);
+}
