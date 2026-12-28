@@ -20,7 +20,7 @@ ci_state() {
   fi
 }
 
-echo "== Milestones with open issues, in the order of their numbers"
+echo "== Milestones with open issues, in the order they were made on GitHub"
 gh api "repos/{owner}/{repo}/milestones?state=open&sort=due_on&per_page=100" \
   --jq 'sort_by(.number)[] | select(.open_issues > 0) | "\(.number)\t\(.title)\t\(.closed_issues)\t\(.open_issues)"' \
   | while IFS="$(printf '\t')" read -r number title closed open; do
@@ -42,19 +42,28 @@ gh issue list --state open --limit 100 --json number,title,milestone \
 
 echo
 echo "== Open pull requests"
-pulls=$(gh pr list --state open --limit 50 --json number,title,isDraft,headRefName,files \
+# What a pull request touches decides who merges it.
+pulls=$(gh pr list --state open --limit 50 --json number,title,isDraft,headRefName,files,closingIssuesReferences \
   --jq 'sort_by(.number)[] | [(.number | tostring), .title, (if .isDraft then "a draft" else "ready" end), .headRefName,
-        (if ([.files[].path | select(startswith(".github/") or startswith(".sandcastle/"))] | length) > 0 then "touches .github/ or .sandcastle/: a person merges" else "-" end)] | @tsv')
+        (if ([.files[].path | select(startswith(".github/") or startswith(".sandcastle/"))] | length) > 0
+           then "touches .github/ or .sandcastle/: a person merges"
+         elif ([.files[].path | select(startswith(".claude/skills/"))] | length) > 0
+              and ([.files[].path | select((startswith(".claude/skills/") or startswith("docs/") or . == "README.md") | not)] | length) == 0
+           then "only a skill and documents: Claude merges it once CI passed and a fresh agent used the skill"
+         elif ([.files[].path | select((startswith("docs/") or . == "README.md") | not)] | length) == 0
+           then "only documents: merged at Hai'"'"'s word"
+         else "-" end),
+        (if (.closingIssuesReferences | length) > 0 then "closes " + ([.closingIssuesReferences[] | "#\(.number)"] | join(", ")) else "closes no issue" end)] | @tsv')
 if [ -z "$pulls" ]; then
   echo "  none"
 else
-  printf '%s\n' "$pulls" | while IFS="$(printf '\t')" read -r number title draft branch gates; do
+  printf '%s\n' "$pulls" | while IFS="$(printf '\t')" read -r number title draft branch gates closes; do
     case "$branch" in
-      factory/*) by="by the factory" ;;
-      *) by="by Claude or a person" ;;
+      factory/*) by="from the factory" ;;
+      *) by="not from the factory" ;;
     esac
     echo "  #$number $title"
-    echo "      $draft, $by, branch $branch"
+    echo "      $draft, $by, $closes"
     echo "      CI: $(ci_state "$number")"
     [ "$gates" = "-" ] || echo "      $gates"
   done
@@ -77,6 +86,6 @@ else
 fi
 
 echo
-echo "== The last five merges"
+echo "== The last five merges, with times in UTC"
 gh pr list --state merged --limit 5 --json number,title,mergedAt \
   --jq '.[] | "  #\(.number) \(.title) (\(.mergedAt))"'
