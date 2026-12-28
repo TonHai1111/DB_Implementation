@@ -1,7 +1,9 @@
 # Roadmap: a key-value store and a columnar database built on PLI
 
-Status: the foundations and the first working version of the portable
-key-value store are built (milestones 0 and 1, done 2026-12-27). Everything
+Status: the foundations and the portable key-value store are built
+(milestones 0, 1 and 2, done 2026-12-27): it deletes, survives a crash, has a
+command-line program, runs on Linux, macOS and Windows, and takes several
+threads. It is not compared with other stores and not tuned yet. Everything
 else is still a plan.
 Written 2026-12-26 from what Hai said that day, and extended on 2026-12-27.
 

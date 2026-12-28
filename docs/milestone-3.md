@@ -3,9 +3,10 @@
 Part of the [milestones](milestones.md). Drafted by Claude on 2026-12-27 at
 Hai's request, and agreed by Hai the same day.
 
-State: planned. The nine issues are #64 to #72 on GitHub, grouped under the
-milestone "Milestone 3: comparison, first part". The text of each issue is the
-specification; the table below is the summary. None is built yet.
+State: being built since 2026-12-27. The nine issues are #64 to #72 on GitHub,
+grouped under the milestone "Milestone 3: comparison, first part". The text of
+each issue is the specification; the table below is the summary. GitHub shows
+which are merged.
 
 ## The goal
 

@@ -6,8 +6,8 @@ cloud version. This page breaks that into milestones, in the order they are
 built. Each milestone ends with something a person can use and measure.
 
 Written 2026-12-27. Milestone 1 is built; its page is
-[`milestone-1.md`](milestone-1.md). Milestone 2 is being built; its page is
-[`milestone-2.md`](milestone-2.md). Milestone 3 is planned in detail in
+[`milestone-1.md`](milestone-1.md). Milestone 2 is built too; its page is
+[`milestone-2.md`](milestone-2.md). Milestone 3 is being built; its page is
 [`milestone-3.md`](milestone-3.md). Milestones 4 to 9 are sketches: their
 content can still change, and each gets its own detailed page before its first
 issue is written. Their order was agreed by Hai on 2026-12-27; see
@@ -30,9 +30,9 @@ All four share one engine: buckets, bucket files and the IB-Tree.
 | - | --------- | ------------------ | ----- |
 | 0 | Foundations | Run one issue through the factory, with unit, integration and end-to-end tests checked in CI | Done 2026-12-27 |
 | 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Done 2026-12-27 |
-| 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Being built, issues #38 to #50 |
+| 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Done 2026-12-27 |
 | | Skills for the work (a short step, not a milestone) | Have the agent run the tests and read the logs the same way every time | Done 2026-12-27 |
-| 3 | Comparison, first part: the key-value store | See first numbers for the store against other open-source stores on the same workloads | Planned, issues #64 to #72 |
+| 3 | Comparison, first part: the key-value store | See first numbers for the store against other open-source stores on the same workloads | Being built, issues #64 to #72 |
 | 4 | Portable columnar database | Keep a table with typed columns on one device, and query it by a range on an indexed column | Sketch |
 | 5 | Comparison, second part: both stores | See, in one report, how the key-value store and the columnar database do against others | Sketch |
 | 6 | Both portable stores, tuned | See both keep up with changing data, and see the comparison improve | Sketch |
@@ -94,10 +94,11 @@ finds the buckets a lookup overlaps. Nothing is sorted and merged afterwards.
 Not in it: delete, crash recovery, more than one thread.
 Detail: [`milestone-1.md`](milestone-1.md).
 
-## Milestone 2: portable store you can rely on (being built)
+## Milestone 2: portable store you can rely on (done)
 
-Detail: [`milestone-2.md`](milestone-2.md). Hai agreed to its choices on
-2026-12-27, and its thirteen issues are #38 to #50.
+Detail: [`milestone-2.md`](milestone-2.md), with how the run went and the
+numbers. Hai agreed to its choices on 2026-12-27, and its thirteen issues,
+#38 to #50, were built and merged the same day.
 
 - **Delete.** Removing a key, and what a scan shows afterwards.
 - **Crash recovery.** A log of writes on disk, so a crash loses nothing that
@@ -136,7 +137,7 @@ done once, after milestone 2 and before milestone 3. Detail, and how it went:
 
 This repository is public, so a skill holds no password, key or private path.
 
-## Milestone 3: comparison, first part: the key-value store (planned)
+## Milestone 3: comparison, first part: the key-value store (being built)
 
 Asked for by Hai on 2026-12-27: know how the store does against others, to
 see where to improve it. This part is a first look, to get a feeling of where
