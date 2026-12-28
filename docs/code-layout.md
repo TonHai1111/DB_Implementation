@@ -14,7 +14,8 @@ it confirms it, makes save points, gets back what the log holds when it
 is opened after a crash of its program, and, with an option, forces the log
 to disk before it confirms a write and counts those forcings, and holds a
 lock on its folder, so that a second open of the folder is refused, is
-opened only if it is there, says what it holds, and whose folder is checked
+opened only if it is there, says what it holds, can be shared between
+threads, which read while one of them writes, and whose folder is checked
 for damage, its
 `Options` and its store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
@@ -30,6 +31,7 @@ command-line program, and a test that kills a program that writes to a
 store, at many moments, and checks the store each time, and a test that
 reads the two kept stores under `e2e/tests/data/`, and a check that no code
 of a file format uses the byte order or the number sizes of the machine,
+and a test of one thread writing to a store while four threads read it,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the option
@@ -235,7 +237,13 @@ local/
                    the bucket files, the bytes of the files in the
                    folder, the open buckets, the entries that wait in
                    memory, the size of the log and the next sequence
-                   number; the
+                   number; put and delete take &self, and Store is Send
+                   and Sync: writes take turns behind the writer lock,
+                   and a get or a scan copies what it needs from memory
+                   under the lock of the state and reads the bucket files
+                   without a lock, so it gives the store of one moment;
+                   the section on threads in the documentation of Store
+                   says what a caller can rely on; the
                    names of the files and their temporary names are listed
                    at the top of the file
     check.rs       check: reads the list, every bucket file and the log
@@ -306,6 +314,12 @@ local/
                    the test program is started a second time, holds a
                    store open and is killed: the folder is in use, and
                    opens after that
+    store_threads.rs  one store used by several threads: Store is Send
+                   and Sync; one thread writes puts and deletes, with
+                   flushes, splits and save points, with and without
+                   sync_writes, while three read; every scan is the
+                   store after some number of the writes, and that number
+                   never goes down; a store in an Arc
     store_check.rs the check of a folder: a sound store, closed or
                    dropped, has no problem; every kind of damage is
                    reported, a closed store whose list is missing
@@ -459,6 +473,16 @@ e2e/
                        in every second round the store is killed again
                        while it recovers; it kills the program and not
                        the machine, so it says nothing about a power cut
+    store_threads.rs   the portable store shared between threads, with
+                       std::thread::scope: one thread writes puts,
+                       deletes and puts again from a fixed seed, with a
+                       small bucket capacity and a small log limit, and
+                       four threads call get and scan in a loop; every
+                       scan must be the store after some number of the
+                       writes, a number that never goes down for one
+                       reader; at the end the store is compared with a
+                       plain map, also after a close and an open; a time
+                       limit makes a deadlock a failure
     cli.rs             the command-line program pli, through the library
                        function of pli-cli: a whole session on a temporary
                        folder, with puts, gets, a delete, scans, a value

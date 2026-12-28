@@ -69,7 +69,7 @@ fn assert_in_use(folder: &Path) {
 #[test]
 fn a_second_open_fails_until_the_first_store_is_closed() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut first = Store::open(folder.path())?;
+    let first = Store::open(folder.path())?;
     first.put(1, b"one")?;
     assert_in_use(folder.path());
 
@@ -87,7 +87,7 @@ fn a_second_open_fails_until_the_first_store_is_closed() -> Result<(), Error> {
 #[test]
 fn a_second_open_fails_until_the_first_store_is_dropped() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut first = Store::open(folder.path())?;
+    let first = Store::open(folder.path())?;
     first.put(1, b"one")?;
     assert_in_use(folder.path());
     drop(first);
@@ -117,7 +117,7 @@ fn the_lock_is_taken_before_anything_in_the_folder_is_read_or_removed() -> Resul
         bucket_capacity: 2,
         ..Options::default()
     };
-    let mut first = Store::open_with(folder.path(), options)?;
+    let first = Store::open_with(folder.path(), options)?;
     // A bucket file the list does not name, and a log with records.
     for key in [1u64, 2, 3] {
         first.put(key, b"value")?;
@@ -166,13 +166,13 @@ fn the_lock_file_holds_no_data_and_is_never_removed() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
     let path = folder.path().join("store");
 
-    let mut store = Store::open(&path)?;
+    let store = Store::open(&path)?;
     assert_eq!(lock_len(&path), 0);
     store.put(1, b"one")?;
     store.close()?;
     assert_eq!(lock_len(&path), 0);
 
-    let mut store = Store::open(&path)?;
+    let store = Store::open(&path)?;
     store.put(2, b"two")?;
     drop(store);
     assert_eq!(lock_len(&path), 0);
@@ -189,8 +189,8 @@ fn the_lock_file_holds_no_data_and_is_never_removed() -> Result<(), Error> {
 #[test]
 fn two_folders_are_two_locks() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut one = Store::open(folder.path().join("one"))?;
-    let mut two = Store::open(folder.path().join("two"))?;
+    let one = Store::open(folder.path().join("one"))?;
+    let two = Store::open(folder.path().join("two"))?;
     one.put(1, b"in one")?;
     two.put(1, b"in two")?;
     assert_eq!(one.get(1)?, Some(b"in one".to_vec()));
@@ -211,7 +211,7 @@ fn the_other_program() {
     else {
         return;
     };
-    let mut store = Store::open(folder).expect("open the store in the other program");
+    let store = Store::open(folder).expect("open the store in the other program");
     store.put(7, b"from the other program").expect("put");
     fs::write(ready, b"ready").expect("say that the store is open");
     // Longer than the test waits, and not for ever: a test that failed must

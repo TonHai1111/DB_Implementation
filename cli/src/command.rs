@@ -19,13 +19,13 @@ pub(crate) type Outcome = (String, u8);
 pub(crate) fn execute(command: &Command) -> Result<Outcome, String> {
     match command {
         Command::Put { folder, key, value } => {
-            let mut store = Store::open(folder).map_err(|error| failed(folder, error))?;
+            let store = Store::open(folder).map_err(|error| failed(folder, error))?;
             let put = store.put(*key, value);
             finish(folder, store, put)?;
             Ok((String::new(), 0))
         }
         Command::Delete { folder, key } => {
-            let mut store = Store::open(folder).map_err(|error| failed(folder, error))?;
+            let store = Store::open(folder).map_err(|error| failed(folder, error))?;
             let deleted = store.delete(*key);
             finish(folder, store, deleted)?;
             Ok((String::new(), 0))
@@ -306,7 +306,7 @@ mod tests {
     #[test]
     fn stats_counts_the_entries_that_wait_in_memory_after_a_store_was_dropped() {
         let folder = folder();
-        let mut store = Store::open(folder.path()).expect("open the store");
+        let store = Store::open(folder.path()).expect("open the store");
         store.put(1, b"one").expect("put");
         store.put(2, b"two").expect("put");
         drop(store);
@@ -338,7 +338,7 @@ mod tests {
             max_open_buckets: 1,
             ..Options::default()
         };
-        let mut store = Store::open_with(folder.path(), options).expect("open the store");
+        let store = Store::open_with(folder.path(), options).expect("open the store");
         for key in [10, 20, 30, 40, 50, 60, 70, 80] {
             store.put(key, b"value").expect("put");
         }

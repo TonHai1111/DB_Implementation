@@ -40,7 +40,7 @@ fn ten_thousand_keys_are_flushed_to_bucket_files_and_all_come_back() {
         max_open_buckets: 1,
         ..Options::default()
     };
-    let mut store = Store::open_with(&path, options).expect("open the store");
+    let store = Store::open_with(&path, options).expect("open the store");
 
     let keys: Vec<u64> = (0..KEYS).map(key_at).collect();
     let different: HashSet<u64> = keys.iter().copied().collect();

@@ -46,7 +46,7 @@ fn pairs(entries: &[(u64, &str)]) -> Vec<(u64, String)> {
 #[test]
 fn a_deleted_key_is_gone_wherever_its_entries_are_and_a_put_brings_it_back() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), one_open_bucket(3))?;
+    let store = Store::open_with(folder.path(), one_open_bucket(3))?;
 
     // The put and the delete are both in the open bucket.
     store.put(1, b"one")?;
@@ -105,7 +105,7 @@ fn a_deleted_key_is_gone_wherever_its_entries_are_and_a_put_brings_it_back() -> 
 #[test]
 fn deleting_a_key_never_put_or_deleting_it_twice_is_not_an_error() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), one_open_bucket(2))?;
+    let store = Store::open_with(folder.path(), one_open_bucket(2))?;
 
     // Never put, in an empty store.
     store.delete(7)?;
@@ -141,7 +141,7 @@ fn deleting_a_key_never_put_or_deleting_it_twice_is_not_an_error() -> Result<(),
 #[test]
 fn deletes_hold_after_close_and_open() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), one_open_bucket(4))?;
+    let store = Store::open_with(folder.path(), one_open_bucket(4))?;
     for key in 1..=6u64 {
         store.put(key, format!("value {key}").as_bytes())?;
     }
@@ -163,7 +163,7 @@ fn deletes_hold_after_close_and_open() -> Result<(), Error> {
     );
     store.close()?;
 
-    let mut store = Store::open_with(folder.path(), one_open_bucket(4))?;
+    let store = Store::open_with(folder.path(), one_open_bucket(4))?;
     assert_eq!(scan_all(&store)?, before);
     assert_eq!(get(&store, 1)?, None);
     assert_eq!(get(&store, 5)?, None);
@@ -201,7 +201,7 @@ fn deletes_work_with_several_open_buckets() -> Result<(), Error> {
         max_open_buckets: 4,
         ..Options::default()
     };
-    let mut store = Store::open_with(folder.path(), options)?;
+    let store = Store::open_with(folder.path(), options)?;
     for key in 0..40u64 {
         store.put(key * 10, format!("value {key}").as_bytes())?;
     }

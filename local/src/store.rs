@@ -16,6 +16,16 @@
 //! and the bucket files the index names for the key, and a scan reads the
 //! open buckets and the bucket files the index names for the range.
 //!
+//! # Several threads
+//!
+//! One store can be shared between threads. Writes take turns behind one
+//! lock, the writer lock, which a put or a delete holds from start to end.
+//! What reads need is behind a second lock, the lock of the state: the open
+//! buckets, the index and the list of the bucket files. A read holds it
+//! only while it copies from memory, and a write only while it changes the
+//! memory, so neither waits for the other's work on files. The section on
+//! threads at [`Store`] says what a caller can rely on.
+//!
 //! # The log and the save points
 //!
 //! The folder holds one more file, the log, written with the log of
@@ -89,6 +99,7 @@ use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use pli_engine::{
     read_bucket_file, read_log, write_bucket_file, Bucket, BucketId, Interval, IntervalIndex,
@@ -211,11 +222,130 @@ struct OpenBucket {
 /// each is written under a temporary name and renamed when it is complete.
 /// The log is added to at its end, and a record that a crash cut short is
 /// found by its checksum and left out. It was never confirmed.
+///
+/// # Threads
+///
+/// One store can be used by several threads at the same time. `Store` is
+/// `Send` and `Sync`, and [`Store::put`], [`Store::delete`], [`Store::get`],
+/// [`Store::scan`], [`Store::counts`] and [`Store::stats`] all take
+/// `&self`: share the store by reference, with `std::thread::scope`, or put
+/// it into an `Arc`. Only the standard library is used for this.
+/// [`Store::close`] takes the store itself, so it can only be called when
+/// no other thread uses the store any more.
+///
+/// **Reads while another thread writes.** Any number of threads may call
+/// `get`, `scan` and `counts` while others call `put` and `delete`.
+///
+/// **Writes are applied one at a time.** A put or a delete is applied as a
+/// whole, with its record in the log, before the next one starts. When
+/// several threads write, they take turns: each write gets its own sequence
+/// number, and the order is the same in the log and in memory. Nothing
+/// more is promised about several writers yet: a thread that writes waits
+/// for the whole write of the thread before it, and for a save point that
+/// write makes.
+///
+/// **A read sees one moment.** A `get` or a `scan` returns what the store
+/// held at one moment between the start of the call and its return. It
+/// never sees half of a write. A scan never mixes two moments: with the
+/// writes `1, 2, 3, ...` in the order they were applied, a scan returns
+/// exactly what the first `m` writes give, for some `m`, in its range. A
+/// write that had returned before the read started is always in it. A
+/// thread that reads twice never sees an older store the second time.
+///
+/// **A reader does not hold up the writer while it reads bucket files.**
+/// A read keeps the store's lock only for as long as it takes to copy what
+/// it needs from memory: the entries of its key or its range in the open
+/// buckets, and the names of the bucket files the index gives for it. Then
+/// it lets the lock go and reads those files. That is safe, because a
+/// bucket file is complete before the index names it and is never changed
+/// or removed while the store is open. Readers do not hold up each other
+/// either.
+///
+/// **A writer does not hold up the readers while it writes to disk.** The
+/// record is added to the log, and forced to disk with
+/// [`Options::sync_writes`], before the store's memory is touched. A full
+/// bucket is written to its file while it is still in memory. The memory is
+/// locked against readers only for the moments in which an entry is added,
+/// a written bucket is replaced by its file in the index, and a range is
+/// split.
+///
+/// **Flushes, splits and save points happen while readers are at work.**
+/// A full bucket leaves the memory and enters the index in one step, so a
+/// reader finds each entry in the open bucket or in the file. The split of
+/// a range only changes which empty bucket takes a key. A save point writes
+/// the open buckets in the same way, one after the other, and a reader that
+/// meets it between two of them still sees every entry.
+///
+/// [`Store::stats`] is the exception among the reads: it waits for a write
+/// in progress, so that its numbers belong together.
+///
+/// If a thread panics inside a put or a delete, the write may be half
+/// applied. Every later put, delete, `stats` and `close` on the store then
+/// panics too, and so does a read when the panic came while the memory was
+/// being changed. Drop the store and open it again to go on.
 #[derive(Debug)]
 pub struct Store {
     folder: PathBuf,
     bucket_capacity: usize,
     max_open_buckets: usize,
+    /// The size of the log, in bytes, past which the store makes a save
+    /// point.
+    max_log_bytes: u64,
+    /// Whether a put or a delete forces the log to disk before it returns.
+    sync_writes: bool,
+    /// What only a write uses, the log first of all. A put, a delete and a
+    /// save point hold this lock from start to end, so writes take turns.
+    /// It is taken before the lock on `state`, never after it.
+    writer: Mutex<Writer>,
+    /// What a read copies from. A read holds this lock only while it
+    /// copies, and a write only while it changes the memory: neither holds
+    /// it across a write to a file, and a read does not hold it while it
+    /// reads one.
+    state: RwLock<State>,
+    /// The times the log was forced to disk for a put or a delete.
+    log_forced_to_disk: AtomicU64,
+    /// The bucket files `get` has read since the store was opened.
+    files_read_by_get: AtomicU64,
+    /// The bucket files `scan` has read since the store was opened.
+    files_read_by_scan: AtomicU64,
+    /// The lock this store holds on its folder. It is released when the
+    /// store is dropped. It is the last field, so it is dropped last.
+    _lock: FolderLock,
+}
+
+/// The part of a store that only a write uses. It is behind the store's
+/// writer lock.
+#[derive(Debug)]
+struct Writer {
+    /// The log. Every put and delete is added to it before it changes the
+    /// store in memory.
+    log: LogWriter,
+    /// The number of bucket files the store had at its last save point, or
+    /// when it was opened. The files in `State::buckets` after them were
+    /// written since then, and the next save point forces those to disk.
+    buckets_at_save_point: usize,
+    /// Whether a forcing of the log for a write failed since the last save
+    /// point. The log on disk may then have a hole, so no later write is
+    /// taken until a save point has made the folder complete without it.
+    log_not_forced: bool,
+    /// Makes the next write to the log fail, like a disk that is full.
+    #[cfg(test)]
+    fail_next_log_write: bool,
+    /// Makes the next forcing of the log for a write fail.
+    #[cfg(test)]
+    fail_next_log_sync: bool,
+}
+
+/// The part of a store that reads copy from. It is behind the store's
+/// state lock, and it only changes while the writer lock is held too.
+///
+/// At every moment the lock is free, the open buckets and the bucket files
+/// in the index together hold exactly the writes up to `last_sequence`,
+/// each entry once or, for a moment after a bucket is written, in the file
+/// and not yet in the index. A bucket file is complete on disk before the
+/// index names it, and it is never changed or removed after that.
+#[derive(Debug)]
+struct State {
     /// The buckets in memory that new entries go into, in ascending order of
     /// the ranges they own. The ranges do not overlap and together cover
     /// every key, so there is always at least one open bucket.
@@ -227,43 +357,27 @@ pub struct Store {
     /// Every bucket file with its key range, in ascending order of id. This
     /// is what the store list is written from.
     buckets: Vec<(BucketId, Interval)>,
-    /// The number of bucket files the store had at its last save point, or
-    /// when it was opened. The files in `buckets` after them were written
-    /// since then, and the next save point forces those to disk.
-    buckets_at_save_point: usize,
     /// The sequence number of the last entry, a put or a delete. The first
     /// entry gets 1.
     last_sequence: u64,
-    /// The log. Every put and delete is added to it before it changes the
-    /// store in memory.
-    log: LogWriter,
-    /// The size of the log, in bytes, past which the store makes a save
-    /// point.
-    max_log_bytes: u64,
     /// The records of the log that `open` applied.
     log_records_applied: u64,
-    /// Whether a put or a delete forces the log to disk before it returns.
-    sync_writes: bool,
-    /// The times the log was forced to disk for a put or a delete.
-    log_forced_to_disk: u64,
-    /// Whether a forcing of the log for a write failed since the last save
-    /// point. The log on disk may then have a hole, so no later write is
-    /// taken until a save point has made the folder complete without it.
-    log_not_forced: bool,
-    /// Makes the next write to the log fail, like a disk that is full.
-    #[cfg(test)]
-    fail_next_log_write: bool,
-    /// Makes the next forcing of the log for a write fail.
-    #[cfg(test)]
-    fail_next_log_sync: bool,
-    /// The bucket files `get` has read since the store was opened.
-    files_read_by_get: AtomicU64,
-    /// The bucket files `scan` has read since the store was opened.
-    files_read_by_scan: AtomicU64,
-    /// The lock this store holds on its folder. It is released when the
-    /// store is dropped. It is the last field, so it is dropped last.
-    _lock: FolderLock,
 }
+
+/// What a `get` or a `scan` copied from the store's memory at one moment:
+/// all it needs to give its answer for that moment without the lock.
+struct Snapshot {
+    /// For every key of the range with an entry in an open bucket, the
+    /// value of its newest entry there, `None` for a delete, and the
+    /// sequence number of that entry.
+    newest: Newest,
+    /// The bucket files the index named for the range.
+    files: Vec<BucketId>,
+}
+
+/// For a key, the value of its newest entry so far, `None` for a delete,
+/// and the sequence number of that entry. The map keeps the keys sorted.
+type Newest = BTreeMap<u64, (Option<Vec<u8>>, u64)>;
 
 /// The lock on a store's folder: the file `lock` of the folder, open, with
 /// an exclusive lock of the operating system on it. Dropping it releases
@@ -428,10 +542,16 @@ impl Store {
         }
         let log_held_records = logged.as_ref().is_some_and(|records| !records.is_empty());
         let first_sequence = list.next_sequence;
-        let mut store = Store {
-            folder: folder.to_path_buf(),
-            bucket_capacity: options.bucket_capacity,
-            max_open_buckets: options.max_open_buckets,
+        let writer = Writer {
+            log,
+            buckets_at_save_point: list.buckets.len(),
+            log_not_forced: false,
+            #[cfg(test)]
+            fail_next_log_write: false,
+            #[cfg(test)]
+            fail_next_log_sync: false,
+        };
+        let state = State {
             open: list
                 .open_ranges
                 .into_iter()
@@ -442,19 +562,19 @@ impl Store {
                 .collect(),
             next_bucket_id: list.next_bucket_id,
             index,
-            buckets_at_save_point: list.buckets.len(),
             buckets: list.buckets,
             last_sequence: first_sequence - 1,
-            log,
-            max_log_bytes: options.max_log_bytes,
             log_records_applied: 0,
+        };
+        let store = Store {
+            folder: folder.to_path_buf(),
+            bucket_capacity: options.bucket_capacity,
+            max_open_buckets: options.max_open_buckets,
+            max_log_bytes: options.max_log_bytes,
             sync_writes: options.sync_writes,
-            log_forced_to_disk: 0,
-            log_not_forced: false,
-            #[cfg(test)]
-            fail_next_log_write: false,
-            #[cfg(test)]
-            fail_next_log_sync: false,
+            writer: Mutex::new(writer),
+            state: RwLock::new(state),
+            log_forced_to_disk: AtomicU64::new(0),
             files_read_by_get: AtomicU64::new(0),
             files_read_by_scan: AtomicU64::new(0),
             _lock: lock,
@@ -473,14 +593,14 @@ impl Store {
             // list and starting the log again.
             if sequence >= first_sequence {
                 store.apply(key, sequence, value)?;
-                store.log_records_applied += 1;
+                store.state_mut().log_records_applied += 1;
             }
         }
         if store.sync_writes && log_held_records {
             // The records of the earlier store may not be on disk, and
             // forcing the log now does not say that they are. After the
             // save point nothing depends on them.
-            store.save_point()?;
+            store.save_point(&mut store.writer())?;
         }
         Ok(store)
     }
@@ -525,7 +645,7 @@ impl Store {
     /// An old value is not removed. It stays where it is, in an open bucket
     /// or in its bucket file on disk, until buckets are merged in a later
     /// milestone. It is never returned.
-    pub fn put(&mut self, key: u64, value: &[u8]) -> Result<(), Error> {
+    pub fn put(&self, key: u64, value: &[u8]) -> Result<(), Error> {
         self.add(key, Some(value))
     }
 
@@ -544,7 +664,7 @@ impl Store {
     /// itself, and the values of the key stay where they are, in an open
     /// bucket or in their bucket files on disk. The space of a deleted key
     /// is not given back until buckets are merged in a later milestone.
-    pub fn delete(&mut self, key: u64) -> Result<(), Error> {
+    pub fn delete(&self, key: u64) -> Result<(), Error> {
         self.add(key, None)
     }
 
@@ -554,18 +674,26 @@ impl Store {
     /// it. With [`Options::sync_writes`] the log is forced to disk before
     /// this returns. Makes a save point when the log has grown past its
     /// limit.
-    fn add(&mut self, key: u64, value: Option<&[u8]>) -> Result<(), Error> {
-        if self.log_not_forced {
+    ///
+    /// It holds the writer lock from start to end, so one write is applied
+    /// at a time.
+    fn add(&self, key: u64, value: Option<&[u8]>) -> Result<(), Error> {
+        let mut writer = self.writer();
+        if writer.log_not_forced {
             return Err(Error::LogNotForced);
         }
         // Only after an earlier write of the full bucket failed. It is done
         // before the record is logged, so that an error here leaves the
         // store unchanged.
-        let at = self.owner(key);
-        if self.open[at].bucket.is_full() {
+        let (at, is_full, sequence) = {
+            let state = self.state();
+            let at = owner(&state.open, key);
+            let is_full = state.open[at].bucket.is_full();
+            (at, is_full, state.last_sequence + 1)
+        };
+        if is_full {
             self.flush_full(at)?;
         }
-        let sequence = self.last_sequence + 1;
         let record = match value {
             Some(value) => LogRecord::Put {
                 key,
@@ -574,43 +702,33 @@ impl Store {
             },
             None => LogRecord::Delete { key, sequence },
         };
-        self.append_to_log(&record)?;
+        append_to_log(&mut writer, &record)?;
         // The record is in the log from here, so the entry goes into the
         // store too, whether the log could be forced to disk or not: the
         // store in memory and the log must say the same.
-        let forced = self.force_log_for_write();
-        self.log_not_forced = forced.is_err();
+        let forced = self.force_log_for_write(&mut writer);
+        writer.log_not_forced = forced.is_err();
         self.apply(key, sequence, value)?;
         forced?;
-        if self.log.file_len() > self.max_log_bytes {
-            self.save_point()?;
+        if writer.log.file_len() > self.max_log_bytes {
+            self.save_point(&mut writer)?;
         }
-        Ok(())
-    }
-
-    /// Adds one record to the log, with one write to the file.
-    fn append_to_log(&mut self, record: &LogRecord) -> Result<(), Error> {
-        #[cfg(test)]
-        if mem::take(&mut self.fail_next_log_write) {
-            return Err(io::Error::other("the test made the write to the log fail").into());
-        }
-        self.log.append(std::slice::from_ref(record))?;
         Ok(())
     }
 
     /// Forces the log to disk for a put or a delete, and counts it, when
     /// the store was opened with [`Options::sync_writes`]. Does nothing
     /// without it.
-    fn force_log_for_write(&mut self) -> Result<(), Error> {
+    fn force_log_for_write(&self, writer: &mut Writer) -> Result<(), Error> {
         if !self.sync_writes {
             return Ok(());
         }
         #[cfg(test)]
-        if mem::take(&mut self.fail_next_log_sync) {
+        if mem::take(&mut writer.fail_next_log_sync) {
             return Err(io::Error::other("the test made the forcing of the log fail").into());
         }
-        self.log.sync()?;
-        self.log_forced_to_disk += 1;
+        writer.log.sync()?;
+        self.log_forced_to_disk.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -619,16 +737,26 @@ impl Store {
     /// `None`. Writes the bucket to disk when that fills it. Nothing is
     /// added to the log: the record is there already, from [`Store::add`]
     /// or from before the store was opened.
-    fn apply(&mut self, key: u64, sequence: u64, value: Option<&[u8]>) -> Result<(), Error> {
-        let at = self.owner(key);
-        let bucket = &mut self.open[at].bucket;
-        match value {
-            Some(value) => bucket.insert(key, sequence, value),
-            None => bucket.delete(key, sequence),
-        }
-        .expect("the open bucket has room");
-        self.last_sequence = sequence;
-        if self.open[at].bucket.is_full() {
+    ///
+    /// Only for the thread that holds the writer lock, or for `open`,
+    /// which has the store to itself. The same holds for
+    /// [`Store::flush_full`] and [`Store::write`].
+    fn apply(&self, key: u64, sequence: u64, value: Option<&[u8]>) -> Result<(), Error> {
+        let (at, is_full) = {
+            // One change under the lock: a reader sees the store before
+            // this write or after it.
+            let mut state = self.state_mut();
+            let at = owner(&state.open, key);
+            let bucket = &mut state.open[at].bucket;
+            match value {
+                Some(value) => bucket.insert(key, sequence, value),
+                None => bucket.delete(key, sequence),
+            }
+            .expect("the open bucket has room");
+            state.last_sequence = sequence;
+            (at, state.open[at].bucket.is_full())
+        };
+        if is_full {
             self.flush_full(at)?;
         }
         Ok(())
@@ -640,27 +768,16 @@ impl Store {
     /// It looks in the open bucket that owns the key and in the bucket files
     /// the index names for the key, and takes the entry with the highest
     /// sequence number: the value of a put, or `None` for a delete.
+    ///
+    /// The answer is what the store held at one moment between the start
+    /// of the call and its return. The lock of the store is held only while
+    /// the entry of the open bucket and the names of the bucket files are
+    /// copied, and not while the files are read.
     pub fn get(&self, key: u64) -> Result<Option<Vec<u8>>, Error> {
-        // The value of the newest entry so far, `None` for a delete, and
-        // its sequence number.
-        let mut newest: Option<(Option<Vec<u8>>, u64)> = None;
-        let mut take = |bucket: &Bucket| {
-            if let Some(entry) = bucket.get(key) {
-                if newest
-                    .as_ref()
-                    .is_none_or(|&(_, held)| entry.sequence() > held)
-                {
-                    newest = Some((entry.value().map(<[u8]>::to_vec), entry.sequence()));
-                }
-            }
-        };
-        take(&self.open[self.owner(key)].bucket);
         let point = Interval::new(key, key).expect("a key is not above itself");
-        for id in self.index.search(&point) {
-            self.files_read_by_get.fetch_add(1, Ordering::Relaxed);
-            take(&read_bucket_file(self.bucket_path(id))?);
-        }
-        Ok(newest.and_then(|(value, _)| value))
+        let snapshot = self.snapshot(&point);
+        let mut newest = self.read_files(snapshot, &point, &self.files_read_by_get)?;
+        Ok(newest.remove(&key).and_then(|(value, _)| value))
     }
 
     /// Returns the entries whose keys are in `range`, as pairs of key and
@@ -670,25 +787,59 @@ impl Store {
     ///
     /// It reads the open buckets whose ranges reach into the range and the
     /// bucket files the index names for the range, and no other file.
+    ///
+    /// The list is what the store held at one moment between the start of
+    /// the call and its return: every write before that moment is in it,
+    /// and no write after it. The lock of the store is held only while the
+    /// entries of the open buckets and the names of the bucket files are
+    /// copied, and not while the files are read.
     pub fn scan(&self, range: Interval) -> Result<Vec<(u64, Vec<u8>)>, Error> {
-        // For every key in the range, the value of its newest entry so far,
-        // `None` for a delete, and the sequence number of that entry. The
-        // map keeps the keys sorted.
-        let mut newest: BTreeMap<u64, (Option<Vec<u8>>, u64)> = BTreeMap::new();
-        for open in &self.open {
-            if open.range.overlaps(&range) {
-                collect_newest(&mut newest, &open.bucket, &range);
-            }
-        }
-        for id in self.index.search(&range) {
-            self.files_read_by_scan.fetch_add(1, Ordering::Relaxed);
-            let bucket = read_bucket_file(self.bucket_path(id))?;
-            collect_newest(&mut newest, &bucket, &range);
-        }
+        let snapshot = self.snapshot(&range);
+        let newest = self.read_files(snapshot, &range, &self.files_read_by_scan)?;
         Ok(newest
             .into_iter()
             .filter_map(|(key, (value, _))| Some((key, value?)))
             .collect())
+    }
+
+    /// Copies from memory, under the lock of the state, what a read of
+    /// `range` needs: the entries of the range in the open buckets, and the
+    /// bucket files the index names for the range. The lock is free again
+    /// when this returns.
+    ///
+    /// The copy and those files together are the store at this moment. The
+    /// files are complete on disk and never change, so they can be read
+    /// later, whatever is written in between.
+    fn snapshot(&self, range: &Interval) -> Snapshot {
+        let state = self.state();
+        let mut newest = Newest::new();
+        for open in &state.open {
+            if open.range.overlaps(range) {
+                collect_newest(&mut newest, &open.bucket, range);
+            }
+        }
+        Snapshot {
+            newest,
+            files: state.index.search(range),
+        }
+    }
+
+    /// Reads the bucket files of a snapshot, without any lock, and adds
+    /// their entries in `range` to the ones the snapshot copied. Every file
+    /// read is counted in `files_read`.
+    fn read_files(
+        &self,
+        snapshot: Snapshot,
+        range: &Interval,
+        files_read: &AtomicU64,
+    ) -> Result<Newest, Error> {
+        let mut newest = snapshot.newest;
+        for id in snapshot.files {
+            files_read.fetch_add(1, Ordering::Relaxed);
+            let bucket = read_bucket_file(self.bucket_path(id))?;
+            collect_newest(&mut newest, &bucket, range);
+        }
+        Ok(newest)
     }
 
     /// Closes the store with a save point.
@@ -723,9 +874,9 @@ impl Store {
     /// `close` releases the lock on the folder, also when it returns an
     /// error: the store is gone then, and the folder can be opened again.
     /// The file `lock` stays in the folder.
-    pub fn close(mut self) -> Result<(), Error> {
+    pub fn close(self) -> Result<(), Error> {
         // The store is dropped when this returns, and the lock with it.
-        self.save_point()
+        self.save_point(&mut self.writer())
     }
 
     /// Makes the folder complete without the log: writes every open bucket
@@ -737,34 +888,43 @@ impl Store {
     /// The log is cut last. A store that stops before that has the new list
     /// and the old log, whose records are all below the list's next
     /// sequence number, and `open` leaves them out.
-    fn save_point(&mut self) -> Result<(), Error> {
-        for at in 0..self.open.len() {
+    ///
+    /// The caller holds the writer lock: `writer` is what it guards. So no
+    /// put and no delete is applied while the save point is made. Reads go
+    /// on: the lock of the state is held only for the moments in which an
+    /// open bucket is replaced by its file.
+    fn save_point(&self, writer: &mut Writer) -> Result<(), Error> {
+        let open_buckets = self.state().open.len();
+        for at in 0..open_buckets {
             self.write(at)?;
         }
-        for path in self.written_since_save_point() {
+        for path in self.written_since_save_point(writer) {
             // Opened for writing: Windows forces a file to disk only then.
             OpenOptions::new().write(true).open(path)?.sync_all()?;
         }
-        let list = StoreList {
-            open_ranges: self.open.iter().map(|open| open.range).collect(),
-            next_bucket_id: self.next_bucket_id,
-            next_sequence: self.last_sequence + 1,
-            buckets: self.buckets.clone(),
+        let list = {
+            let state = self.state();
+            StoreList {
+                open_ranges: state.open.iter().map(|open| open.range).collect(),
+                next_bucket_id: state.next_bucket_id,
+                next_sequence: state.last_sequence + 1,
+                buckets: state.buckets.clone(),
+            }
         };
         write_store_list(&self.folder, &list)?;
         sync_folder(&self.folder)?;
-        self.buckets_at_save_point = self.buckets.len();
-        self.log.clear()?;
+        writer.buckets_at_save_point = list.buckets.len();
+        writer.log.clear()?;
         // Everything is in bucket files that were forced to disk, and the
         // log is empty: a forcing that failed before has lost nothing.
-        self.log_not_forced = false;
+        writer.log_not_forced = false;
         Ok(())
     }
 
     /// The paths of the bucket files written since the last save point, or
     /// since the store was opened.
-    fn written_since_save_point(&self) -> Vec<PathBuf> {
-        self.buckets[self.buckets_at_save_point..]
+    fn written_since_save_point(&self, writer: &Writer) -> Vec<PathBuf> {
+        self.state().buckets[writer.buckets_at_save_point..]
             .iter()
             .map(|&(id, _)| self.bucket_path(id))
             .collect()
@@ -774,13 +934,21 @@ impl Store {
     /// files read by [`Store::get`] and by [`Store::scan`], the bucket files
     /// on disk, the records of the log that [`Store::open`] applied, and the
     /// times the log was forced to disk for a write.
+    ///
+    /// It does not wait for a write. While other threads read and write,
+    /// each count is right for a moment during the call, but the counts are
+    /// not all taken at the same moment.
     pub fn counts(&self) -> Counts {
+        let (bucket_files, log_records_applied) = {
+            let state = self.state();
+            (state.buckets.len() as u64, state.log_records_applied)
+        };
         Counts {
             files_read_by_get: self.files_read_by_get.load(Ordering::Relaxed),
             files_read_by_scan: self.files_read_by_scan.load(Ordering::Relaxed),
-            bucket_files: self.buckets.len() as u64,
-            log_records_applied: self.log_records_applied,
-            log_forced_to_disk: self.log_forced_to_disk,
+            bucket_files,
+            log_records_applied,
+            log_forced_to_disk: self.log_forced_to_disk.load(Ordering::Relaxed),
         }
     }
 
@@ -788,7 +956,12 @@ impl Store {
     /// files in its folder, its open buckets, the entries that wait in
     /// memory, the size of its log and the next sequence number. Reading
     /// the sizes of the files in the folder can fail.
+    ///
+    /// It waits for a put, a delete or a save point of another thread to
+    /// end, and no write is applied while it runs, so the numbers belong
+    /// together.
     pub fn stats(&self) -> Result<Stats, Error> {
+        let writer = self.writer();
         let mut bytes_on_disk = 0;
         for entry in fs::read_dir(&self.folder)? {
             // The size is asked of the file itself. On Windows the size a
@@ -799,22 +972,34 @@ impl Store {
                 bytes_on_disk += metadata.len();
             }
         }
-        let entries_in_memory: usize = self.open.iter().map(|open| open.bucket.len()).sum();
+        let state = self.state();
+        let entries_in_memory: usize = state.open.iter().map(|open| open.bucket.len()).sum();
         Ok(Stats {
-            bucket_files: self.buckets.len() as u64,
+            bucket_files: state.buckets.len() as u64,
             bytes_on_disk,
-            open_buckets: self.open.len() as u64,
+            open_buckets: state.open.len() as u64,
             entries_in_memory: entries_in_memory as u64,
-            log_bytes: self.log.file_len(),
-            next_sequence: self.last_sequence + 1,
+            log_bytes: writer.log.file_len(),
+            next_sequence: state.last_sequence + 1,
         })
     }
 
-    /// The position in `open` of the open bucket that owns `key`.
-    fn owner(&self, key: u64) -> usize {
-        // The ranges are in ascending order and the first starts at 0, so
-        // the owner is the last bucket whose range starts at or below the key.
-        self.open.partition_point(|open| open.range.low() <= key) - 1
+    /// Takes the writer lock. A thread that panicked while it held the
+    /// lock may have left a write half applied, so this panics then too.
+    fn writer(&self) -> MutexGuard<'_, Writer> {
+        self.writer.lock().expect(LOCK_POISONED)
+    }
+
+    /// Takes the lock of the state for reading. Any number of threads hold
+    /// it at once.
+    fn state(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().expect(LOCK_POISONED)
+    }
+
+    /// Takes the lock of the state for changing it. Only the thread that
+    /// holds the writer lock does this, and `open`.
+    fn state_mut(&self) -> RwLockWriteGuard<'_, State> {
+        self.state.write().expect(LOCK_POISONED)
     }
 
     /// Writes the full open bucket at `at` to its file. Then, when the store
@@ -822,22 +1007,23 @@ impl Store {
     /// not all equal, splits the range the bucket owned in two, and two
     /// empty open buckets take the halves. Otherwise the bucket starts empty
     /// again with the same range.
-    fn flush_full(&mut self, at: usize) -> Result<(), Error> {
+    fn flush_full(&self, at: usize) -> Result<(), Error> {
         let Some(written) = self.write(at)? else {
             return Ok(());
         };
-        if self.open.len() >= self.max_open_buckets {
+        let mut state = self.state_mut();
+        if state.open.len() >= self.max_open_buckets {
             return Ok(());
         }
-        let Some((lower, upper)) = split(self.open[at].range, &written) else {
+        let Some((lower, upper)) = split(state.open[at].range, &written) else {
             return Ok(());
         };
-        self.open[at].range = lower;
+        state.open[at].range = lower;
         let upper = OpenBucket {
             range: upper,
             bucket: Bucket::new(self.bucket_capacity),
         };
-        self.open.insert(at + 1, upper);
+        state.open.insert(at + 1, upper);
         Ok(())
     }
 
@@ -845,20 +1031,32 @@ impl Store {
     /// keys it holds to the index and puts a new empty bucket in its place,
     /// with the same owned range. Returns the bucket that was written, or
     /// `None` when the bucket held no entry and nothing was done.
-    fn write(&mut self, at: usize) -> Result<Option<Bucket>, Error> {
-        let Some(interval) = self.open[at].bucket.interval() else {
-            return Ok(None);
+    ///
+    /// The file is written while the bucket is still open, and readers are
+    /// not held up by that: the lock of the state is only shared then. When
+    /// the file is complete, the bucket leaves the memory and its file
+    /// enters the index in one step under the lock, so a reader finds every
+    /// entry in exactly one of the two.
+    fn write(&self, at: usize) -> Result<Option<Bucket>, Error> {
+        let (id, interval) = {
+            // Only the thread with the writer lock changes the state, and
+            // that is this thread: the bucket is the same after this block.
+            let state = self.state();
+            let Some(interval) = state.open[at].bucket.interval() else {
+                return Ok(None);
+            };
+            let id = BucketId(state.next_bucket_id);
+            // No file is there under this id: `open` removed the bucket
+            // files that the list did not name.
+            write_bucket_file(self.bucket_path(id), &state.open[at].bucket)?;
+            (id, interval)
         };
-        let id = BucketId(self.next_bucket_id);
-        let path = self.bucket_path(id);
-        // No file is there under this id: `open` removed the bucket files
-        // that the list did not name.
-        write_bucket_file(path, &self.open[at].bucket)?;
-        self.index.insert(interval, id);
-        self.buckets.push((id, interval));
+        let mut state = self.state_mut();
+        state.index.insert(interval, id);
+        state.buckets.push((id, interval));
         let empty = Bucket::new(self.bucket_capacity);
-        let written = mem::replace(&mut self.open[at].bucket, empty);
-        self.next_bucket_id += 1;
+        let written = mem::replace(&mut state.open[at].bucket, empty);
+        state.next_bucket_id += 1;
         Ok(Some(written))
     }
 
@@ -866,6 +1064,28 @@ impl Store {
     fn bucket_path(&self, id: BucketId) -> PathBuf {
         self.folder.join(bucket_file_name(id))
     }
+}
+
+/// What a panic says when a thread panicked while it held a lock of the
+/// store.
+const LOCK_POISONED: &str = "a thread panicked while it changed the store";
+
+/// The position in `open`, the open buckets of a store, of the one that
+/// owns `key`.
+fn owner(open: &[OpenBucket], key: u64) -> usize {
+    // The ranges are in ascending order and the first starts at 0, so
+    // the owner is the last bucket whose range starts at or below the key.
+    open.partition_point(|open| open.range.low() <= key) - 1
+}
+
+/// Adds one record to the log, with one write to the file.
+fn append_to_log(writer: &mut Writer, record: &LogRecord) -> Result<(), Error> {
+    #[cfg(test)]
+    if mem::take(&mut writer.fail_next_log_write) {
+        return Err(io::Error::other("the test made the write to the log fail").into());
+    }
+    writer.log.append(std::slice::from_ref(record))?;
+    Ok(())
 }
 
 /// The range of an open bucket that owns every key.
@@ -1041,11 +1261,7 @@ fn folder_above(path: &Path) -> &Path {
 /// Adds the entries of `bucket` whose keys are in `range` to `newest`, a
 /// delete with `None` as its value. An entry replaces the one held for its
 /// key only when its sequence number is higher.
-fn collect_newest(
-    newest: &mut BTreeMap<u64, (Option<Vec<u8>>, u64)>,
-    bucket: &Bucket,
-    range: &Interval,
-) {
+fn collect_newest(newest: &mut Newest, bucket: &Bucket, range: &Interval) {
     for entry in bucket.entries() {
         if !range.contains(entry.key()) {
             continue;
@@ -1123,7 +1339,7 @@ mod tests {
     #[test]
     fn get_returns_the_value_that_was_put() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(5, b"five").expect("put");
         store.put(6, b"six").expect("put");
         assert_eq!(store.get(5).expect("get"), Some(b"five".to_vec()));
@@ -1133,7 +1349,7 @@ mod tests {
     #[test]
     fn get_returns_none_for_a_key_that_was_never_put() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         assert_eq!(store.get(5).expect("get"), None);
         store.put(5, b"five").expect("put");
         assert_eq!(store.get(4).expect("get"), None);
@@ -1142,7 +1358,7 @@ mod tests {
     #[test]
     fn put_replaces_an_earlier_value_of_the_same_key() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(5, b"old").expect("put");
         store.put(5, b"new and longer").expect("put");
         assert_eq!(store.get(5).expect("get"), Some(b"new and longer".to_vec()));
@@ -1151,7 +1367,7 @@ mod tests {
     #[test]
     fn an_empty_value_is_a_value() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(5, b"").expect("put");
         assert_eq!(store.get(5).expect("get"), Some(Vec::new()));
     }
@@ -1159,7 +1375,7 @@ mod tests {
     #[test]
     fn the_lowest_and_the_highest_key_are_stored() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(0, b"lowest").expect("put");
         store.put(u64::MAX, b"highest").expect("put");
         assert_eq!(store.get(0).expect("get"), Some(b"lowest".to_vec()));
@@ -1186,7 +1402,7 @@ mod tests {
     #[test]
     fn no_bucket_file_is_written_while_the_bucket_is_not_full_and_the_store_is_open() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(5, b"five").expect("put");
         assert_eq!(files(&folder), [] as [&str; 0]);
     }
@@ -1194,7 +1410,7 @@ mod tests {
     #[test]
     fn close_writes_the_open_bucket_as_a_bucket_file_and_then_the_list() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         for key in [40u64, 10, 30] {
             store.put(key, b"value").expect("put");
         }
@@ -1233,7 +1449,7 @@ mod tests {
         assert_eq!(list, Some(expected));
 
         let full = folder();
-        let mut store = open_with_capacity(&full, 2);
+        let store = open_with_capacity(&full, 2);
         store.put(1, b"one").expect("put");
         store.put(2, b"two").expect("put");
         store.close().expect("close");
@@ -1243,7 +1459,7 @@ mod tests {
     #[test]
     fn a_store_closed_and_opened_again_has_its_data() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(5, b"five").expect("put");
         store.close().expect("close");
         let store = open(&folder);
@@ -1254,7 +1470,7 @@ mod tests {
     /// A closed store with a capacity of 2 and the keys 10, 30 and 20: the
     /// files `bucket-000001`, `bucket-000002` and the list.
     fn closed_store(folder: &tempfile::TempDir) {
-        let mut store = open_with_capacity(folder, 2);
+        let store = open_with_capacity(folder, 2);
         for key in [10u64, 30, 20] {
             store.put(key, format!("v{key}").as_bytes()).expect("put");
         }
@@ -1289,17 +1505,17 @@ mod tests {
         let folder = folder();
         closed_store(&folder);
 
-        let mut store = open_with_capacity(&folder, 2);
-        assert!(store.open[0].bucket.is_empty());
-        assert_eq!(store.next_bucket_id, 3);
-        assert_eq!(store.last_sequence, 3);
-        assert_eq!(store.index.len(), 2);
-        assert_eq!(store.index.search(&range(10, 19)), [BucketId(1)]);
+        let store = open_with_capacity(&folder, 2);
+        assert!(store.state().open[0].bucket.is_empty());
+        assert_eq!(store.state().next_bucket_id, 3);
+        assert_eq!(store.state().last_sequence, 3);
+        assert_eq!(store.state().index.len(), 2);
+        assert_eq!(store.state().index.search(&range(10, 19)), [BucketId(1)]);
         assert_eq!(
-            store.index.search(&range(20, 20)),
+            store.state().index.search(&range(20, 20)),
             [BucketId(1), BucketId(2)]
         );
-        assert_eq!(store.index.search(&range(31, u64::MAX)), []);
+        assert_eq!(store.state().index.search(&range(31, u64::MAX)), []);
 
         // The next entries get the next sequence numbers and the next id.
         store.put(10, b"newer").expect("put");
@@ -1310,9 +1526,9 @@ mod tests {
 
         // The second close writes the list of all three files.
         let store = open(&folder);
-        assert_eq!(store.index.len(), 3);
-        assert_eq!(store.next_bucket_id, 4);
-        assert_eq!(store.last_sequence, 5);
+        assert_eq!(store.state().index.len(), 3);
+        assert_eq!(store.state().next_bucket_id, 4);
+        assert_eq!(store.state().last_sequence, 5);
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
             pairs(&[(10, "newer"), (20, "v20"), (30, "v30"), (50, "v50")])
@@ -1329,9 +1545,9 @@ mod tests {
             fs::write(folder.path().join(name), b"not a bucket file").expect("overwrite");
         }
         let store = open(&folder);
-        assert_eq!(store.index.len(), 2);
-        assert_eq!(store.next_bucket_id, 3);
-        assert_eq!(store.last_sequence, 3);
+        assert_eq!(store.state().index.len(), 2);
+        assert_eq!(store.state().next_bucket_id, 3);
+        assert_eq!(store.state().last_sequence, 3);
         // The files are read only when a key is looked for in them.
         assert!(matches!(store.get(10), Err(Error::BucketFile(_))));
         assert_eq!(store.get(99).expect("get"), None);
@@ -1357,7 +1573,7 @@ mod tests {
         // The code before the log left bucket files and nothing else when a
         // store was dropped.
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 1);
+        let store = open_with_capacity(&folder, 1);
         store.put(7, b"seven").expect("put");
         drop(store);
         remove_log(&folder);
@@ -1446,7 +1662,7 @@ mod tests {
     fn a_store_dropped_without_close_has_what_was_written_since_it_was_opened() {
         let folder = folder();
         closed_store(&folder);
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         store.put(10, b"kept").expect("put");
         store.put(70, b"v70").expect("put");
         store.put(80, b"v80").expect("put");
@@ -1457,7 +1673,7 @@ mod tests {
         let list = read_store_list(folder.path()).expect("read the list");
         assert_eq!(list.expect("a list").next_bucket_id, 3);
 
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         assert_eq!(store.counts().log_records_applied, 3);
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
@@ -1473,9 +1689,9 @@ mod tests {
         // goes on where it stopped: the entry of key 80 is in memory, and
         // the next ids and sequence numbers follow.
         assert_eq!(entries_of(&folder, "bucket-000003"), [(10, 4), (70, 5)]);
-        assert_eq!(store.next_bucket_id, 4);
-        assert_eq!(store.last_sequence, 6);
-        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(store.state().next_bucket_id, 4);
+        assert_eq!(store.state().last_sequence, 6);
+        assert_eq!(store.state().open[0].bucket.len(), 1);
         store.put(40, b"v40").expect("put");
         assert_eq!(entries_of(&folder, "bucket-000004"), [(80, 6), (40, 7)]);
         store.close().expect("close");
@@ -1487,7 +1703,7 @@ mod tests {
     #[test]
     fn a_put_and_a_delete_are_in_the_log_before_they_return() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         assert_eq!(all_files(&folder), [LOCK_FILE_NAME, LOG_FILE_NAME]);
         assert_eq!(logged(&folder), []);
         store.put(5, b"five").expect("put");
@@ -1509,7 +1725,7 @@ mod tests {
         // The bytes of one record: 8 of length and checksum, 17 of kind, key
         // and sequence number, and the value.
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(5, b"five").expect("put");
         let one = log_bytes(&folder);
         assert_eq!(one.len(), EMPTY_LOG_LEN + 8 + 17 + 4);
@@ -1522,19 +1738,19 @@ mod tests {
     #[test]
     fn a_write_that_cannot_be_logged_returns_the_error_and_changes_nothing() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         store.put(1, b"one").expect("put");
         let log_before = log_bytes(&folder);
 
-        store.fail_next_log_write = true;
+        store.writer().fail_next_log_write = true;
         assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
-        store.fail_next_log_write = true;
+        store.writer().fail_next_log_write = true;
         assert!(matches!(store.delete(1), Err(Error::Io(_))));
         // Nothing is in the log, in memory or on disk, and no sequence
         // number was used.
         assert_eq!(log_bytes(&folder), log_before);
-        assert_eq!(store.last_sequence, 1);
-        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(store.state().last_sequence, 1);
+        assert_eq!(store.state().open[0].bucket.len(), 1);
         assert_eq!(files(&folder), [] as [&str; 0]);
         assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
         assert_eq!(store.get(2).expect("get"), None);
@@ -1564,7 +1780,7 @@ mod tests {
     #[test]
     fn without_sync_writes_no_write_forces_the_log_to_disk() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         assert_eq!(store.counts().log_forced_to_disk, 0);
         for key in 0..5 {
             store.put(key, b"value").expect("put");
@@ -1576,7 +1792,7 @@ mod tests {
     #[test]
     fn with_sync_writes_every_put_and_delete_forces_the_log_to_disk_once() {
         let folder = folder();
-        let mut store = open_with_sync_writes(&folder, 2);
+        let store = open_with_sync_writes(&folder, 2);
         assert_eq!(store.counts().log_forced_to_disk, 0);
         store.put(1, b"one").expect("put");
         assert_eq!(store.counts().log_forced_to_disk, 1);
@@ -1597,19 +1813,19 @@ mod tests {
     #[test]
     fn the_count_of_forcings_starts_at_0_when_a_store_is_opened() {
         let folder = folder();
-        let mut store = open_with_sync_writes(&folder, 4);
+        let store = open_with_sync_writes(&folder, 4);
         store.put(1, b"one").expect("put");
         store.put(2, b"two").expect("put");
         drop(store);
         // The two records are applied from the log, which forces nothing.
-        let mut store = open_with_sync_writes(&folder, 4);
+        let store = open_with_sync_writes(&folder, 4);
         assert_eq!(store.counts().log_records_applied, 2);
         assert_eq!(store.counts().log_forced_to_disk, 0);
         store.put(3, b"three").expect("put");
         assert_eq!(store.counts().log_forced_to_disk, 1);
         // The setting is that of the open, not of the folder.
         store.close().expect("close");
-        let mut store = open_with_capacity(&folder, 4);
+        let store = open_with_capacity(&folder, 4);
         store.put(4, b"four").expect("put");
         assert_eq!(store.counts().log_forced_to_disk, 0);
     }
@@ -1622,7 +1838,7 @@ mod tests {
             sync_writes: true,
             ..Options::default()
         };
-        let mut store = Store::open_with(folder.path(), options).expect("open the store");
+        let store = Store::open_with(folder.path(), options).expect("open the store");
         // Records of 30 bytes: the fourth leaves the log past 102 bytes,
         // and the store makes a save point.
         for key in 0..4 {
@@ -1635,9 +1851,9 @@ mod tests {
     #[test]
     fn a_write_that_cannot_be_logged_forces_nothing() {
         let folder = folder();
-        let mut store = open_with_sync_writes(&folder, 2);
+        let store = open_with_sync_writes(&folder, 2);
         store.put(1, b"one").expect("put");
-        store.fail_next_log_write = true;
+        store.writer().fail_next_log_write = true;
         assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
         assert_eq!(store.counts().log_forced_to_disk, 1);
     }
@@ -1645,10 +1861,10 @@ mod tests {
     #[test]
     fn a_write_whose_forcing_fails_returns_the_error_and_is_in_the_log_and_the_store() {
         let folder = folder();
-        let mut store = open_with_sync_writes(&folder, 4);
+        let store = open_with_sync_writes(&folder, 4);
         store.put(1, b"one").expect("put");
 
-        store.fail_next_log_sync = true;
+        store.writer().fail_next_log_sync = true;
         assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
         // The forcing that failed is not counted. The record is in the log,
         // so the entry is in the store, and its sequence number is used.
@@ -1658,15 +1874,15 @@ mod tests {
             [put_record(1, 1, b"one"), put_record(2, 2, b"two")]
         );
         assert_eq!(store.get(2).expect("get"), Some(b"two".to_vec()));
-        assert_eq!(store.last_sequence, 2);
+        assert_eq!(store.state().last_sequence, 2);
     }
 
     #[test]
     fn after_a_forcing_that_failed_every_later_write_is_refused_and_changes_nothing() {
         let folder = folder();
-        let mut store = open_with_sync_writes(&folder, 4);
+        let store = open_with_sync_writes(&folder, 4);
         store.put(1, b"one").expect("put");
-        store.fail_next_log_sync = true;
+        store.writer().fail_next_log_sync = true;
         assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
         let log_before = log_bytes(&folder);
 
@@ -1678,7 +1894,7 @@ mod tests {
         }
         assert_eq!(log_bytes(&folder), log_before);
         assert_eq!(store.counts().log_forced_to_disk, 1);
-        assert_eq!(store.last_sequence, 2);
+        assert_eq!(store.state().last_sequence, 2);
         // Reading goes on.
         assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
         assert_eq!(store.get(3).expect("get"), None);
@@ -1691,15 +1907,15 @@ mod tests {
     #[test]
     fn a_save_point_after_a_forcing_that_failed_lets_the_store_write_again() {
         let folder = folder();
-        let mut store = open_with_sync_writes(&folder, 4);
+        let store = open_with_sync_writes(&folder, 4);
         store.put(1, b"one").expect("put");
-        store.fail_next_log_sync = true;
+        store.writer().fail_next_log_sync = true;
         assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
         assert!(matches!(store.put(3, b"three"), Err(Error::LogNotForced)));
 
         // The save point puts both entries into a bucket file that is
         // forced to disk, and empties the log.
-        store.save_point().expect("a save point");
+        store.save_point(&mut store.writer()).expect("a save point");
         assert_eq!(entries_of(&folder, "bucket-000001"), [(1, 1), (2, 2)]);
         assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
         store.put(3, b"three").expect("put");
@@ -1710,13 +1926,13 @@ mod tests {
     #[test]
     fn a_store_closed_after_a_forcing_that_failed_has_the_write_and_takes_new_ones() {
         let folder = folder();
-        let mut store = open_with_sync_writes(&folder, 4);
+        let store = open_with_sync_writes(&folder, 4);
         store.put(1, b"one").expect("put");
-        store.fail_next_log_sync = true;
+        store.writer().fail_next_log_sync = true;
         assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
         store.close().expect("close");
 
-        let mut store = open_with_sync_writes(&folder, 4);
+        let store = open_with_sync_writes(&folder, 4);
         store.put(3, b"three").expect("put");
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
@@ -1730,7 +1946,7 @@ mod tests {
         // with or without the option, so no new record is put behind them.
         for sync_writes_before in [false, true] {
             let folder = folder();
-            let mut store = if sync_writes_before {
+            let store = if sync_writes_before {
                 open_with_sync_writes(&folder, 4)
             } else {
                 open_with_capacity(&folder, 4)
@@ -1738,7 +1954,7 @@ mod tests {
             store.put(1, b"one").expect("put");
             store.put(2, b"two").expect("put");
             if sync_writes_before {
-                store.fail_next_log_sync = true;
+                store.writer().fail_next_log_sync = true;
                 assert!(matches!(store.put(3, b"three"), Err(Error::Io(_))));
             } else {
                 store.put(3, b"three").expect("put");
@@ -1747,7 +1963,7 @@ mod tests {
             assert_eq!(logged(&folder).len(), 3);
             assert_eq!(files(&folder), [] as [&str; 0]);
 
-            let mut store = open_with_sync_writes(&folder, 4);
+            let store = open_with_sync_writes(&folder, 4);
             // The records were applied, and then went into a bucket file
             // that the list names. The log is empty.
             assert_eq!(store.counts().log_records_applied, 3);
@@ -1775,7 +1991,7 @@ mod tests {
         drop(open_with_sync_writes(&folder, 4));
         assert_eq!(all_files(&folder), [LOCK_FILE_NAME, LOG_FILE_NAME]);
 
-        let mut store = open_with_capacity(&folder, 4);
+        let store = open_with_capacity(&folder, 4);
         store.put(1, b"one").expect("put");
         drop(store);
         drop(open_with_capacity(&folder, 4));
@@ -1793,7 +2009,7 @@ mod tests {
         let folder = folder();
         folders_forced();
         // A new store: the log file is created.
-        let mut store = open_with_sync_writes(&folder, 4);
+        let store = open_with_sync_writes(&folder, 4);
         assert_eq!(folders_forced(), [folder.path()]);
         // No write forces the folder again, and none is counted.
         store.put(1, b"one").expect("put");
@@ -1813,7 +2029,7 @@ mod tests {
     fn open_without_sync_writes_forces_no_folder_to_disk() {
         let folder = folder();
         folders_forced();
-        let mut store = open_with_capacity(&folder, 4);
+        let store = open_with_capacity(&folder, 4);
         store.put(1, b"one").expect("put");
         drop(store);
         drop(open_with_capacity(&folder, 4));
@@ -1858,7 +2074,7 @@ mod tests {
     #[test]
     fn dropping_a_store_makes_no_save_point() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         for key in [10u64, 20, 30] {
             store.put(key, b"value").expect("put");
         }
@@ -1874,7 +2090,7 @@ mod tests {
     #[test]
     fn close_is_a_save_point_and_leaves_an_empty_log() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         for key in [10u64, 20, 30] {
             store.put(key, b"value").expect("put");
         }
@@ -1913,14 +2129,14 @@ mod tests {
         // header of 12 bytes, the log is 102 bytes after three of them, and
         // 132 after four.
         let folder = folder();
-        let mut store = open_with_log_limit(&folder, 102);
+        let store = open_with_log_limit(&folder, 102);
         for key in [10u64, 20, 30] {
             store.put(key, b"value").expect("put");
         }
         // At the limit, not past it: no save point.
         assert_eq!(log_bytes(&folder).len(), 102);
         assert_eq!(all_files(&folder), [LOCK_FILE_NAME, LOG_FILE_NAME]);
-        assert_eq!(store.buckets_at_save_point, 0);
+        assert_eq!(store.writer().buckets_at_save_point, 0);
 
         // The fourth put fills the bucket, which is flushed and split, and
         // leaves the log past the limit: the save point writes the list and
@@ -1936,7 +2152,7 @@ mod tests {
             ]
         );
         assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
-        assert_eq!(store.buckets_at_save_point, 1);
+        assert_eq!(store.writer().buckets_at_save_point, 1);
         let expected = StoreList {
             buckets: vec![(BucketId(1), range(10, 40))],
             open_ranges: vec![range(0, 29), range(30, u64::MAX)],
@@ -1955,9 +2171,9 @@ mod tests {
         assert_eq!(entries_of(&folder, "bucket-000002"), [(1, 5), (2, 7)]);
         assert_eq!(entries_of(&folder, "bucket-000003"), [(50, 6), (60, 8)]);
         assert_eq!(owned(&store), [range(0, 29), range(30, u64::MAX)]);
-        assert!(store.open.iter().all(|open| open.bucket.is_empty()));
+        assert!(store.state().open.iter().all(|open| open.bucket.is_empty()));
         assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
-        assert!(store.written_since_save_point().is_empty());
+        assert!(store.written_since_save_point(&store.writer()).is_empty());
         let list = read_store_list(folder.path()).expect("read the list");
         let list = list.expect("a list");
         assert_eq!((list.next_bucket_id, list.next_sequence), (4, 9));
@@ -1988,7 +2204,7 @@ mod tests {
     #[test]
     fn open_applies_the_log_of_a_store_that_never_made_a_save_point() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 2, 2);
+        let store = open_with_buckets(&folder, 2, 2);
         // The first two fill a bucket, whose range is split at 20.
         for key in [10u64, 20, 5, 30] {
             store.put(key, format!("v{key}").as_bytes()).expect("put");
@@ -2007,7 +2223,7 @@ mod tests {
         );
         let log_before = log_bytes(&folder);
 
-        let mut store = open_with_buckets(&folder, 2, 2);
+        let store = open_with_buckets(&folder, 2, 2);
         assert_eq!(store.counts().log_records_applied, 5);
         // Everything is as it was when the store was dropped: the files,
         // the ranges, the entry in memory, the ids and sequence numbers.
@@ -2015,9 +2231,9 @@ mod tests {
         assert_eq!(entries_of(&folder, "bucket-000001"), [(10, 1), (20, 2)]);
         assert_eq!(entries_of(&folder, "bucket-000002"), [(5, 3), (10, 5)]);
         assert_eq!(owned(&store), ranges);
-        assert_eq!(store.open[1].bucket.len(), 1);
-        assert_eq!(store.next_bucket_id, 3);
-        assert_eq!(store.last_sequence, 5);
+        assert_eq!(store.state().open[1].bucket.len(), 1);
+        assert_eq!(store.state().next_bucket_id, 3);
+        assert_eq!(store.state().last_sequence, 5);
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
             pairs(&[(5, "v5"), (20, "v20"), (30, "v30")])
@@ -2037,7 +2253,7 @@ mod tests {
         // written and before the log was started again: the new list, and
         // the log as it was before the close.
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         for key in [10u64, 30, 20] {
             store.put(key, format!("v{key}").as_bytes()).expect("put");
         }
@@ -2046,12 +2262,12 @@ mod tests {
         fs::write(folder.path().join(LOG_FILE_NAME), &log_before).expect("put the log back");
         let before = contents(&folder);
 
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         assert_eq!(store.counts().log_records_applied, 0);
         assert_eq!(contents(&folder), before);
-        assert!(store.open[0].bucket.is_empty());
-        assert_eq!(store.next_bucket_id, 3);
-        assert_eq!(store.last_sequence, 3);
+        assert!(store.state().open[0].bucket.is_empty());
+        assert_eq!(store.state().next_bucket_id, 3);
+        assert_eq!(store.state().last_sequence, 3);
 
         // New records follow the old ones, and only they are applied.
         store.put(40, b"v40").expect("put");
@@ -2059,7 +2275,7 @@ mod tests {
         assert_eq!(logged(&folder).len(), 4);
         let store = open_with_capacity(&folder, 2);
         assert_eq!(store.counts().log_records_applied, 1);
-        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(store.state().open[0].bucket.len(), 1);
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
             pairs(&[(10, "v10"), (20, "v20"), (30, "v30"), (40, "v40")])
@@ -2070,7 +2286,7 @@ mod tests {
     fn open_removes_the_bucket_files_the_list_does_not_name_and_no_other_file() {
         let folder = folder();
         closed_store(&folder);
-        let mut store = open_with_capacity(&folder, 1);
+        let store = open_with_capacity(&folder, 1);
         store.put(40, b"v40").expect("put");
         store.put(50, b"v50").expect("put");
         drop(store);
@@ -2115,8 +2331,8 @@ mod tests {
         for name in not_ours {
             assert_eq!(fs::read(folder.path().join(name)).expect("read"), b"mine");
         }
-        assert_eq!(store.open[0].bucket.len(), 2);
-        assert_eq!(store.next_bucket_id, 3);
+        assert_eq!(store.state().open[0].bucket.len(), 2);
+        assert_eq!(store.state().next_bucket_id, 3);
         assert_eq!(store.scan(range(0, u64::MAX)).expect("scan").len(), 5);
     }
 
@@ -2124,19 +2340,19 @@ mod tests {
     fn no_bucket_id_is_used_twice_after_a_recovery() {
         let folder = folder();
         closed_store(&folder);
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         for key in [40u64, 50, 60, 70, 80] {
             store.put(key, b"value").expect("put");
         }
         drop(store);
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         for key in [90u64, 100, 110] {
             store.put(key, b"value").expect("put");
         }
         // Six files, each with its own entries, and the ids in a row.
-        let ids: Vec<u64> = store.buckets.iter().map(|&(id, _)| id.0).collect();
+        let ids: Vec<u64> = store.state().buckets.iter().map(|&(id, _)| id.0).collect();
         assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
-        assert_eq!(store.next_bucket_id, 7);
+        assert_eq!(store.state().next_bucket_id, 7);
         assert_eq!(entries_of(&folder, "bucket-000003"), [(40, 4), (50, 5)]);
         assert_eq!(entries_of(&folder, "bucket-000004"), [(60, 6), (70, 7)]);
         assert_eq!(entries_of(&folder, "bucket-000005"), [(80, 8), (90, 9)]);
@@ -2150,7 +2366,7 @@ mod tests {
     #[test]
     fn open_cuts_a_damaged_end_off_the_log_and_new_records_follow_it() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(1, b"one").expect("put");
         store.put(2, b"two").expect("put");
         let whole = log_bytes(&folder);
@@ -2161,11 +2377,11 @@ mod tests {
         let log = folder.path().join(LOG_FILE_NAME);
         fs::write(&log, &cut[..cut.len() - 3]).expect("cut the log");
 
-        let mut store = open(&folder);
+        let store = open(&folder);
         assert_eq!(store.counts().log_records_applied, 2);
         assert_eq!(log_bytes(&folder), whole);
         assert_eq!(store.get(3).expect("get"), None);
-        assert_eq!(store.last_sequence, 2);
+        assert_eq!(store.state().last_sequence, 2);
         store.put(4, b"four").expect("put");
         drop(store);
         assert_eq!(logged(&folder)[2], put_record(4, 3, b"four"));
@@ -2180,7 +2396,7 @@ mod tests {
     /// file the list does not name and a leftover temporary file.
     fn dropped_store(folder: &tempfile::TempDir) {
         closed_store(folder);
-        let mut store = open_with_capacity(folder, 2);
+        let store = open_with_capacity(folder, 2);
         store.put(40, b"v40").expect("put");
         store.put(50, b"v50").expect("put");
         drop(store);
@@ -2256,10 +2472,10 @@ mod tests {
         remove_log(&folder);
         let before = contents(&folder);
 
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         assert_eq!(store.counts().log_records_applied, 0);
-        assert_eq!(store.next_bucket_id, 3);
-        assert_eq!(store.last_sequence, 3);
+        assert_eq!(store.state().next_bucket_id, 3);
+        assert_eq!(store.state().last_sequence, 3);
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
             pairs(&[(10, "v10"), (20, "v20"), (30, "v30")])
@@ -2309,7 +2525,7 @@ mod tests {
     #[test]
     fn open_uses_the_default_bucket_capacity() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         for key in 0..999 {
             store.put(key, b"value").expect("put");
         }
@@ -2332,7 +2548,7 @@ mod tests {
     #[test]
     fn no_file_is_written_before_the_bucket_is_full() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 3);
+        let store = open_with_capacity(&folder, 3);
         store.put(5, b"five").expect("put");
         store.put(6, b"six").expect("put");
         assert_eq!(files(&folder), [] as [&str; 0]);
@@ -2341,7 +2557,7 @@ mod tests {
     #[test]
     fn one_file_is_written_exactly_when_the_bucket_is_full() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 3);
+        let store = open_with_capacity(&folder, 3);
         store.put(5, b"five").expect("put");
         store.put(6, b"six").expect("put");
         store.put(4, b"four").expect("put");
@@ -2357,7 +2573,7 @@ mod tests {
     #[test]
     fn sequence_numbers_start_at_1_and_bucket_ids_grow_by_one() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         for key in [40, 10, 30, 10, 20, 50] {
             store.put(key, b"value").expect("put");
         }
@@ -2373,17 +2589,18 @@ mod tests {
     #[test]
     fn the_key_range_of_a_written_bucket_is_added_to_the_index() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         store.put(10, b"a").expect("put");
-        assert!(store.index.is_empty());
+        assert!(store.state().index.is_empty());
         store.put(20, b"b").expect("put");
         store.put(15, b"c").expect("put");
         store.put(40, b"d").expect("put");
-        assert_eq!(store.index.len(), 2);
-        assert!(store.open[0].bucket.is_empty());
+        assert_eq!(store.state().index.len(), 2);
+        assert!(store.state().open[0].bucket.is_empty());
 
         let search = |low, high| {
             store
+                .state()
                 .index
                 .search(&Interval::new(low, high).expect("low <= high"))
         };
@@ -2397,7 +2614,7 @@ mod tests {
     #[test]
     fn get_finds_a_key_in_memory_in_a_file_and_not_a_missing_one() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         store.put(10, b"in a file").expect("put");
         store.put(30, b"in a file too").expect("put");
         store.put(20, b"in memory").expect("put");
@@ -2414,7 +2631,7 @@ mod tests {
     #[test]
     fn get_returns_the_value_with_the_highest_sequence_number() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         // Old value in a file, new value in memory.
         store.put(1, b"old").expect("put");
         store.put(2, b"two").expect("put");
@@ -2446,12 +2663,12 @@ mod tests {
     #[test]
     fn the_newest_value_wins_when_old_and_new_are_in_the_open_bucket() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 4);
+        let store = open_with_capacity(&folder, 4);
         store.put(1, b"old").expect("put");
         store.put(2, b"two").expect("put");
         store.put(1, b"new").expect("put");
         assert_eq!(files(&folder), [] as [&str; 0]);
-        assert_eq!(store.open[0].bucket.len(), 3);
+        assert_eq!(store.state().open[0].bucket.len(), 3);
         assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
         assert_eq!(store.get(2).expect("get"), Some(b"two".to_vec()));
     }
@@ -2459,13 +2676,14 @@ mod tests {
     #[test]
     fn the_newest_value_wins_when_the_old_is_in_a_file_and_the_new_in_the_open_bucket() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         store.put(1, b"old").expect("put");
         store.put(2, b"two").expect("put");
         store.put(1, b"new").expect("put");
         assert_eq!(files(&folder), ["bucket-000001"]);
         assert_eq!(values_in_file(&folder, "bucket-000001", 1), [b"old"]);
-        let newest = store.open[0].bucket.get(1).expect("an entry");
+        let newest = store.state().open[0].bucket.get(1).cloned();
+        let newest = newest.expect("an entry");
         assert_eq!((newest.value(), newest.sequence()), (Some(&b"new"[..]), 3));
         assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
     }
@@ -2473,7 +2691,7 @@ mod tests {
     #[test]
     fn the_newest_value_wins_when_old_and_new_are_in_different_files() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         store.put(1, b"old").expect("put");
         store.put(2, b"two").expect("put");
         store.put(1, b"new").expect("put");
@@ -2481,7 +2699,7 @@ mod tests {
         assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
         assert_eq!(values_in_file(&folder, "bucket-000001", 1), [b"old"]);
         assert_eq!(values_in_file(&folder, "bucket-000002", 1), [b"new"]);
-        assert!(store.open[0].bucket.is_empty());
+        assert!(store.state().open[0].bucket.is_empty());
         assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
     }
 
@@ -2490,7 +2708,7 @@ mod tests {
         // The file of the new value is not the last one the index names, and
         // the open bucket holds other keys.
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         store.put(5, b"old").expect("put");
         store.put(9, b"nine").expect("put");
         store.put(5, b"new").expect("put");
@@ -2505,7 +2723,7 @@ mod tests {
     #[test]
     fn the_newest_value_wins_when_a_key_is_put_many_times_across_many_flushes() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 3);
+        let store = open_with_capacity(&folder, 3);
         // Key 7 is put 50 times, and another key follows every second put.
         // With a capacity of 3 every bucket holds key 7, another key and
         // key 7 again, so each file has two values of key 7.
@@ -2530,11 +2748,11 @@ mod tests {
     #[test]
     fn flushed_entries_are_read_from_their_file_not_from_memory() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         store.put(1, b"one").expect("put");
         store.put(2, b"two").expect("put");
         store.put(9, b"nine").expect("put");
-        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(store.state().open[0].bucket.len(), 1);
         assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
 
         // Without the file the flushed entries are gone, the others are not.
@@ -2547,7 +2765,7 @@ mod tests {
     #[test]
     fn with_a_capacity_of_1_every_put_writes_a_file() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 1);
+        let store = open_with_capacity(&folder, 1);
         store.put(7, b"seven").expect("put");
         assert_eq!(files(&folder), ["bucket-000001"]);
         store.put(3, b"three").expect("put");
@@ -2556,7 +2774,7 @@ mod tests {
             files(&folder),
             ["bucket-000001", "bucket-000002", "bucket-000003"]
         );
-        assert!(store.open[0].bucket.is_empty());
+        assert!(store.state().open[0].bucket.is_empty());
 
         assert_eq!(store.get(7).expect("get"), Some(b"seven again".to_vec()));
         assert_eq!(store.get(3).expect("get"), Some(b"three".to_vec()));
@@ -2578,12 +2796,12 @@ mod tests {
     /// A store with a capacity of 2: the keys 10, 30, 20 and 50 are in two
     /// bucket files and the key 40 is in the open bucket.
     fn store_for_scans(folder: &tempfile::TempDir) -> Store {
-        let mut store = open_with_capacity(folder, 2);
+        let store = open_with_capacity(folder, 2);
         for key in [10u64, 30, 20, 50, 40] {
             store.put(key, format!("v{key}").as_bytes()).expect("put");
         }
         assert_eq!(files(folder), ["bucket-000001", "bucket-000002"]);
-        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(store.state().open[0].bucket.len(), 1);
         store
     }
 
@@ -2654,7 +2872,7 @@ mod tests {
     #[test]
     fn scan_includes_the_lowest_and_the_highest_key() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(0, b"lowest").expect("put");
         store.put(u64::MAX, b"highest").expect("put");
         assert_eq!(
@@ -2666,7 +2884,7 @@ mod tests {
     #[test]
     fn scan_returns_an_overwritten_key_once_with_its_newest_value() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         // Key 1: old value in a file, new value in the open bucket.
         // Key 2: old and new value in two files.
         // Key 3: old and new value in the same file.
@@ -2682,7 +2900,7 @@ mod tests {
             store.put(key, value.as_bytes()).expect("put");
         }
         assert_eq!(files(&folder).len(), 3);
-        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(store.state().open[0].bucket.len(), 1);
 
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
@@ -2693,7 +2911,7 @@ mod tests {
     #[test]
     fn scan_returns_the_newest_value_when_old_and_new_are_in_the_open_bucket() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 4);
+        let store = open_with_capacity(&folder, 4);
         store.put(4, b"old").expect("put");
         store.put(2, b"two").expect("put");
         store.put(4, b"new").expect("put");
@@ -2709,7 +2927,7 @@ mod tests {
         // The open bucket is read first and holds the newest value, and the
         // files hold older ones: a later read must not replace a newer value.
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         store.put(5, b"oldest").expect("put");
         store.put(9, b"nine").expect("put");
         store.put(5, b"older").expect("put");
@@ -2725,7 +2943,7 @@ mod tests {
     #[test]
     fn scan_reads_the_files_the_index_names_for_the_range_and_no_other_file() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         for key in [10u64, 20, 30, 40, 25] {
             store.put(key, format!("v{key}").as_bytes()).expect("put");
         }
@@ -2758,7 +2976,7 @@ mod tests {
 
     /// The ranges the open buckets own, in the order the store keeps them.
     fn owned(store: &Store) -> Vec<Interval> {
-        store.open.iter().map(|open| open.range).collect()
+        store.state().open.iter().map(|open| open.range).collect()
     }
 
     /// Fails unless the owned ranges cover every key, without overlap.
@@ -2786,8 +3004,8 @@ mod tests {
         let store = open(&folder);
         assert_eq!(store.max_open_buckets, 16);
         assert_eq!(owned(&store), [range(0, u64::MAX)]);
-        assert_eq!(store.owner(0), 0);
-        assert_eq!(store.owner(u64::MAX), 0);
+        assert_eq!(owner(&store.state().open, 0), 0);
+        assert_eq!(owner(&store.state().open, u64::MAX), 0);
     }
 
     #[test]
@@ -2850,7 +3068,7 @@ mod tests {
     #[test]
     fn a_full_bucket_is_written_and_its_range_is_split_at_the_median() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 4, 3);
+        let store = open_with_buckets(&folder, 4, 3);
         for key in [40u64, 10, 30, 20] {
             store.put(key, b"value").expect("put");
         }
@@ -2862,28 +3080,29 @@ mod tests {
             [(40, 1), (10, 2), (30, 3), (20, 4)]
         );
         assert_eq!(owned(&store), [range(0, 29), range(30, u64::MAX)]);
-        assert!(store.open.iter().all(|open| open.bucket.is_empty()));
-        assert_eq!(store.next_bucket_id, 2);
+        assert!(store.state().open.iter().all(|open| open.bucket.is_empty()));
+        assert_eq!(store.state().next_bucket_id, 2);
     }
 
     #[test]
     fn a_key_goes_to_the_open_bucket_that_owns_it() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 4, 2);
+        let store = open_with_buckets(&folder, 4, 2);
         for key in [40u64, 10, 30, 20] {
             store.put(key, b"value").expect("put");
         }
         assert_eq!(owned(&store), [range(0, 29), range(30, u64::MAX)]);
-        assert_eq!(store.owner(0), 0);
-        assert_eq!(store.owner(29), 0);
-        assert_eq!(store.owner(30), 1);
-        assert_eq!(store.owner(u64::MAX), 1);
+        assert_eq!(owner(&store.state().open, 0), 0);
+        assert_eq!(owner(&store.state().open, 29), 0);
+        assert_eq!(owner(&store.state().open, 30), 1);
+        assert_eq!(owner(&store.state().open, u64::MAX), 1);
 
         for key in [29u64, 30, 0, u64::MAX, 5] {
             store.put(key, b"value").expect("put");
         }
         let keys_of = |at: usize| -> Vec<u64> {
-            let entries = store.open[at].bucket.entries();
+            let state = store.state();
+            let entries = state.open[at].bucket.entries();
             entries.iter().map(|entry| entry.key()).collect()
         };
         assert_eq!(keys_of(0), [29, 0, 5]);
@@ -2906,13 +3125,13 @@ mod tests {
     #[test]
     fn a_full_bucket_whose_keys_are_all_equal_is_not_split() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 3, 16);
+        let store = open_with_buckets(&folder, 3, 16);
         for _ in 0..3 {
             store.put(7, b"value").expect("put");
         }
         assert_eq!(files(&folder), ["bucket-000001"]);
         assert_eq!(owned(&store), [range(0, u64::MAX)]);
-        assert!(store.open[0].bucket.is_empty());
+        assert!(store.state().open[0].bucket.is_empty());
         // The next full bucket has two keys, and is split.
         for key in [7u64, 7, 9] {
             store.put(key, b"value").expect("put");
@@ -2923,7 +3142,7 @@ mod tests {
     #[test]
     fn no_range_is_split_when_the_store_has_the_most_open_buckets() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 2, 3);
+        let store = open_with_buckets(&folder, 2, 3);
         // Two splits, at 20 and at 40: three open buckets.
         for key in [10u64, 20, 30, 40] {
             store.put(key, b"value").expect("put");
@@ -2936,13 +3155,13 @@ mod tests {
         }
         assert_eq!(files(&folder).len(), 6);
         assert_eq!(owned(&store), three);
-        assert!(store.open.iter().all(|open| open.bucket.is_empty()));
+        assert!(store.state().open.iter().all(|open| open.bucket.is_empty()));
     }
 
     #[test]
     fn with_one_open_bucket_no_range_is_ever_split() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 2, 1);
+        let store = open_with_buckets(&folder, 2, 1);
         for key in [10u64, 20, 30, 40, 50] {
             store.put(key, b"value").expect("put");
             assert_eq!(owned(&store), [range(0, u64::MAX)]);
@@ -2953,7 +3172,7 @@ mod tests {
     #[test]
     fn the_owned_ranges_always_cover_every_key_without_overlap() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 3, 8);
+        let store = open_with_buckets(&folder, 3, 8);
         // Keys all over the key space, some of them several times, and the
         // two ends of it. The steps are odd, so the keys are well mixed.
         let mut key = 0u64;
@@ -2968,19 +3187,19 @@ mod tests {
             };
             store.put(key, b"value").expect("put");
             assert_every_key_has_one_owner(&store);
-            assert!(store.open.len() <= 8);
-            for open in &store.open {
+            assert!(store.state().open.len() <= 8);
+            for open in &store.state().open {
                 let entries = open.bucket.entries();
                 assert!(entries.iter().all(|entry| open.range.contains(entry.key())));
             }
         }
-        assert_eq!(store.open.len(), 8);
+        assert_eq!(store.state().open.len(), 8);
     }
 
     #[test]
     fn the_index_holds_the_range_of_the_keys_in_a_file_not_the_owned_range() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 2, 2);
+        let store = open_with_buckets(&folder, 2, 2);
         store.put(10, b"a").expect("put");
         store.put(20, b"b").expect("put");
         assert_eq!(owned(&store), [range(0, 19), range(20, u64::MAX)]);
@@ -2988,14 +3207,14 @@ mod tests {
         store.put(50, b"c").expect("put");
         store.put(60, b"d").expect("put");
         assert_eq!(
-            store.buckets,
+            store.state().buckets,
             [(BucketId(1), range(10, 20)), (BucketId(2), range(50, 60))]
         );
-        assert_eq!(store.index.search(&range(0, 9)), []);
-        assert_eq!(store.index.search(&range(21, 49)), []);
-        assert_eq!(store.index.search(&range(61, u64::MAX)), []);
+        assert_eq!(store.state().index.search(&range(0, 9)), []);
+        assert_eq!(store.state().index.search(&range(21, 49)), []);
+        assert_eq!(store.state().index.search(&range(61, u64::MAX)), []);
         assert_eq!(
-            store.index.search(&range(20, 50)),
+            store.state().index.search(&range(20, 50)),
             [BucketId(1), BucketId(2)]
         );
     }
@@ -3003,7 +3222,7 @@ mod tests {
     #[test]
     fn close_writes_every_open_bucket_that_holds_entries_and_the_owned_ranges() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 2, 3);
+        let store = open_with_buckets(&folder, 2, 3);
         // Three open buckets, as above. The middle one stays empty.
         for key in [10u64, 20, 30, 40, 45, 5] {
             store.put(key, b"value").expect("put");
@@ -3041,21 +3260,21 @@ mod tests {
     #[test]
     fn a_reopened_store_routes_keys_as_before() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 2, 3);
+        let store = open_with_buckets(&folder, 2, 3);
         for key in [10u64, 20, 30, 40, 45, 5] {
             store.put(key, b"value").expect("put");
         }
         store.close().expect("close");
 
-        let mut store = open_with_buckets(&folder, 2, 3);
+        let store = open_with_buckets(&folder, 2, 3);
         let three = [range(0, 19), range(20, 39), range(40, u64::MAX)];
         assert_eq!(owned(&store), three);
-        assert!(store.open.iter().all(|open| open.bucket.is_empty()));
+        assert!(store.state().open.iter().all(|open| open.bucket.is_empty()));
         store.put(25, b"value").expect("put");
         store.put(19, b"value").expect("put");
-        assert_eq!(store.open[0].bucket.len(), 1);
-        assert_eq!(store.open[1].bucket.len(), 1);
-        assert_eq!(store.open[2].bucket.len(), 0);
+        assert_eq!(store.state().open[0].bucket.len(), 1);
+        assert_eq!(store.state().open[1].bucket.len(), 1);
+        assert_eq!(store.state().open[2].bucket.len(), 0);
         // At the limit a full bucket is written and no range is split.
         store.put(39, b"value").expect("put");
         assert_eq!(entries_of(&folder, "bucket-000005"), [(25, 7), (39, 9)]);
@@ -3066,13 +3285,13 @@ mod tests {
     #[test]
     fn a_store_reopened_with_a_lower_limit_keeps_its_ranges_and_splits_no_more() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 2, 3);
+        let store = open_with_buckets(&folder, 2, 3);
         for key in [10u64, 20, 30, 40] {
             store.put(key, b"value").expect("put");
         }
         store.close().expect("close");
 
-        let mut store = open_with_buckets(&folder, 2, 1);
+        let store = open_with_buckets(&folder, 2, 1);
         let three = [range(0, 19), range(20, 39), range(40, u64::MAX)];
         assert_eq!(owned(&store), three);
         store.put(1, b"value").expect("put");
@@ -3084,12 +3303,12 @@ mod tests {
     #[test]
     fn a_store_reopened_with_a_higher_limit_goes_on_splitting() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 2, 1);
+        let store = open_with_buckets(&folder, 2, 1);
         store.put(10, b"value").expect("put");
         store.put(20, b"value").expect("put");
         store.close().expect("close");
 
-        let mut store = open_with_buckets(&folder, 2, 2);
+        let store = open_with_buckets(&folder, 2, 2);
         assert_eq!(owned(&store), [range(0, u64::MAX)]);
         store.put(30, b"value").expect("put");
         store.put(40, b"value").expect("put");
@@ -3111,10 +3330,10 @@ mod tests {
         old.extend_from_slice(&checksum.to_le_bytes());
         fs::write(&list, &old).expect("write the list");
 
-        let mut store = open_with_buckets(&folder, 2, 16);
+        let store = open_with_buckets(&folder, 2, 16);
         assert_eq!(owned(&store), [range(0, u64::MAX)]);
-        assert_eq!(store.next_bucket_id, 3);
-        assert_eq!(store.last_sequence, 3);
+        assert_eq!(store.state().next_bucket_id, 3);
+        assert_eq!(store.state().last_sequence, 3);
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
             pairs(&[(10, "v10"), (20, "v20"), (30, "v30")])
@@ -3132,7 +3351,7 @@ mod tests {
     #[test]
     fn counts_are_the_files_read_by_get_and_by_scan_and_the_files_on_disk() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         let counts = |store: &Store| {
             let counts = store.counts();
             (
@@ -3190,35 +3409,35 @@ mod tests {
     #[test]
     fn a_delete_gets_the_next_sequence_number_and_goes_into_the_owning_bucket() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 4, 2);
+        let store = open_with_buckets(&folder, 4, 2);
         // Four puts fill the first bucket, and its range is split at 30.
         for key in [10u64, 20, 30, 40] {
             store.put(key, b"value").expect("put");
         }
-        assert_eq!(store.open.len(), 2);
-        assert_eq!(store.open[1].range.low(), 30);
+        assert_eq!(store.state().open.len(), 2);
+        assert_eq!(store.state().open[1].range.low(), 30);
 
         store.delete(40).expect("delete");
         store.delete(10).expect("delete");
-        assert_eq!(store.last_sequence, 6);
-        let lower = store.open[0].bucket.entries();
+        assert_eq!(store.state().last_sequence, 6);
+        let lower = store.state().open[0].bucket.entries().to_vec();
         assert_eq!(lower.len(), 1);
         assert_eq!((lower[0].key(), lower[0].sequence()), (10, 6));
         assert!(lower[0].is_delete());
-        let upper = store.open[1].bucket.entries();
+        let upper = store.state().open[1].bucket.entries().to_vec();
         assert_eq!(upper.len(), 1);
         assert_eq!((upper[0].key(), upper[0].sequence()), (40, 5));
         assert!(upper[0].is_delete());
 
         // A put after the deletes goes on with the sequence numbers.
         store.put(10, b"again").expect("put");
-        assert_eq!(store.open[0].bucket.entries()[1].sequence(), 7);
+        assert_eq!(store.state().open[0].bucket.entries()[1].sequence(), 7);
     }
 
     #[test]
     fn a_delete_fills_and_flushes_the_bucket_and_changes_no_file() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         store.put(1, b"one").expect("put");
         store.put(2, b"two").expect("put");
         assert_eq!(files(&folder), ["bucket-000001"]);
@@ -3227,18 +3446,18 @@ mod tests {
         // The delete of a key in a file goes into the open bucket.
         store.delete(1).expect("delete");
         assert_eq!(files(&folder), ["bucket-000001"]);
-        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(store.state().open[0].bucket.len(), 1);
         assert_eq!(store.get(1).expect("get"), None);
 
         // A second delete fills the bucket, and it is written.
         store.delete(7).expect("delete");
         assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
-        assert!(store.open[0].bucket.is_empty());
+        assert!(store.state().open[0].bucket.is_empty());
         assert_eq!(entries_of(&folder, "bucket-000002"), [(1, 3), (7, 4)]);
         assert_eq!(deletes_of(&folder, "bucket-000002"), [true, true]);
         assert_eq!(deletes_of(&folder, "bucket-000001"), [false, false]);
         // The range of the deleted keys is in the index.
-        assert_eq!(store.buckets[1].1, range(1, 7));
+        assert_eq!(store.state().buckets[1].1, range(1, 7));
 
         // The file with the old value is as it was.
         let after = std::fs::read(folder.path().join("bucket-000001")).expect("read");
@@ -3251,7 +3470,7 @@ mod tests {
     #[test]
     fn a_deleted_key_is_gone_wherever_the_put_and_the_delete_are() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 3);
+        let store = open_with_capacity(&folder, 3);
         let all = range(0, u64::MAX);
 
         // Put and delete are both in the open bucket.
@@ -3269,7 +3488,7 @@ mod tests {
 
         // The put is in a file, the delete in the open bucket.
         store.delete(2).expect("delete");
-        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(store.state().open[0].bucket.len(), 1);
         assert_eq!(store.get(2).expect("get"), None);
         assert_eq!(store.scan(all).expect("scan"), []);
 
@@ -3277,7 +3496,7 @@ mod tests {
         store.put(3, b"three").expect("put");
         store.put(4, b"four").expect("put");
         assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
-        assert!(store.open[0].bucket.is_empty());
+        assert!(store.state().open[0].bucket.is_empty());
         assert_eq!(store.get(2).expect("get"), None);
         assert_eq!(
             store.scan(all).expect("scan"),
@@ -3307,13 +3526,13 @@ mod tests {
     #[test]
     fn deleting_a_key_never_put_or_twice_is_not_an_error_and_adds_an_entry() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 8);
+        let store = open_with_capacity(&folder, 8);
         store.delete(5).expect("delete a key that was never put");
         store.put(6, b"six").expect("put");
         store.delete(6).expect("delete");
         store.delete(6).expect("delete again");
-        assert_eq!(store.open[0].bucket.len(), 4);
-        assert_eq!(store.last_sequence, 4);
+        assert_eq!(store.state().open[0].bucket.len(), 4);
+        assert_eq!(store.state().last_sequence, 4);
         assert_eq!(store.get(5).expect("get"), None);
         assert_eq!(store.get(6).expect("get"), None);
         assert_eq!(store.scan(range(0, u64::MAX)).expect("scan"), []);
@@ -3322,7 +3541,7 @@ mod tests {
     #[test]
     fn a_bucket_of_deletes_only_is_written_on_close_and_read_after_open() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 2);
+        let store = open_with_capacity(&folder, 2);
         store.put(1, b"one").expect("put");
         store.put(2, b"two").expect("put");
         store.delete(2).expect("delete");
@@ -3333,7 +3552,7 @@ mod tests {
         );
         assert_eq!(deletes_of(&folder, "bucket-000002"), [true]);
 
-        let mut store = open(&folder);
+        let store = open(&folder);
         assert_eq!(store.get(2).expect("get"), None);
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
@@ -3341,14 +3560,14 @@ mod tests {
         );
         // The sequence numbers go on after the delete.
         store.put(2, b"two again").expect("put");
-        assert_eq!(store.last_sequence, 4);
+        assert_eq!(store.state().last_sequence, 4);
         assert_eq!(store.get(2).expect("get"), Some(b"two again".to_vec()));
     }
 
     #[test]
     fn a_bucket_file_is_written_under_its_real_name_and_no_temporary_name_stays() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 1);
+        let store = open_with_capacity(&folder, 1);
         store.put(1, b"one").expect("put");
         assert_eq!(files(&folder), ["bucket-000001"]);
         store.put(2, b"two").expect("put");
@@ -3431,7 +3650,7 @@ mod tests {
         // A store that crashed while it wrote its first bucket file.
         let folder = folder();
         fs::write(folder.path().join("bucket-000001.tmp"), b"half").expect("a leftover");
-        let mut store = open_with_capacity(&folder, 1);
+        let store = open_with_capacity(&folder, 1);
         assert_eq!(files(&folder), [] as [&str; 0]);
         store.put(1, b"one").expect("put");
         assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
@@ -3450,7 +3669,7 @@ mod tests {
     #[test]
     fn a_leftover_temporary_file_does_not_stop_the_write_of_its_bucket_file() {
         let folder = folder();
-        let mut store = open_with_capacity(&folder, 1);
+        let store = open_with_capacity(&folder, 1);
         // Left after the store was opened, so `open` did not remove it.
         fs::write(folder.path().join("bucket-000001.tmp"), b"half").expect("a leftover");
         fs::write(folder.path().join("store-list.tmp"), b"half").expect("a leftover");
@@ -3467,12 +3686,12 @@ mod tests {
         // exactly when it forces a file that was removed.
         let folder = folder();
         closed_store(&folder);
-        let mut store = open_with_capacity(&folder, 1);
-        assert!(store.written_since_save_point().is_empty());
+        let store = open_with_capacity(&folder, 1);
+        assert!(store.written_since_save_point(&store.writer()).is_empty());
         store.put(40, b"forty").expect("put");
         store.put(50, b"fifty").expect("put");
         assert_eq!(
-            store.written_since_save_point(),
+            store.written_since_save_point(&store.writer()),
             [
                 folder.path().join("bucket-000003"),
                 folder.path().join("bucket-000004")
@@ -3484,7 +3703,7 @@ mod tests {
 
         let folder = self::folder();
         closed_store(&folder);
-        let mut store = open_with_capacity(&folder, 1);
+        let store = open_with_capacity(&folder, 1);
         store.put(60, b"sixty").expect("put");
         fs::remove_file(folder.path().join("bucket-000003")).expect("remove a file");
         assert!(matches!(store.close(), Err(Error::Io(_))));
@@ -3493,7 +3712,7 @@ mod tests {
     #[test]
     fn open_takes_the_lock_and_a_second_open_is_refused_at_once() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(1, b"one").expect("put");
         let before = contents(&folder);
         let second = Store::open(folder.path()).expect_err("the folder is open");
@@ -3553,7 +3772,7 @@ mod tests {
     fn open_accepts_a_folder_with_other_files() {
         let folder = folder();
         std::fs::write(folder.path().join("notes.txt"), b"x").expect("write a file");
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(1, b"one").expect("put");
         assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
     }
@@ -3583,10 +3802,10 @@ mod tests {
     #[test]
     fn open_existing_opens_a_closed_store_and_a_dropped_one() {
         let folder = folder();
-        let mut store = open(&folder);
+        let store = open(&folder);
         store.put(1, b"one").expect("put");
         store.close().expect("close");
-        let mut store = Store::open_existing(folder.path()).expect("open the closed store");
+        let store = Store::open_existing(folder.path()).expect("open the closed store");
         assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
         store.put(2, b"two").expect("put");
         drop(store);
@@ -3602,7 +3821,7 @@ mod tests {
             bucket_capacity: 2,
             ..Options::default()
         };
-        let mut store = Store::open_existing_with(folder.path(), options).expect("open");
+        let store = Store::open_existing_with(folder.path(), options).expect("open");
         store.put(1, b"a").expect("put");
         store.put(2, b"b").expect("put");
         assert_eq!(store.counts().bucket_files, 1);
@@ -3686,7 +3905,7 @@ mod tests {
     #[test]
     fn the_stats_count_files_bytes_open_buckets_waiting_entries_the_log_and_sequences() {
         let folder = folder();
-        let mut store = open_with_buckets(&folder, 4, 16);
+        let store = open_with_buckets(&folder, 4, 16);
         let empty_log = store.stats().expect("stats").log_bytes;
         // Four entries fill the bucket: one file, and two open buckets.
         for key in 1..=4 {
@@ -3713,5 +3932,179 @@ mod tests {
         assert_eq!(stats.next_sequence, 7);
         assert_eq!(stats.log_bytes, empty_log);
         assert_eq!(stats.bytes_on_disk, bytes_in(&folder));
+    }
+
+    #[test]
+    fn a_store_can_be_sent_to_a_thread_and_shared_between_threads() {
+        // This only compiles when `Store` is `Send` and `Sync`.
+        fn assert_send_and_sync<T: Send + Sync>() {}
+        assert_send_and_sync::<Store>();
+    }
+
+    #[test]
+    fn put_and_delete_take_a_shared_store() {
+        let folder = folder();
+        let store = open(&folder);
+        let shared: &Store = &store;
+        shared.put(1, b"one").expect("put");
+        shared.put(2, b"two").expect("put");
+        shared.delete(1).expect("delete");
+        assert_eq!(shared.get(1).expect("get"), None);
+        assert_eq!(shared.get(2).expect("get"), Some(b"two".to_vec()));
+        // `close` still takes the store itself.
+        store.close().expect("close");
+    }
+
+    /// A store with a capacity of 2, up to 4 open buckets and a log limit
+    /// of 102 bytes: with values of 5 bytes, every second put fills a
+    /// bucket, and every fourth write is followed by a save point.
+    fn open_small(folder: &tempfile::TempDir) -> Store {
+        let options = Options {
+            bucket_capacity: 2,
+            max_open_buckets: 4,
+            max_log_bytes: 102,
+            ..Options::default()
+        };
+        Store::open_with(folder.path(), options).expect("open the store")
+    }
+
+    #[test]
+    fn a_read_holds_no_lock_after_its_copy_and_gives_the_store_of_that_moment() {
+        // The two steps of a `get` and of a `scan`, with writes between
+        // them. The writes take both locks, on this thread, so they could
+        // not return if the first step had kept one.
+        let folder = folder();
+        let store = open_small(&folder);
+        for key in [10u64, 20, 30] {
+            store.put(key, b"first").expect("put");
+        }
+        // The keys 10 and 20 are in a bucket file, the key 30 is in memory.
+        assert_eq!(store.counts().bucket_files, 1);
+        let all = range(0, u64::MAX);
+        let point = range(30, 30);
+        let scan = store.snapshot(&all);
+        let get = store.snapshot(&point);
+
+        // Flushes, splits of ranges and save points: every key is put
+        // again or deleted, and new keys are put.
+        store.delete(10).expect("delete");
+        store.put(30, b"later").expect("put");
+        for key in [20u64, 40, 50, 60, 5, 25, 35, 45] {
+            store.put(key, b"later").expect("put");
+        }
+        assert!(store.state().open.len() > 1);
+        assert!(store.counts().bucket_files > 4);
+        assert!(folder.path().join(store_list::FILE_NAME).is_file());
+
+        // The second step reads the files of the first, and gives the
+        // store as it was then.
+        let scanned = store
+            .read_files(scan, &all, &store.files_read_by_scan)
+            .expect("read the files");
+        let scanned: Vec<(u64, Option<Vec<u8>>)> = scanned
+            .into_iter()
+            .map(|(key, (value, _))| (key, value))
+            .collect();
+        let first = Some(b"first".to_vec());
+        assert_eq!(
+            scanned,
+            [
+                (10, first.clone()),
+                (20, first.clone()),
+                (30, first.clone())
+            ]
+        );
+        let mut got = store
+            .read_files(get, &point, &store.files_read_by_get)
+            .expect("read the files");
+        assert_eq!(got.remove(&30), Some((first, 3)));
+        // One file was read for the scan, and none for the key in memory.
+        assert_eq!(store.counts().files_read_by_scan, 1);
+        assert_eq!(store.counts().files_read_by_get, 0);
+
+        // A read that starts now gives the store of now.
+        assert_eq!(store.get(10).expect("get"), None);
+        assert_eq!(store.get(30).expect("get"), Some(b"later".to_vec()));
+        assert_eq!(store.scan(all).expect("scan").len(), 9);
+    }
+
+    #[test]
+    fn a_read_goes_on_while_a_thread_holds_the_writer_lock() {
+        // A write holds the writer lock while it writes to the log and to
+        // bucket files. `get`, `scan` and `counts` do not take that lock.
+        let folder = folder();
+        let store = open_small(&folder);
+        for key in [10u64, 20, 30] {
+            store.put(key, b"value").expect("put");
+        }
+        let writer = store.writer();
+        assert_eq!(store.get(10).expect("get"), Some(b"value".to_vec()));
+        assert_eq!(store.get(30).expect("get"), Some(b"value".to_vec()));
+        assert_eq!(store.scan(range(0, u64::MAX)).expect("scan").len(), 3);
+        assert_eq!(store.counts().bucket_files, 1);
+        drop(writer);
+    }
+
+    #[test]
+    fn readers_see_whole_writes_in_order_through_flushes_and_save_points() {
+        // The write `n` puts the key `n % 8` with the value `n`. So after
+        // the first `m` writes the key `k` holds the highest `n` below `m`
+        // with `n % 8 == k`, and a scan of that moment gives `m` back: its
+        // highest value is `m - 1`, and every other key holds the last
+        // write before that one.
+        const WRITES: u64 = 400;
+        const KEYS: u64 = 8;
+        let folder = folder();
+        let store = open_small(&folder);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let all = range(0, u64::MAX);
+        let value_of = |bytes: &[u8]| -> u64 {
+            let text = std::str::from_utf8(bytes).expect("a number");
+            text.parse().expect("a number")
+        };
+        // The number of writes a scan result is the store after.
+        let writes_in = |scanned: &[(u64, Vec<u8>)]| -> u64 {
+            let values = scanned.iter().map(|(_, value)| value_of(value));
+            let writes = values.max().map_or(0, |highest| highest + 1);
+            let expected: Vec<(u64, Vec<u8>)> = (0..KEYS)
+                .filter_map(|key| {
+                    let last = (0..writes).rev().find(|n| n % KEYS == key)?;
+                    Some((key, format!("{last:05}").into_bytes()))
+                })
+                .collect();
+            assert_eq!(scanned, expected, "not the store after {writes} writes");
+            writes
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let mut seen = 0;
+                    let mut finished = false;
+                    while !finished {
+                        // Read before the scan: the scan after the last
+                        // write is then checked too.
+                        finished = done.load(Ordering::SeqCst);
+                        let writes = writes_in(&store.scan(all).expect("scan"));
+                        assert!(writes >= seen, "{writes} writes after {seen}");
+                        seen = writes;
+                        // A key never goes back to an older value.
+                        let got = store.get(seen % KEYS).expect("get");
+                        let got = got.map_or(0, |value| value_of(&value) + 1);
+                        assert!(got + KEYS > seen, "the value {got} after {seen} writes");
+                        store.counts();
+                    }
+                    assert_eq!(seen, WRITES);
+                });
+            }
+            for n in 0..WRITES {
+                let value = format!("{n:05}");
+                store.put(n % KEYS, value.as_bytes()).expect("put");
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        // Flushes, splits and save points happened while the readers read.
+        assert!(store.counts().bucket_files >= WRITES / 2);
+        assert!(store.state().open.len() > 1);
+        assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
     }
 }

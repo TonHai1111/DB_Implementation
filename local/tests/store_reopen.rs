@@ -46,7 +46,7 @@ fn contents(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 /// A closed store with a capacity of 2 that holds the keys 1, 2 and 3: two
 /// bucket files, the list and the empty log.
 fn closed_store(folder: &Path) -> Result<(), Error> {
-    let mut store = Store::open_with(folder, one_open_bucket(2))?;
+    let store = Store::open_with(folder, one_open_bucket(2))?;
     store.put(1, b"one")?;
     store.put(2, b"two")?;
     store.put(3, b"three")?;
@@ -71,13 +71,13 @@ fn a_closed_store_gives_its_data_back_when_it_is_opened_again() -> Result<(), Er
     let options = one_open_bucket(4);
 
     // Ten entries: two full buckets, and two entries in the open bucket.
-    let mut store = Store::open_with(folder.path(), options)?;
+    let store = Store::open_with(folder.path(), options)?;
     for key in [50u64, 10, 90, 30, 70, 20, 80, 40, 60, 0] {
         store.put(key, format!("value {key}").as_bytes())?;
     }
     store.close()?;
 
-    let mut store = Store::open_with(folder.path(), options)?;
+    let store = Store::open_with(folder.path(), options)?;
     for key in (0..=90u64).step_by(10) {
         assert_eq!(store.get(key)?, Some(format!("value {key}").into_bytes()));
     }
@@ -113,13 +113,13 @@ fn a_store_that_is_dropped_without_close_keeps_what_it_wrote_since_open() -> Res
     closed_store(folder.path())?;
 
     // Three more entries, two of them in a bucket file, and no close.
-    let mut store = Store::open_with(folder.path(), one_open_bucket(2))?;
+    let store = Store::open_with(folder.path(), one_open_bucket(2))?;
     store.put(1, b"newer")?;
     store.put(7, b"seven")?;
     store.put(8, b"eight")?;
     drop(store);
 
-    let mut store = Store::open_with(folder.path(), one_open_bucket(2))?;
+    let store = Store::open_with(folder.path(), one_open_bucket(2))?;
     assert_eq!(store.counts().log_records_applied, 3);
     let expected = [
         (1u64, b"newer".to_vec()),

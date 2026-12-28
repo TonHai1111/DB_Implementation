@@ -50,7 +50,7 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
     let keys = keys(config.pattern, config.keys, config.seed);
 
     // Put the keys, and close.
-    let mut store = Store::open_with(folder, options)?;
+    let store = Store::open_with(folder, options)?;
     let started = Instant::now();
     for &key in &keys {
         store.put(key, &value_of(key))?;

@@ -24,7 +24,7 @@ fn everything() -> Interval {
 fn writes_are_not_forced_to_disk_unless_the_option_is_on() -> Result<(), Error> {
     assert!(!Options::default().sync_writes);
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open(folder.path())?;
+    let store = Store::open(folder.path())?;
     store.put(1, b"one")?;
     store.delete(1)?;
     assert_eq!(store.counts().log_forced_to_disk, 0);
@@ -35,7 +35,7 @@ fn writes_are_not_forced_to_disk_unless_the_option_is_on() -> Result<(), Error> 
 fn the_count_of_forcings_is_0_with_the_option_off_and_the_writes_with_it_on() -> Result<(), Error> {
     for sync_writes in [false, true] {
         let folder = tempfile::tempdir().expect("a temporary folder");
-        let mut store = Store::open_with(folder.path(), options(sync_writes))?;
+        let store = Store::open_with(folder.path(), options(sync_writes))?;
         assert_eq!(store.counts().log_forced_to_disk, 0);
 
         // 10 puts and 3 deletes: full buckets are written on the way.
@@ -70,7 +70,7 @@ fn a_dropped_store_has_its_writes_under_both_settings_and_counts_from_0_again() 
 {
     for sync_writes in [false, true] {
         let folder = tempfile::tempdir().expect("a temporary folder");
-        let mut store = Store::open_with(folder.path(), options(sync_writes))?;
+        let store = Store::open_with(folder.path(), options(sync_writes))?;
         for key in 0..6u64 {
             store.put(key, b"value")?;
         }
@@ -78,7 +78,7 @@ fn a_dropped_store_has_its_writes_under_both_settings_and_counts_from_0_again() 
         // A crash of the program: no close.
         drop(store);
 
-        let mut store = Store::open_with(folder.path(), options(sync_writes))?;
+        let store = Store::open_with(folder.path(), options(sync_writes))?;
         // Applying the log again is not a write that forces it.
         assert_eq!(store.counts().log_records_applied, 7);
         assert_eq!(store.counts().log_forced_to_disk, 0);
@@ -96,18 +96,18 @@ fn a_dropped_store_has_its_writes_under_both_settings_and_counts_from_0_again() 
 #[test]
 fn the_setting_is_that_of_the_open_and_a_folder_takes_either() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), options(true))?;
+    let store = Store::open_with(folder.path(), options(true))?;
     store.put(1, b"one")?;
     store.put(2, b"two")?;
     assert_eq!(store.counts().log_forced_to_disk, 2);
     drop(store);
 
-    let mut store = Store::open_with(folder.path(), options(false))?;
+    let store = Store::open_with(folder.path(), options(false))?;
     store.put(3, b"three")?;
     assert_eq!(store.counts().log_forced_to_disk, 0);
     store.close()?;
 
-    let mut store = Store::open_with(folder.path(), options(true))?;
+    let store = Store::open_with(folder.path(), options(true))?;
     store.put(4, b"four")?;
     assert_eq!(store.counts().log_forced_to_disk, 1);
     assert_eq!(store.scan(everything())?.len(), 4);
@@ -123,7 +123,7 @@ fn a_save_point_the_store_makes_by_itself_is_not_counted() -> Result<(), Error> 
         max_log_bytes: 100,
         ..options(true)
     };
-    let mut store = Store::open_with(folder.path(), options)?;
+    let store = Store::open_with(folder.path(), options)?;
     for key in 0..50u64 {
         store.put(key, &key.to_le_bytes())?;
     }
@@ -152,14 +152,14 @@ fn an_open_with_the_option_does_not_build_on_the_log_of_the_store_before() -> Re
             drop(store);
             empty
         };
-        let mut store = Store::open_with(folder.path(), options(false))?;
+        let store = Store::open_with(folder.path(), options(false))?;
         store.put(1, b"one")?;
         store.delete(2)?;
         drop(store);
         let left = log_len(folder.path());
         assert!(left > empty);
 
-        let mut store = Store::open_with(folder.path(), options(sync_writes))?;
+        let store = Store::open_with(folder.path(), options(sync_writes))?;
         assert_eq!(store.counts().log_records_applied, 2);
         assert_eq!(store.counts().log_forced_to_disk, 0);
         let list = folder.path().join("store-list");
@@ -192,7 +192,7 @@ fn a_new_store_in_folders_that_are_missing_opens_under_both_settings() -> Result
     for sync_writes in [false, true] {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let path = folder.path().join("a").join("b");
-        let mut store = Store::open_with(&path, options(sync_writes))?;
+        let store = Store::open_with(&path, options(sync_writes))?;
         store.put(1, b"one")?;
         drop(store);
         let store = Store::open_with(&path, options(sync_writes))?;

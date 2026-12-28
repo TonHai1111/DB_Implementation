@@ -31,7 +31,7 @@ fn get(store: &Store, key: u64) -> Result<Option<String>, Error> {
 #[test]
 fn the_newest_value_comes_back_wherever_the_old_and_the_new_one_are() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), one_open_bucket(3))?;
+    let store = Store::open_with(folder.path(), one_open_bucket(3))?;
 
     // Old and new value are both in the open bucket.
     store.put(1, b"first")?;
@@ -62,7 +62,7 @@ fn the_newest_value_comes_back_wherever_the_old_and_the_new_one_are() -> Result<
 #[test]
 fn a_key_put_many_times_across_many_flushes_returns_the_last_value() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), one_open_bucket(4))?;
+    let store = Store::open_with(folder.path(), one_open_bucket(4))?;
 
     // Three keys take turns, 40 puts each: 120 entries, 30 bucket files.
     for round in 0..40u64 {
@@ -82,7 +82,7 @@ fn a_key_put_many_times_across_many_flushes_returns_the_last_value() -> Result<(
 #[test]
 fn a_newer_value_can_be_shorter_longer_or_empty() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let mut store = Store::open_with(folder.path(), one_open_bucket(2))?;
+    let store = Store::open_with(folder.path(), one_open_bucket(2))?;
     store.put(1, b"a value of some length")?;
     store.put(1, b"x")?;
     assert_eq!(store.get(1)?, Some(b"x".to_vec()));

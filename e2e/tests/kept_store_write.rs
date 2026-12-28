@@ -53,7 +53,7 @@ fn write_the_store_of_today(folder: &Path) {
         ..Options::default()
     };
 
-    let mut store = Store::open_with(folder, options).expect("the store opens");
+    let store = Store::open_with(folder, options).expect("the store opens");
     // The first bucket fills and becomes `bucket-000001`. Its range is
     // split at 30: one open bucket owns 0 to 29, the other 30 and above.
     store.put(10, b"ten").expect("put");
@@ -74,7 +74,7 @@ fn write_the_store_of_today(folder: &Path) {
     // The save point writes `bucket-000004` and the list.
     store.close().expect("the store closes");
 
-    let mut store = Store::open_with(folder, options).expect("the store opens again");
+    let store = Store::open_with(folder, options).expect("the store opens again");
     store.put(70, b"seventy").expect("put");
     store.delete(10).expect("delete");
     store.put(60, b"sixty again").expect("put");

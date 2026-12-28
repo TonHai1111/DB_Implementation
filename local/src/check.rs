@@ -308,7 +308,7 @@ mod tests {
             max_open_buckets: 1,
             ..Options::default()
         };
-        let mut store = Store::open_with(folder.path(), options).expect("open the store");
+        let store = Store::open_with(folder.path(), options).expect("open the store");
         for key in [10, 20, 30, 40] {
             store.put(key, b"value").expect("put");
         }
@@ -359,7 +359,7 @@ mod tests {
             bucket_capacity: 2,
             ..Options::default()
         };
-        let mut store = Store::open_with(folder.path(), options).expect("open the store");
+        let store = Store::open_with(folder.path(), options).expect("open the store");
         for key in 1..=5 {
             store.put(key, b"value").expect("put");
         }
@@ -525,7 +525,7 @@ mod tests {
     #[test]
     fn a_log_with_a_half_written_end_is_reported_with_its_good_bytes() {
         let folder = folder();
-        let mut store = Store::open(folder.path()).expect("open the store");
+        let store = Store::open(folder.path()).expect("open the store");
         store.put(1, b"one").expect("put");
         let good = fs::metadata(folder.path().join("store-log"))
             .expect("the log")
@@ -590,7 +590,7 @@ mod tests {
             bucket_capacity: 2,
             ..Options::default()
         };
-        let mut store = Store::open_with(folder.path(), options).expect("open the store");
+        let store = Store::open_with(folder.path(), options).expect("open the store");
         for key in 1..=5 {
             store.put(key, b"value").expect("put");
         }
