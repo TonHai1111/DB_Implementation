@@ -7,6 +7,8 @@ use crate::faulty::FaultyStore;
 use crate::memory::MemoryStore;
 use crate::pli::PliStore;
 use crate::redb::RedbStore;
+#[cfg(feature = "rocksdb")]
+use crate::rocksdb::RocksdbStore;
 
 /// A key-value store, as the comparison program uses it. The program uses a
 /// store through this trait and in no other way.
@@ -43,8 +45,21 @@ pub trait KvStore {
 }
 
 /// The names of the stores there are, in the order the program lists them.
-/// The last is there for testing the check, and is never a default.
+/// The last is there for testing the check, and is never a default. This is
+/// the list of a program built without the feature `rocksdb`.
+#[cfg(not(feature = "rocksdb"))]
 pub(crate) const STORE_NAMES: [&str; 4] = ["pli", "memory", "redb", "faulty"];
+
+/// The names of the stores there are, in the order the program lists them.
+/// The last is there for testing the check, and is never a default. This is
+/// the list of a program built with the feature `rocksdb`.
+#[cfg(feature = "rocksdb")]
+pub(crate) const STORE_NAMES: [&str; 5] = ["pli", "memory", "redb", "rocksdb", "faulty"];
+
+/// The name of the store that is there only in a program built with the
+/// feature `rocksdb`. A program built without it knows the name, to say so.
+#[cfg(not(feature = "rocksdb"))]
+pub(crate) const NOT_BUILT: &str = "rocksdb";
 
 /// The store of this name, closed, with the settings of `config`. `None`
 /// for a name that is not in [`STORE_NAMES`].
@@ -56,6 +71,8 @@ pub(crate) fn store_by_name(name: &str, config: &Config) -> Option<Box<dyn KvSto
         ))),
         "memory" => Some(Box::new(MemoryStore::new())),
         "redb" => Some(Box::new(RedbStore::new())),
+        #[cfg(feature = "rocksdb")]
+        "rocksdb" => Some(Box::new(RocksdbStore::new())),
         "faulty" => Some(Box::new(FaultyStore::new())),
         _ => None,
     }
@@ -77,6 +94,21 @@ mod tests {
             assert_eq!(store.name(), name);
         }
         assert!(store_by_name("leveldb", &Config::default()).is_none());
+    }
+
+    #[cfg(not(feature = "rocksdb"))]
+    #[test]
+    fn a_program_built_without_rocksdb_has_no_store_of_that_name() {
+        assert_eq!(STORE_NAMES, ["pli", "memory", "redb", "faulty"]);
+        assert!(store_by_name(NOT_BUILT, &Config::default()).is_none());
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn a_program_built_with_rocksdb_has_the_store_before_the_one_for_testing() {
+        assert_eq!(STORE_NAMES, ["pli", "memory", "redb", "rocksdb", "faulty"]);
+        let store = store_by_name("rocksdb", &Config::default()).expect("a store");
+        assert_eq!(store.name(), "rocksdb");
     }
 
     #[test]

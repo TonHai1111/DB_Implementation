@@ -9,6 +9,11 @@ publish = false
 pli-local = { path = "../local" }
 pli-bench = { path = "../bench" }
 redb = "5.0.1"
+rocksdb = { version = "0.25.0", default-features = false, optional = true }
+
+[features]
+# RocksDB, compiled from source, which takes minutes. Off by default.
+rocksdb = ["dep:rocksdb"]
 
 [dev-dependencies]
 tempfile = "3"

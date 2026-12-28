@@ -313,7 +313,16 @@ fn in_one_process_the_bytes_written_and_the_memory_are_not_measured() {
     assert_eq!(run.status.code(), Some(0));
     let output = text(&run.stdout);
     let lines: Vec<&str> = output.lines().collect();
-    for (row, name) in lines[7..10].iter().zip(["pli", "memory", "redb"]) {
+    // The stores of the default list: RocksDB is the fourth of a program
+    // built with it. The rows come after the workload, a line of settings
+    // for each store, an empty line, the headings and the dashes.
+    #[cfg(not(feature = "rocksdb"))]
+    let stores = ["pli", "memory", "redb"];
+    #[cfg(feature = "rocksdb")]
+    let stores = ["pli", "memory", "redb", "rocksdb"];
+    let first = stores.len() + 4;
+    assert_eq!(lines[first + stores.len()], "", "{output}");
+    for (row, name) in lines[first..first + stores.len()].iter().zip(stores) {
         let cells = cells(row);
         assert_eq!(cells.len(), 23, "{output}");
         assert_eq!(cells[0], name);
@@ -348,7 +357,11 @@ fn help_prints_the_usage_text_with_every_option() {
     ] {
         assert!(usage.contains(option), "{option}");
     }
+    // The default list has RocksDB when the program is built with it.
+    #[cfg(not(feature = "rocksdb"))]
     assert!(usage.contains("[pli,memory,redb]"), "{usage}");
+    #[cfg(feature = "rocksdb")]
+    assert!(usage.contains("[pli,memory,redb,rocksdb]"), "{usage}");
 }
 
 #[test]
@@ -356,10 +369,81 @@ fn an_unknown_store_name_is_one_line_on_the_error_output_and_the_exit_code_is_2(
     let run = pli_compare(&["--stores", "pli,leveldb"]);
     assert_eq!(run.status.code(), Some(2));
     assert_eq!(text(&run.stdout), "");
+    #[cfg(not(feature = "rocksdb"))]
+    let names = "pli or memory or redb or faulty";
+    #[cfg(feature = "rocksdb")]
+    let names = "pli or memory or redb or rocksdb or faulty";
     assert_eq!(
         text(&run.stderr),
-        "pli-compare: unknown store \"leveldb\": use pli or memory or redb or faulty\n"
+        format!("pli-compare: unknown store \"leveldb\": use {names}\n")
     );
+}
+
+/// The program without RocksDB knows the name, and says how to get it.
+#[cfg(not(feature = "rocksdb"))]
+#[test]
+fn the_store_rocksdb_in_a_program_built_without_it_is_one_line_and_the_exit_code_is_2() {
+    let run = pli_compare(&["--stores", "pli,rocksdb"]);
+    assert_eq!(run.status.code(), Some(2));
+    assert_eq!(text(&run.stdout), "");
+    assert_eq!(
+        text(&run.stderr),
+        "pli-compare: the store \"rocksdb\" is not in this program, which was built without \
+         RocksDB: build it with cargo build --release -p pli-compare --features rocksdb\n"
+    );
+}
+
+/// The program with RocksDB: the default list has four stores, each in a
+/// process of its own, and all four agree.
+#[cfg(feature = "rocksdb")]
+#[test]
+fn the_default_stores_of_a_program_built_with_rocksdb_are_four_and_all_agree() {
+    let run = pli_compare(&[
+        "--keys",
+        "300",
+        "--lookups",
+        "20",
+        "--scans",
+        "3",
+        "--scan-widths",
+        "5,50",
+        "--value-size",
+        "16",
+        "--bucket-capacity",
+        "16",
+        "--check-keys",
+        "100",
+    ]);
+    assert_eq!(text(&run.stderr), "");
+    assert_eq!(run.status.code(), Some(0));
+    let output = text(&run.stdout);
+    let lines: Vec<&str> = output.lines().collect();
+    assert!(
+        lines[4].starts_with("settings of rocksdb: RocksDB "),
+        "{output}"
+    );
+    assert_eq!(lines[5], "");
+    let counts = |row: &str| -> Vec<String> {
+        let cells: Vec<&str> = row.split_whitespace().collect();
+        cells[cells.len() - 9..]
+            .iter()
+            .map(|cell| cell.to_string())
+            .collect()
+    };
+    for (row, name) in lines[8..12]
+        .iter()
+        .zip(["pli", "memory", "redb", "rocksdb"])
+    {
+        assert!(row.starts_with(&format!("{name} ")), "{output}");
+        assert_eq!(
+            counts(row),
+            ["300", "10", "10", "15", "150", "10", "10", "3", "3"],
+            "{output}"
+        );
+    }
+    assert_eq!(lines[12], "");
+    assert!(!output.contains("left out"), "{output}");
+    assert!(!output.contains("failed"), "{output}");
 }
 
 #[test]

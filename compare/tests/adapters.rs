@@ -1,6 +1,7 @@
 //! The tests every adapter must pass. They are written once, over the
 //! trait `KvStore`, and run for each store that is compared: `pli`,
-//! `memory` and `redb`.
+//! `memory` and `redb`, and `rocksdb` when the program is built with the
+//! feature `rocksdb`.
 //!
 //! A test gets a closed store and a new folder, and uses the store through
 //! the trait only. A store that is closed and opened again is the same
@@ -9,6 +10,8 @@
 
 use std::path::Path;
 
+#[cfg(feature = "rocksdb")]
+use pli_compare::RocksdbStore;
 use pli_compare::{KvStore, MemoryStore, PliStore, RedbStore};
 
 /// Runs `test` on the store, in a new folder that is removed afterwards.
@@ -264,3 +267,5 @@ macro_rules! every_adapter_test {
 every_adapter_test!(pli, PliStore::new(8, 2));
 every_adapter_test!(memory, MemoryStore::new());
 every_adapter_test!(redb, RedbStore::new());
+#[cfg(feature = "rocksdb")]
+every_adapter_test!(rocksdb, RocksdbStore::new());

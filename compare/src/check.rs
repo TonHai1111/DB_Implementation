@@ -409,6 +409,21 @@ mod tests {
         redb.close().expect("close");
     }
 
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn rocksdb_agrees_and_is_left_closed_with_the_data_of_the_check() {
+        let check = Check::new(SEED, KEYS);
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let mut rocksdb = crate::rocksdb::RocksdbStore::new();
+        assert_eq!(check.run(&mut rocksdb, folder.path()), Ok(None));
+        rocksdb
+            .open(folder.path())
+            .expect("the check closed the store");
+        let entries: Vec<(u64, Vec<u8>)> = map_of(&check).into_iter().collect();
+        assert_eq!(rocksdb.scan(0, u64::MAX), Ok(entries));
+        rocksdb.close().expect("close");
+    }
+
     /// How a store of the tests is wrong.
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Fault {

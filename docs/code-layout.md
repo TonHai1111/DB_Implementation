@@ -40,7 +40,8 @@ with the performance program `pli-bench`, which has the options
 `--sync-writes`, `--deletes`, `--writers` and `--readers`, and the `cli` crate with the command-line program `pli`,
 and the `compare` crate with the comparison program `pli-compare`, which
 runs one workload against this project's store, a plain map in memory and
-redb, the first store from outside,
+redb, the first store from outside, and against RocksDB when it is built
+with the feature `rocksdb`,
 after a check that each store gives the answers of a plain map,
 a set of tests that every adapter must pass, run for the three stores,
 and its end-to-end tests, a small run for each load pattern with the three
@@ -96,7 +97,8 @@ cli/           crate pli-cli: the command-line program pli, a library
 compare/       crate pli-compare: the comparison program, a library and
                a program that runs one workload against several
                key-value stores and prints one table; so far this
-               project's store and a plain map in memory; before a
+               project's store, a plain map in memory, redb, and
+               RocksDB with the Cargo feature rocksdb; before a
                store is timed, its answers are checked against a
                plain map
 docs/          the roadmap, this file, and file-formats.md: the files of
@@ -124,7 +126,8 @@ pli-local  ─┐
 pli-cloud  ─┘
 pli-bench  ──>  pli-local, and pli-cloud (later)
 pli-cli    ──>  pli-local
-pli-compare ─>  pli-local, pli-bench, and redb from outside the workspace
+pli-compare ─>  pli-local, pli-bench, and from outside the workspace redb,
+                and rocksdb with the feature rocksdb
 pli-e2e    ──>  all of the above
 ```
 
@@ -135,7 +138,9 @@ only, and so does `pli-cli`. `pli-compare` uses `pli-local` and `pli-bench`.
 Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
 all six so far. `pli-compare` is the one crate with a dependency from
 outside the workspace other than `tempfile`: the crate `redb`, in its
-newest released version, 5.0.1, for the store it compares with. No other
+newest released version, 5.0.1, for the store it compares with, and, only
+with its Cargo feature `rocksdb`, the crate `rocksdb`, 0.25.0, with the
+crate's default features off. No other
 crate has any other dependency from
 outside the workspace, and the engine and the stores never depend on a
 store from outside; the CRC-32 of the bucket file is written in
@@ -160,7 +165,8 @@ store from outside; the CRC-32 of the bucket file is written in
   public functions only, and `pli-bench` for `Pattern` and the key
   generator, so that both programs load the same keys for the same pattern,
   count and seed. From outside the workspace it uses the crate `redb`, a
-  store it compares with, and `tempfile` in its tests, and nothing else: it
+  store it compares with, the crate `rocksdb` when the feature `rocksdb` is
+  on, and `tempfile` in its tests, and nothing else: it
   reads its arguments by hand, as `pli-bench` does. A store from outside is
   a dependency of this crate only. Inside it, a store is used through the trait `KvStore` and in no
   other way. Nothing uses it except `pli-e2e`, which runs it at a small
@@ -467,7 +473,40 @@ code: 0, 1 for a store that was left out or a run that failed, 2 for a
 wrong command line. It also has the public trait `KvStore` and the stores
 behind it: the three that are compared, `PliStore`, `MemoryStore` and
 `RedbStore`, and `FaultyStore`, which answers wrongly on purpose, for
-testing the check.
+testing the check. With the feature `rocksdb` there is a fourth store that
+is compared, `RocksdbStore`.
+
+### The feature `rocksdb`
+
+RocksDB is a large C++ program that the crate `rocksdb` compiles from
+source, which takes minutes. So `pli-compare` has a Cargo feature,
+`rocksdb`, that is off by default, with an optional dependency on that
+crate, whose default features are off: no compression library is needed.
+The build needs a C++ compiler and the Clang library; the factory's
+container has both.
+
+- With the feature off, which is what `cargo build`, `cargo clippy` and
+  `cargo test` of the workspace and every CI job use, RocksDB is not
+  compiled, and `src/rocksdb.rs` is not part of the crate. The store name
+  `rocksdb` is refused with one line that says the program was built
+  without RocksDB and how to build it with it, and the exit code 2.
+- With the feature on, `rocksdb` is a store like the others: it is in the
+  list of names and in the default list, after `redb`, and the usage text
+  says so. The tests every adapter must pass run for it, and so does the
+  check that the stores agree.
+- `pli-e2e` has a feature `rocksdb` that turns on the one of `pli-compare`.
+  With it the small runs of `e2e/tests/compare.rs` have four stores.
+- Code and tests that differ between the two are marked with
+  `#[cfg(feature = "rocksdb")]` or `#[cfg(not(feature = "rocksdb"))]`. A
+  test that needs RocksDB has the first; no test is skipped at run time.
+- RocksDB is only required to build on Linux. These are run with the
+  feature on, in the factory's container:
+
+```
+cargo clippy -p pli-compare --features rocksdb --all-targets -- -D warnings
+cargo test -p pli-compare --features rocksdb
+cargo test -p pli-e2e --features rocksdb
+```
 
 By default each store runs in a process of its own: `run` starts the
 program of the caller again once for each store, and that process hands its
@@ -499,6 +538,8 @@ compare/
                    line, the standard output and the error output, and
                    ends with the exit code it returns
     args.rs        Config, the configuration of one run with its defaults,
+                   whose list of stores has rocksdb with the feature
+                   rocksdb, and the message for that name without it,
                    and parse, which reads the command line by hand: the
                    options --stores, --check-keys, --keys, --pattern, --seed,
                    --value-size, --lookups, --scans, --scan-widths,
@@ -509,7 +550,8 @@ compare/
                    store name are refused with a message of one line
     store.rs       KvStore, the one public trait every store is used
                    through: name, settings, open, put, get, scan, close;
-                   the names of the stores, and the store of a name
+                   the names of the stores, and the store of a name;
+                   rocksdb is among them with the feature rocksdb only
     pli.rs         PliStore: the adapter for pli_local::Store, with the
                    bucket capacity and the number of open buckets given
     memory.rs      MemoryStore: the adapter for a BTreeMap, which ignores
@@ -523,6 +565,19 @@ compare/
                    program ends without close, which is weaker than pli;
                    its settings text says this and gives the version of
                    redb, which a test compares with Cargo.lock
+    rocksdb.rs     RocksdbStore: the adapter for RocksDB, an LSM tree
+                   written in C++; part of the crate with the feature
+                   rocksdb only; the default options of RocksDB, with the
+                   database created when it is missing and compression
+                   off; a key is stored as its 8 bytes with the highest
+                   byte first; the log of RocksDB is on and no write is
+                   forced to disk; a scan is an iterator from the low key
+                   to the high key, both included; its settings text
+                   lists these choices and the version of RocksDB, which
+                   a test compares with Cargo.lock; its tests also find a
+                   put in the .log file before the close, and count with
+                   RocksDB's statistics that every write is logged and
+                   none is forced to disk
     faulty.rs      FaultyStore, the store named faulty: the plain map
                    with a wrong value for the first key that is put, in
                    a lookup and in a scan; for testing the check
@@ -589,7 +644,8 @@ compare/
     rng.rs         the generator of the random numbers (SplitMix64)
   tests/
     adapters.rs    the tests every adapter must pass, written once over
-                   KvStore and run for pli, memory and redb: put and get,
+                   KvStore and run for pli, memory and redb, and for
+                   rocksdb with the feature rocksdb: put and get,
                    a put that replaces a value, a key that is not there,
                    a scan in key order with both ends included, a scan of
                    an empty range, the keys 0 and u64::MAX, a value of no
@@ -742,7 +798,9 @@ e2e/
                        test checks for every store that there are as many
                        times as lookups and as scans, that the median is
                        not above the time that 99 in 100 are at or below,
-                       and that this time is not above the longest
+                       and that this time is not above the longest; with
+                       the feature rocksdb of pli-e2e the runs include
+                       rocksdb: four rows, with equal exact counts
     compare_agreement.rs  the stores must agree: a small run of the
                        comparison program, in one process, with this
                        project's store, the plain map and the store named
@@ -884,7 +942,8 @@ cargo run --release -p pli-bench -- --help
 ```
 
 The comparison program is run by hand only, in a release build; no CI job
-runs it, beyond its tests in the jobs above. `README.md` says how to read
+runs it, beyond its tests in the jobs above. Every job builds it without
+the feature `rocksdb`, so no job compiles RocksDB. `README.md` says how to read
 its table:
 
 ```

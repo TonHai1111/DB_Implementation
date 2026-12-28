@@ -12,5 +12,9 @@ pli-bench = { path = "../bench" }
 pli-cli = { path = "../cli" }
 pli-compare = { path = "../compare" }
 
+[features]
+# The comparison program with RocksDB. Off by default.
+rocksdb = ["pli-compare/rocksdb"]
+
 [dev-dependencies]
 tempfile = "3"
