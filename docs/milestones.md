@@ -7,7 +7,8 @@ built. Each milestone ends with something a person can use and measure.
 
 Written 2026-12-27. Milestone 1 is built; its page is
 [`milestone-1.md`](milestone-1.md). Milestone 2 is being built; its page is
-[`milestone-2.md`](milestone-2.md). Milestones 3 to 9 are sketches: their
+[`milestone-2.md`](milestone-2.md). Milestone 3 is planned in detail in
+[`milestone-3.md`](milestone-3.md). Milestones 4 to 9 are sketches: their
 content can still change, and each gets its own detailed page before its first
 issue is written. Their order was agreed by Hai on 2026-12-27; see
 [The order, and what changed](#the-order-and-what-changed). Between
@@ -31,7 +32,7 @@ All four share one engine: buckets, bucket files and the IB-Tree.
 | 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Done 2026-12-27 |
 | 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Being built, issues #38 to #50 |
 | | Skills for the work (a short step, not a milestone) | Have the agent run the tests and read the logs the same way every time | Sketch |
-| 3 | Comparison, first part: the key-value store | See first numbers for the store against another open-source store on the same workloads | Sketch |
+| 3 | Comparison, first part: the key-value store | See first numbers for the store against other open-source stores on the same workloads | Planned, issues #64 to #72 |
 | 4 | Portable columnar database | Keep a table with typed columns on one device, and query it by a range on an indexed column | Sketch |
 | 5 | Comparison, second part: both stores | See, in one report, how the key-value store and the columnar database do against others | Sketch |
 | 6 | Both portable stores, tuned | See both keep up with changing data, and see the comparison improve | Sketch |
@@ -134,16 +135,19 @@ milestones 1 and 2 (Claude's list):
 
 This repository is public, so a skill holds no password, key or private path.
 
-## Milestone 3: comparison, first part: the key-value store (sketch)
+## Milestone 3: comparison, first part: the key-value store (planned)
 
 Asked for by Hai on 2026-12-27: know how the store does against others, to
 see where to improve it. This part is a first look, to get a feeling of where
-the store stands. The full comparison is milestone 5.
+the store stands. The full comparison is milestone 5. The detail is in
+[`milestone-3.md`](milestone-3.md), which Hai agreed to on 2026-12-27; its
+nine issues are #64 to #72.
 
 - **A comparison program.** It runs the same workloads against this store and
-  against each other store, through one small adapter per store. It lives with
-  the performance program in `bench/`. The other stores are used by that crate
-  only, never by the engine or the stores.
+  against each other store, through one small adapter per store. It is a
+  crate of its own, `compare/`, so that the performance program in `bench/`,
+  which runs on every pull request, does not carry other stores. The other
+  stores are used by that crate only, never by the engine or the stores.
 - **Workloads at a real size**: millions of keys in the three load patterns of
   milestone 1, then lookups and range scans.
 - **What is measured**: load speed, lookup and scan time, bytes written to
@@ -173,7 +177,7 @@ install or run. Licences as GitHub showed them on 2026-12-27:
 | ClickHouse | Distributed columnar database | Apache 2.0 | milestone 9 |
 
 Which of them are used is chosen when each part is planned in detail. The
-first part starts with RocksDB, as the LSM tree.
+first part uses RocksDB, as the LSM tree, and redb, as a B-tree store.
 
 Learned indexes such as PGM-index (Apache 2.0) and ALEX (MIT) are index
 structures, not stores. Comparing the IB-Tree with them belongs to milestone 6.
