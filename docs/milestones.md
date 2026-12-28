@@ -117,8 +117,9 @@ calls for it.
 
 This step adds nothing to the stores, so it has no milestone number. It is
 done once, after milestone 2 and before milestone 3. Which skills are written
-is agreed with Hai first. Candidates, from what was done by hand in milestones
-1 and 2 (Claude's list):
+is agreed with Hai first; the proposal is in
+[`skills-step.md`](skills-step.md). Candidates, from what was done by hand in
+milestones 1 and 2 (Claude's list):
 
 - **Run the checks and the tests.** There is no Rust toolchain on the work
   machine, so they run in the factory's container. The skill holds the exact
@@ -127,6 +128,9 @@ is agreed with Hai first. Candidates, from what was done by hand in milestones
 - **Read the log of a factory run** and say where it stopped and why.
 - **Read a failed CI job**, and tell a real failure from a job that GitHub
   cancelled because no machine was free, which is run again.
+- **Sort the reviewer's findings** into small ones, which go back to the
+  factory, and decisions, which go to Hai.
+- **Report where the work stands**, in a few lines.
 
 This repository is public, so a skill holds no password, key or private path.
 
