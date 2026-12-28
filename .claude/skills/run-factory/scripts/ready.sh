@@ -12,7 +12,7 @@ if [ "$(git -C "$repo" branch --show-current)" != "$base" ] || [ -n "$(git -C "$
   echo "NOT READY: the checkout at $repo must be on $base with nothing changed."
   problems=1
 fi
-if pgrep -f "bin/factory (run|watch)" >/dev/null 2>&1; then
+if factory_is_running; then
   echo "NOT READY: the factory is already running. One issue at a time."
   problems=1
 fi
