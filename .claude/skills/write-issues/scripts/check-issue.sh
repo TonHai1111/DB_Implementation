@@ -28,6 +28,9 @@ function rule(words) { print "must: " words; must = 1 }
 function look(words) { print "look: " words }
 /^## Done when/ { in_list = 1; has_list = 1; next }
 /^## / { in_list = 0 }
+# The list ends at the first line that is neither a line of it, nor a
+# sub-line, nor empty: the notes under the list are not lines to tick.
+in_list && !/^- / && !/^[ \t]/ && !/^$/ { in_list = 0 }
 /</ && />/ && /<[A-Za-z][^>]*>/ && !/`[^`]*<[^`]*`/ { placeholder = 1 }
 /issue [0-9]+ of [0-9]+/ { counted = 1 }
 in_list && /^- / {
