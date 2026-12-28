@@ -504,9 +504,10 @@ compare/
                    in the file store.redb in the store's folder; each put
                    is its own write transaction, committed with the
                    setting of redb that does not force it to disk, and
-                   close makes everything durable; its settings text says
-                   this and gives the version of redb, which a test
-                   compares with Cargo.lock
+                   close makes everything durable; a put is lost if the
+                   program ends without close, which is weaker than pli;
+                   its settings text says this and gives the version of
+                   redb, which a test compares with Cargo.lock
     faulty.rs      FaultyStore, the store named faulty: the plain map
                    with a wrong value for the first key that is put, in
                    a lookup and in a scan; for testing the check

@@ -520,12 +520,17 @@ A list is written as `a,b,c`. The keys come from the key generator of
 count and seed. Every other setting of `pli` is the default of the store: it
 keeps its log and does not force a write to disk.
 
-Every store gives the same promise in this comparison: a write survives the
-program ending, not a power cut. For `redb`, each put is its own write
-transaction, committed with `Durability::None`, the setting of redb that
-does not force the commit to disk, and the close makes everything durable.
-Every other setting of redb is its default. The settings line of `redb`
-says this, and gives the version of redb the program is built with.
+No store forces each write to disk in this comparison, but the stores do
+not give the same promise. A confirmed write of `pli` survives the program
+ending in any way, and not a power cut. For `redb`, each put is its own
+write transaction, committed with `Durability::None`, the setting of redb
+that does not force the commit to disk, and the close makes everything
+durable. redb does not persist such a commit until a commit that is forced
+to disk follows it, so the puts since the last durable commit are lost if
+the program ends without close. That is weaker than `pli`; read the
+`puts/s` of the two with this in mind. Every other setting of redb is its
+default. The settings line of `redb` says this, and gives the version of
+redb the program is built with.
 
 The exit code is 0 when every store agreed with the plain map and was
 timed. It is 1 when a store was left out: the table of the other stores is
@@ -541,7 +546,7 @@ table. This is the first command above:
 workload: pattern drifting, keys 20000, seed 1, value size 100, lookups 200, scans 100 of each width, scan widths 100,1000
 settings of pli: bucket capacity 1000, open buckets 16, a save point at 67108864 bytes of log, writes not forced to disk
 settings of memory: a BTreeMap of the standard library, in memory; nothing is written to disk
-settings of redb: redb 5.0.1, one table from a u64 key to bytes in the file store.redb, each put its own write transaction, committed with Durability::None, which does not force it to disk; close makes everything durable: a write survives the program ending, not a power cut
+settings of redb: redb 5.0.1, one table from a u64 key to bytes in the file store.redb, each put its own write transaction, committed with Durability::None, which does not force it to disk; close makes everything durable; the puts since the last durable commit are lost if the program ends without close, which is weaker than pli
 
 store    puts/s  lookups/s  scan 100 (us)  scan 1000 (us)  keys put  lookups found  lookups not found  scan 100 entries  scan 1000 entries
 ------  -------  ---------  -------------  --------------  --------  -------------  -----------------  ----------------  -----------------

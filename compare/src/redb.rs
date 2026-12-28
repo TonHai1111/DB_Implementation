@@ -23,9 +23,12 @@ const TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("entries");
 ///
 /// Each put is its own write transaction, committed with
 /// `Durability::None`, the setting of redb that does not force the commit
-/// to disk. Close makes everything durable. That is the promise the other
-/// stores give in this comparison: a write survives the program ending,
-/// not a power cut. Every other setting is the default of redb.
+/// to disk. Close makes everything durable. This is a weaker promise than
+/// the one of pli, whose confirmed writes survive the program ending in
+/// any way: redb does not persist such a commit until a commit that is
+/// forced to disk follows it, so the puts since the last durable commit
+/// are lost if the program ends without close. Every other setting is the
+/// default of redb.
 #[derive(Debug, Default)]
 pub struct RedbStore {
     database: Option<Database>,
@@ -66,8 +69,9 @@ impl KvStore for RedbStore {
         format!(
             "redb {VERSION}, one table from a u64 key to bytes in the file {FILE_NAME}, \
              each put its own write transaction, committed with Durability::None, which \
-             does not force it to disk; close makes everything durable: a write survives \
-             the program ending, not a power cut"
+             does not force it to disk; close makes everything durable; the puts since \
+             the last durable commit are lost if the program ends without close, which is \
+             weaker than pli"
         )
     }
 
@@ -142,7 +146,16 @@ mod tests {
         assert!(settings.contains("each put its own write transaction"));
         assert!(settings.contains("does not force it to disk"), "{settings}");
         assert!(settings.contains("close makes everything durable"));
-        assert!(settings.contains("survives the program ending, not a power cut"));
+        // The text must not promise what redb does not give: a put is
+        // lost when the program ends without close.
+        assert!(
+            settings.contains(
+                "the puts since the last durable commit are lost if the program ends \
+                 without close, which is weaker than pli"
+            ),
+            "{settings}"
+        );
+        assert!(!settings.contains("survives"), "{settings}");
         assert_eq!(settings.lines().count(), 1);
     }
 

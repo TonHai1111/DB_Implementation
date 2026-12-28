@@ -134,6 +134,10 @@ fn small_run(pattern: Pattern) {
         redb_settings.contains("does not force it to disk; close makes everything durable"),
         "{output}"
     );
+    assert!(
+        redb_settings.contains("lost if the program ends without close, which is weaker than pli"),
+        "{output}"
+    );
 
     // Every store passed the check that the stores agree: none was left
     // out, so each has a row of numbers. The check of each store had a
