@@ -36,7 +36,7 @@ if [ "$(git branch --show-current)" != "$base" ] || [ -n "$(git status --porcela
   echo "RESULT: not started: the checkout at $repo must be on $base with nothing changed"
   exit 2
 fi
-if pgrep -f "bin/factory (run|watch)" >/dev/null 2>&1; then
+if factory_is_running; then
   echo "RESULT: not started: the factory is already running. One issue at a time."
   exit 2
 fi
@@ -54,4 +54,6 @@ fi
 finish "$pr"
 # Open, not a draft, nothing failed: only cancelled or unfinished jobs are
 # in the way. watch-pr.sh starts them again and lets the factory merge.
-exec "$(dirname "$0")/watch-pr.sh" "$pr"
+# "$here" is the full path of this folder. "$0" may be a path from the
+# folder the script was started in, and this script has changed folder.
+exec "$here/watch-pr.sh" "$pr"
