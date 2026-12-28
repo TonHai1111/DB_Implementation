@@ -30,6 +30,11 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 2
 fi
 
+if ! docker info >/dev/null 2>&1; then
+  echo "run.sh: cargo is not installed and Docker is not running. Start Docker and try again." >&2
+  exit 2
+fi
+
 image=${PLI_IMAGE:-}
 if [ -z "$image" ]; then
   # The mini factory names the image after the folder of the main checkout

@@ -89,6 +89,7 @@ The crates, as `Cargo.toml` at the root lists them:
 
 - "neither cargo nor docker is installed": say so and stop. Do not install a
   toolchain.
+- "Docker is not running": say so and stop; the user starts it.
 - "the image ... is not built": the factory's container image is missing.
   It is built with the mini factory, `factory build-image --repo <this
   repository>`. Ask before building it.

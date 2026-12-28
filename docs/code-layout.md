@@ -678,6 +678,10 @@ opened in. A person can run the scripts by hand.
                one test; scripts/run.sh runs a cargo command directly or
                in the factory's container, scripts/checks.sh runs the
                commands of .sandcastle/factory.json
+  run-bench/   run the performance program for the three load patterns
+               and read its table: scripts/bench.sh builds pli-bench in
+               release mode, runs it and ends with a summary; it uses
+               run.sh of run-tests
 ```
 
 Rules for a skill:
