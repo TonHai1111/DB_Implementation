@@ -27,7 +27,10 @@ files, a test of the engine's log and a test of recovery after a store is
 dropped without a close, run under both settings of the option to force
 writes to disk, and a test of the lock on the store's folder, and a session of the
 command-line program, and a test that kills a program that writes to a
-store, at many moments, and checks the store each time, and the
+store, at many moments, and checks the store each time, and a test that
+reads the two kept stores under `e2e/tests/data/`, and a check that no code
+of a file format uses the byte order or the number sizes of the machine,
+and the
 `bench` crate
 with the performance program `pli-bench`, which has the option
 `--sync-writes`, and the `cli` crate with the command-line program `pli`.
@@ -78,7 +81,10 @@ bench/         crate pli-bench: the performance program, a library
 cli/           crate pli-cli: the command-line program pli, a library
                with one function that runs a command and a program
                that calls it: put, get, delete, scan, stats, check
-docs/          the roadmap and this file
+docs/          the roadmap, this file, and file-formats.md: the files of
+               a store folder and the rule for a change of a format
+.gitattributes marks everything under e2e/tests/data/ as binary, so git
+               changes no byte of it on any system
 .github/       the CI workflow (workflows/ci.yml)
 cpp/ python/ simulation/ data/ results/    the papers' research code
 ```
@@ -459,7 +465,36 @@ e2e/
                        given and read with --hex, stats, and check on the
                        sound store; then one byte of a bucket file is
                        damaged, and check reports it with exit code 1
+    kept_store.rs      the kept stores: each folder under data/ is copied
+                       to a temporary folder, the copy is checked and
+                       opened, and every key and a scan of the whole key
+                       range are compared with the content written out in
+                       the test; the format versions of the kept files;
+                       the entry in .gitattributes; it never writes into
+                       the repository
+    kept_store_write.rs  the one test that is ignored in normal runs: it
+                       wrote the folders under data/, writes only a
+                       folder that is missing, and its documentation says
+                       how to run it
+    portable_bytes.rs  a check of the source text of pli-engine and
+                       pli-local: no to_ne_bytes or from_ne_bytes, no
+                       usize written or read as it is, every number read
+                       is a u32 or a u64 in little-endian byte order
+    data/              the kept stores: small store folders, about one
+                       kilobyte each, written once, committed, and never
+                       written again; git treats them as binary
+      store-bucket-2-list-2-log-1/   the formats of today: bucket files of
+                       version 2 with puts and deletes, the list, the
+                       file `lock`, and a log with writes that are in no
+                       bucket file, as after a crash
+      store-bucket-1-list-2/   the formats of milestone 1: bucket files of
+                       version 1 and a list of version 2, with no log
 ```
+
+[`file-formats.md`](file-formats.md) lists the files of a store folder with
+their format versions, and states the rule: a change of a format gets a new
+version number, every older version is still read, and a new kept store is
+added under `e2e/tests/data/` next to the old ones, which stay.
 
 ## The three kinds of test
 
@@ -479,6 +514,10 @@ Rules for all of them:
   that changes no behaviour, such as documentation or settings, says so.
 - A bug fix starts with a test that fails because of the bug.
 - A test that writes files uses a temporary folder and never the repository.
+  The one exception is `e2e/tests/kept_store_write.rs`, which writes a new
+  kept store into `e2e/tests/data/`: a kept store has to be committed, so it
+  cannot be made in a temporary folder. That test is ignored in normal runs
+  and never writes into a folder that is there.
 - Test inputs in git stay small (a few kilobytes). Large datasets are not
   committed; see `data/README.md`.
 - Unit and integration tests are fast and need nothing outside the machine: no

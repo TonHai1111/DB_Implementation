@@ -1,0 +1,179 @@
+//! The kept stores: store folders that were written once, are committed
+//! under `e2e/tests/data/`, and must be read by every build on every system.
+//! One is in the formats of today and one in the formats of milestone 1.
+//!
+//! Each folder is copied to a temporary folder and the copy is opened, so
+//! this test never writes into the repository. Every key and a scan of the
+//! whole key range are compared with the content written out here.
+//!
+//! The folders are never written again. `kept_store_write.rs` wrote them,
+//! and `docs/file-formats.md` says when a new folder is added next to them.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use pli_local::{check, Interval, Store};
+
+/// Written by the code of issue 47: bucket files of version 2 with puts and
+/// deletes, a list of version 2, and a log of version 1 that holds writes
+/// which are in no bucket file, as a store has after a crash.
+const TODAY: &str = "store-bucket-2-list-2-log-1";
+
+/// In the formats of milestone 1: bucket files of version 1 and a list of
+/// version 2, with no log.
+const MILESTONE_1: &str = "store-bucket-1-list-2";
+
+/// The folder of the kept stores in the repository.
+fn data_folder() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("data")
+}
+
+/// The names of the files in a folder, sorted.
+fn file_names(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .expect("the folder is read")
+        .map(|entry| {
+            let name = entry.expect("an entry of the folder").file_name();
+            name.to_string_lossy().into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Copies the kept store `name` into a new temporary folder.
+fn copy_of(name: &str) -> tempfile::TempDir {
+    let from = data_folder().join(name);
+    let to = tempfile::tempdir().expect("a temporary folder");
+    for file in file_names(&from) {
+        fs::copy(from.join(&file), to.path().join(&file)).expect("a file is copied");
+    }
+    to
+}
+
+/// The format version of a file: the four bytes after its marker of eight,
+/// a `u32` in little-endian byte order.
+fn version_of(path: &Path) -> u32 {
+    let bytes = fs::read(path).expect("the file is read");
+    u32::from_le_bytes(bytes[8..12].try_into().expect("four bytes"))
+}
+
+/// Opens the copy and compares every key, keys that are not there, and a
+/// scan of the whole key range with `expected`, which is sorted by key.
+fn assert_holds(folder: &Path, expected: &[(u64, &[u8])], absent: &[u64], log_records: u64) {
+    assert_eq!(check(folder).expect("the folder is checked"), Vec::new());
+
+    let store = Store::open_existing(folder).expect("the kept store opens");
+    assert_eq!(store.counts().log_records_applied, log_records);
+    for &(key, value) in expected {
+        assert_eq!(
+            store.get(key).expect("get"),
+            Some(value.to_vec()),
+            "key {key}"
+        );
+    }
+    for &key in absent {
+        assert_eq!(store.get(key).expect("get"), None, "key {key}");
+    }
+    let everything = Interval::new(0, u64::MAX).expect("low <= high");
+    let all: Vec<(u64, Vec<u8>)> = expected
+        .iter()
+        .map(|&(key, value)| (key, value.to_vec()))
+        .collect();
+    assert_eq!(store.scan(everything).expect("scan"), all);
+    store.close().expect("the store closes");
+
+    // A save point has rewritten the folder in the formats of today.
+    let store = Store::open_existing(folder).expect("the store opens again");
+    assert_eq!(store.scan(everything).expect("scan"), all);
+    store.close().expect("the store closes");
+}
+
+#[test]
+fn the_store_in_the_formats_of_today_is_read() {
+    let kept = data_folder().join(TODAY);
+    assert_eq!(
+        file_names(&kept),
+        [
+            "bucket-000001",
+            "bucket-000002",
+            "bucket-000003",
+            "bucket-000004",
+            "lock",
+            "store-list",
+            "store-log",
+        ]
+    );
+    for bucket in 1..=4 {
+        assert_eq!(version_of(&kept.join(format!("bucket-{bucket:06}"))), 2);
+    }
+    assert_eq!(version_of(&kept.join("store-list")), 2);
+    assert_eq!(version_of(&kept.join("store-log")), 1);
+
+    let copy = copy_of(TODAY);
+    let expected: [(u64, &[u8]); 9] = [
+        (0, b"zero"),
+        (5, b""),
+        (15, &[0x00, 0xFF, 0x0D, 0x0A]),
+        (25, b"twenty\r\nfive"),
+        (30, b"thirty again"),
+        (50, b"fifty"),
+        (60, b"sixty again"),
+        (70, b"seventy"),
+        (u64::MAX, b"the highest key"),
+    ];
+    // 10, 20 and 40 were put and deleted, 99 was deleted and never put, and
+    // the others were never written. The deletes of 20 and 40 are in bucket
+    // files. The log holds five records that are in no bucket file: the
+    // puts of 70, 60 and 15 and the deletes of 10 and 99.
+    assert_holds(copy.path(), &expected, &[1, 10, 20, 40, 99, 1 << 63], 5);
+}
+
+#[test]
+fn the_store_in_the_formats_of_milestone_1_is_read() {
+    let kept = data_folder().join(MILESTONE_1);
+    assert_eq!(
+        file_names(&kept),
+        [
+            "bucket-000001",
+            "bucket-000002",
+            "bucket-000003",
+            "store-list"
+        ]
+    );
+    for bucket in 1..=3 {
+        assert_eq!(version_of(&kept.join(format!("bucket-{bucket:06}"))), 1);
+    }
+    assert_eq!(version_of(&kept.join("store-list")), 2);
+
+    let copy = copy_of(MILESTONE_1);
+    let expected: [(u64, &[u8]); 9] = [
+        (1, b"one"),
+        (2, b"two again"),
+        (3, b"three"),
+        (4, b"four\r\n"),
+        (100, b""),
+        (999, b"nine nine nine"),
+        (1000, b"thousand"),
+        (1 << 63, &[0x00, 0xFF, 0x0D, 0x0A]),
+        (u64::MAX, b"the highest key"),
+    ];
+    // Milestone 1 had no delete: every entry is a put.
+    assert_holds(copy.path(), &expected, &[0, 5, 101, 998, 1001], 0);
+}
+
+/// Git must change no byte of a kept store on any system: no line ending
+/// is converted when the files are checked out.
+#[test]
+fn git_is_told_that_the_kept_stores_are_binary() {
+    let attributes = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(".gitattributes");
+    let text = fs::read_to_string(attributes).expect("the file .gitattributes is read");
+    assert!(
+        text.lines().any(|line| line == "e2e/tests/data/** binary"),
+        "{text}"
+    );
+}
