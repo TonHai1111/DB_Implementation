@@ -99,7 +99,7 @@ finding that comes back after it was sent back once. `run-factory` uses
 ## How it went
 
 The seven skills were written on 2026-12-27, right after milestone 2, each in
-its own pull request: #86, #87, #88 and the four that followed. Each was
+its own pull request: #86, #87, #88 and #90 to #93. Each was
 used by a fresh agent that had only the skill's page and one line of
 request.
 
