@@ -1,11 +1,13 @@
 //! The comparison program at a small size: one run of each load pattern
 //! with this project's store, the plain map and redb, through the library
-//! function of `pli-compare`, on a temporary folder.
+//! function of `pli-compare`, on a temporary folder. With the feature
+//! `rocksdb` of this crate, which turns on the one of `pli-compare`, the
+//! runs include RocksDB as a fourth store.
 //!
 //! The bucket capacity is small, so the store writes bucket files. The
-//! table must have a row for each store, every exact count must be equal
-//! for the three, and it must equal a value worked out here from the
-//! configuration. Every store must pass the check that the stores agree,
+//! table must have a row for each store, three or four, every exact count
+//! must be equal for all of them, and it must equal a value worked out here
+//! from the configuration. Every store must pass the check that the stores agree,
 //! which runs before a store is timed. No timing is checked against a
 //! value: timings are reported and never fail anything.
 //!
@@ -45,6 +47,16 @@ const SCANS: u64 = 20;
 const SCAN_WIDTHS: [u64; 3] = [10, 150, 5_000];
 /// The keys of the check that every store must pass before it is timed.
 const CHECK_KEYS: u64 = 300;
+
+/// The stores of the runs, in the order of the table: three without the
+/// feature `rocksdb`.
+#[cfg(not(feature = "rocksdb"))]
+const STORES: [&str; 3] = ["pli", "memory", "redb"];
+
+/// The stores of the runs, in the order of the table: four with the
+/// feature `rocksdb`.
+#[cfg(feature = "rocksdb")]
+const STORES: [&str; 4] = ["pli", "memory", "redb", "rocksdb"];
 
 /// The columns with the exact counts, and the value each must have.
 fn expected_counts() -> Vec<(String, u64)> {
@@ -132,7 +144,7 @@ fn small_run(pattern: Pattern) {
     let arguments: Vec<String> = [
         "--in-process",
         "--stores",
-        "pli,memory,redb",
+        &STORES.join(","),
         "--check-keys",
         &CHECK_KEYS.to_string(),
         "--keys",
@@ -165,7 +177,7 @@ fn small_run(pattern: Pattern) {
     assert_eq!(String::from_utf8(error_output).expect("text"), "");
     assert_eq!(code, 0, "{pattern}");
 
-    // The settings of the three stores come before the table.
+    // The settings of the stores come before the table.
     let pli_settings =
         format!("settings of pli: bucket capacity {BUCKET_CAPACITY}, open buckets {OPEN_BUCKETS},");
     assert!(output.contains(&pli_settings), "{output}");
@@ -183,6 +195,23 @@ fn small_run(pattern: Pattern) {
         redb_settings.contains("lost if the program ends without close, which is weaker than pli"),
         "{output}"
     );
+    // RocksDB says which version it is and which choices were made.
+    #[cfg(feature = "rocksdb")]
+    {
+        let settings = output
+            .lines()
+            .find(|line| line.starts_with("settings of rocksdb: RocksDB "))
+            .expect("the settings of rocksdb");
+        for choice in [
+            "the default options of RocksDB with two changes",
+            "compression is off",
+            "its 8 bytes with the highest byte first",
+            "the log of RocksDB is on, and no write is forced to disk",
+            "both included",
+        ] {
+            assert!(settings.contains(choice), "{choice}: {output}");
+        }
+    }
 
     // Every store passed the check that the stores agree: none was left
     // out, so each has a row of numbers. The check of each store had a
@@ -191,21 +220,27 @@ fn small_run(pattern: Pattern) {
     assert!(!output.contains("left out"), "{output}");
     assert!(!output.contains("result:"), "{output}");
     assert!(base.join("redb-check").join("store.redb").is_file());
+    #[cfg(feature = "rocksdb")]
+    assert!(base.join("rocksdb-check").join("CURRENT").is_file());
 
-    // The three rows, in the order of --stores.
+    // The rows, three or four, in the order of --stores.
     let rows = rows(&output);
     let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["pli", "memory", "redb"], "{output}");
-    let (pli, memory, redb) = (&rows[0].1, &rows[1].1, &rows[2].1);
+    assert_eq!(names, STORES, "{output}");
+    #[cfg(not(feature = "rocksdb"))]
+    assert_eq!(rows.len(), 3, "{output}");
+    #[cfg(feature = "rocksdb")]
+    assert_eq!(rows.len(), 4, "{output}");
+    let pli = &rows[0].1;
 
-    // Every exact count is equal for the three stores, and is the value
+    // Every exact count is equal for all the stores, and is the value
     // worked out here.
     for (heading, expected) in expected_counts() {
         let of_pli = pli.get(&heading).expect("the column");
-        let of_memory = memory.get(&heading).expect("the column");
-        let of_redb = redb.get(&heading).expect("the column");
-        assert_eq!(of_pli, of_memory, "{pattern}, {heading}");
-        assert_eq!(of_pli, of_redb, "{pattern}, {heading}");
+        for (name, row) in &rows[1..] {
+            let of_other = row.get(&heading).expect("the column");
+            assert_eq!(of_pli, of_other, "{pattern}, {heading}, {name}");
+        }
         assert_eq!(of_pli, &expected.to_string(), "{pattern}, {heading}");
     }
     // The timings are there and are numbers. Their values are not checked.
@@ -217,7 +252,7 @@ fn small_run(pattern: Pattern) {
     }
     assert_eq!(pli.len(), 1 + timings.len() + 3 + expected_counts().len());
     for heading in timings {
-        for row in [pli, memory, redb] {
+        for (_, row) in &rows {
             let timing = row.get(&heading).expect("the column");
             assert!(timing.parse::<f64>().is_ok(), "{heading}: {timing}");
         }
@@ -264,8 +299,8 @@ fn small_run(pattern: Pattern) {
 
     // What was measured from the system. The bytes on disk of each store
     // are the sizes of the files in its folder, which was kept: every key
-    // and value is there for the two stores on disk, and the plain map has
-    // no file. The bytes written and the memory are not measured in one
+    // and value is there for the stores on disk, and the plain map has no
+    // file. The bytes written and the memory are not measured in one
     // process for all stores, and the table says so: it shows no number.
     for (name, row) in &rows {
         let on_disk = sizes_of_files(&base.join(name));
@@ -304,6 +339,10 @@ fn small_run(pattern: Pattern) {
         .map(|entry| entry.expect("an entry").file_name())
         .collect();
     assert_eq!(of_redb, ["store.redb"]);
+    // RocksDB wrote its files: the one that names the current list of
+    // files is among them.
+    #[cfg(feature = "rocksdb")]
+    assert!(base.join("rocksdb").join("CURRENT").is_file());
 
     // The store the run left holds the keys of pli-bench for this pattern
     // and seed, each with a value of the size asked for.

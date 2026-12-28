@@ -51,7 +51,7 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            stores: vec!["pli".to_string(), "memory".to_string(), "redb".to_string()],
+            stores: DEFAULT_STORES.map(String::from).to_vec(),
             check_keys: 1000,
             keys: 100_000,
             pattern: Pattern::Sequential,
@@ -67,6 +67,26 @@ impl Default for Config {
             result_file: None,
         }
     }
+}
+
+/// The stores of a run that names none, in a program built without the
+/// feature `rocksdb`.
+#[cfg(not(feature = "rocksdb"))]
+const DEFAULT_STORES: [&str; 3] = ["pli", "memory", "redb"];
+
+/// The stores of a run that names none, in a program built with the feature
+/// `rocksdb`.
+#[cfg(feature = "rocksdb")]
+const DEFAULT_STORES: [&str; 4] = ["pli", "memory", "redb", "rocksdb"];
+
+/// What the command line says for the store `rocksdb` in a program that was
+/// built without it.
+#[cfg(not(feature = "rocksdb"))]
+fn built_without_rocksdb(name: &str) -> String {
+    format!(
+        "the store {name:?} is not in this program, which was built without RocksDB: \
+         build it with cargo build --release -p pli-compare --features rocksdb"
+    )
 }
 
 /// What the command line asks for.
@@ -149,6 +169,10 @@ fn list<'a>(option: &str, value: &'a str) -> Result<Vec<&'a str>, String> {
 fn store_names(value: &str) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::new();
     for name in list("--stores", value)? {
+        #[cfg(not(feature = "rocksdb"))]
+        if name == crate::store::NOT_BUILT {
+            return Err(built_without_rocksdb(name));
+        }
         if !STORE_NAMES.contains(&name) {
             return Err(format!(
                 "unknown store {name:?}: use {}",
@@ -199,7 +223,10 @@ mod tests {
             panic!("a run");
         };
         assert_eq!(config, Config::default());
+        #[cfg(not(feature = "rocksdb"))]
         assert_eq!(config.stores, ["pli", "memory", "redb"]);
+        #[cfg(feature = "rocksdb")]
+        assert_eq!(config.stores, ["pli", "memory", "redb", "rocksdb"]);
         assert_eq!(config.check_keys, 1000);
         assert_eq!(config.keys, 100_000);
         assert_eq!(config.pattern, Pattern::Sequential);
@@ -311,6 +338,27 @@ mod tests {
         assert!(error("--open-buckets x").contains("of --open-buckets is not a number"));
     }
 
+    #[cfg(not(feature = "rocksdb"))]
+    #[test]
+    fn the_store_rocksdb_is_refused_by_a_program_built_without_it() {
+        let expected = "the store \"rocksdb\" is not in this program, which was built without \
+                        RocksDB: build it with cargo build --release -p pli-compare \
+                        --features rocksdb";
+        assert_eq!(error("--stores rocksdb"), expected);
+        assert_eq!(error("--stores pli,rocksdb"), expected);
+        // Not the message of a name the program does not know.
+        assert!(!expected.contains("unknown store"));
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn the_store_rocksdb_is_read_by_a_program_built_with_it() {
+        let Ok(Command::Run(config)) = parse(&arguments("--stores rocksdb,pli")) else {
+            panic!("a run");
+        };
+        assert_eq!(config.stores, ["rocksdb", "pli"]);
+    }
+
     #[test]
     fn a_wrong_list_of_scan_widths_is_refused_with_its_reason() {
         assert!(error("--scan-widths 10,wide").contains("\"wide\" in --scan-widths"));
@@ -324,10 +372,11 @@ mod tests {
     fn an_unknown_store_name_is_refused_with_the_names_that_exist() {
         let message = error("--stores pli,leveldb");
         assert!(message.contains("unknown store \"leveldb\""), "{message}");
-        assert!(
-            message.contains("pli or memory or redb or faulty"),
-            "{message}"
-        );
+        #[cfg(not(feature = "rocksdb"))]
+        let names = "use pli or memory or redb or faulty";
+        #[cfg(feature = "rocksdb")]
+        let names = "use pli or memory or redb or rocksdb or faulty";
+        assert!(message.ends_with(names), "{message}");
         assert!(error("--stores pli,").contains("is not a list"));
         assert!(error("--stores pli,memory,pli").contains("\"pli\" is named twice"));
     }

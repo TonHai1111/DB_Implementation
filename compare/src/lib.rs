@@ -5,7 +5,12 @@
 //! calls [`run`]. The program uses a store through the trait [`KvStore`]
 //! and in no other way. There are three stores so far: [`PliStore`], this
 //! project's store, [`MemoryStore`], a plain map in memory, and
-//! [`RedbStore`], redb, a B-tree store from outside this project.
+//! [`RedbStore`], redb, a B-tree store from outside this project. A fourth,
+//! `RocksdbStore`, RocksDB, is there when the crate is built with the Cargo
+//! feature `rocksdb`, which is off by default: RocksDB is a large C++
+//! program that is compiled from source, which takes minutes. A program
+//! built without it answers the store name `rocksdb` with one line that
+//! says so, and the exit code 2.
 //!
 //! Before a store is timed it runs a check, and every answer is compared
 //! with the answer of a plain map. A store that differs is not timed: it is
@@ -27,6 +32,8 @@ mod outcome;
 mod pli;
 mod redb;
 mod rng;
+#[cfg(feature = "rocksdb")]
+mod rocksdb;
 mod spread;
 mod store;
 mod system;
@@ -44,6 +51,8 @@ pub use faulty::FaultyStore;
 pub use memory::MemoryStore;
 pub use pli::PliStore;
 pub use redb::RedbStore;
+#[cfg(feature = "rocksdb")]
+pub use rocksdb::RocksdbStore;
 pub use store::KvStore;
 
 use args::{Command, Config};
@@ -53,8 +62,47 @@ use system::Meter;
 use table::Row;
 use workload::Workload;
 
+/// The default of `--stores` in the usage text.
+#[cfg(not(feature = "rocksdb"))]
+macro_rules! usage_of_the_default_stores {
+    () => {
+        "[pli,memory,redb]"
+    };
+}
+
+/// The default of `--stores` in the usage text.
+#[cfg(feature = "rocksdb")]
+macro_rules! usage_of_the_default_stores {
+    () => {
+        "[pli,memory,redb,rocksdb]"
+    };
+}
+
+/// What the usage text says about the store `rocksdb`.
+#[cfg(not(feature = "rocksdb"))]
+macro_rules! usage_of_rocksdb {
+    () => {
+        "                         rocksdb: RocksDB; not in this program,
+                         which was built without it: build it with
+                         --features rocksdb
+"
+    };
+}
+
+/// What the usage text says about the store `rocksdb`.
+#[cfg(feature = "rocksdb")]
+macro_rules! usage_of_rocksdb {
+    () => {
+        "                         rocksdb: RocksDB, an LSM tree written in
+                         C++; its log is on, and no write is forced
+                         to disk
+"
+    };
+}
+
 /// What `pli-compare --help` prints.
-const USAGE: &str = "\
+const USAGE: &str = concat!(
+    "\
 Usage: pli-compare [OPTIONS]
 
 Runs the same workload against several key-value stores, one after the
@@ -75,11 +123,16 @@ first answer that differs the store is left out: the difference is
 printed, the store is not timed, and its row in the table says so.
 
 Options:
-  --stores <LIST>        the stores, in the order of the table  [pli,memory,redb]
+  --stores <LIST>        the stores, in the order of the table  ",
+    usage_of_the_default_stores!(),
+    "
                          pli: the store of this project
                          memory: a plain map in memory
                          redb: redb, a B-tree store written in Rust;
                          a put is not forced to disk, the close is
+",
+    usage_of_rocksdb!(),
+    "\
                          faulty: the plain map with a wrong value for
                          one key; for testing the check, which must
                          leave it out
@@ -120,7 +173,8 @@ Exit codes: 0 done, and every store agreed with the plain map; 1 a store
 was left out because its answers differ, the process of a store failed, or
 the run failed; 2 a wrong option, a wrong value or an unknown store name.
 An error is one line on the error output.
-";
+"
+);
 
 /// Runs `pli-compare` and returns the exit code of the program.
 ///
@@ -453,8 +507,95 @@ mod tests {
     /// A small run with every store in this process. The program of these
     /// tests is not `pli-compare`, so it cannot be started again for a
     /// store; `compare/tests/program.rs` does that with the real program.
+    /// The stores are those of a program built without RocksDB.
+    #[cfg(not(feature = "rocksdb"))]
     const SMALL: &str = "--keys 200 --lookups 20 --scans 3 --scan-widths 5,50 \
                          --value-size 16 --bucket-capacity 16 --in-process";
+
+    /// The same small run in a program built with RocksDB, whose default
+    /// list has a fourth store: the three are named, so that the tests of
+    /// the three are the same in both programs. The run with the default
+    /// list of this program is [`SMALL_WITH_ROCKSDB`].
+    #[cfg(feature = "rocksdb")]
+    const SMALL: &str = "--keys 200 --lookups 20 --scans 3 --scan-widths 5,50 \
+                         --value-size 16 --bucket-capacity 16 --in-process \
+                         --stores pli,memory,redb";
+
+    /// A small run with the default list of a program built with RocksDB.
+    #[cfg(feature = "rocksdb")]
+    const SMALL_WITH_ROCKSDB: &str = "--keys 200 --lookups 20 --scans 3 --scan-widths 5,50 \
+                                      --value-size 16 --bucket-capacity 16 --in-process";
+
+    #[cfg(not(feature = "rocksdb"))]
+    #[test]
+    fn the_store_rocksdb_in_a_program_built_without_it_is_one_line_and_code_2() {
+        for line in ["--stores rocksdb", "--stores pli,rocksdb,memory"] {
+            let (code, output, error_output) = run_line(line);
+            assert_eq!(code, 2, "{line}");
+            assert_eq!(output, "", "{line}");
+            assert_eq!(
+                error_output,
+                "pli-compare: the store \"rocksdb\" is not in this program, which was built \
+                 without RocksDB: build it with cargo build --release -p pli-compare \
+                 --features rocksdb\n",
+                "{line}"
+            );
+        }
+        // The help says it too, and the default list is without it.
+        let (_, output, _) = run_line("--help");
+        assert!(output.contains("rocksdb: RocksDB; not in this program,"));
+        assert_eq!(Config::default().stores, ["pli", "memory", "redb"]);
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn a_run_of_a_program_built_with_rocksdb_has_four_stores_by_default() {
+        assert_eq!(
+            Config::default().stores,
+            ["pli", "memory", "redb", "rocksdb"]
+        );
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let base = folder.path().join("run");
+        let mut arguments: Vec<String> = SMALL_WITH_ROCKSDB
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        arguments.push("--folder".to_string());
+        arguments.push(base.to_str().expect("a path that is text").to_string());
+        let (code, output, error_output) = run_arguments(&arguments);
+        assert_eq!(error_output, "");
+        assert_eq!(code, 0);
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 16, "{output}");
+        assert!(lines[3].starts_with("settings of redb: redb "), "{output}");
+        assert!(
+            lines[4].starts_with("settings of rocksdb: RocksDB "),
+            "{output}"
+        );
+        assert_eq!(lines[5], "");
+        // Every store passed the check, and the exact counts of the four
+        // rows are equal.
+        assert!(!output.contains("left out"), "{output}");
+        for (row, name) in lines[8..12]
+            .iter()
+            .zip(["pli", "memory", "redb", "rocksdb"])
+        {
+            assert!(row.starts_with(&format!("{name} ")), "{output}");
+            let cells: Vec<&str> = row.split_whitespace().collect();
+            assert_eq!(
+                cells[cells.len() - 9..],
+                ["200", "10", "10", "15", "150", "10", "10", "3", "3"],
+                "{name}"
+            );
+        }
+        assert_eq!(lines[12], "");
+        // RocksDB wrote to its two folders: the check and the timed run.
+        assert!(base.join("rocksdb").join("CURRENT").is_file());
+        assert!(base.join("rocksdb-check").join("CURRENT").is_file());
+        // The help names the store and has it in the default list.
+        let (_, output, _) = run_line("--help");
+        assert!(output.contains("rocksdb: RocksDB, an LSM tree written in"));
+    }
 
     #[test]
     fn help_prints_the_usage_text_with_every_option_and_its_default() {
@@ -462,8 +603,14 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(output, USAGE);
         assert_eq!(error_output, "");
+        #[cfg(not(feature = "rocksdb"))]
+        let stores =
+            "--stores <LIST>        the stores, in the order of the table  [pli,memory,redb]";
+        #[cfg(feature = "rocksdb")]
+        let stores = "--stores <LIST>        the stores, in the order of the table  \
+                      [pli,memory,redb,rocksdb]";
         for option in [
-            "--stores <LIST>        the stores, in the order of the table  [pli,memory,redb]",
+            stores,
             "--check-keys <N>       the number of keys of the check        [1000]",
             "--keys <N>             the number of keys to put              [100000]",
             "--pattern <NAME>       sequential, random or drifting         [sequential]",
@@ -841,9 +988,13 @@ mod tests {
             assert_eq!(error_output.lines().count(), 1, "{error_output}");
         }
         let (_, _, error_output) = run_line("--stores pli,leveldb");
+        #[cfg(not(feature = "rocksdb"))]
+        let names = "pli or memory or redb or faulty";
+        #[cfg(feature = "rocksdb")]
+        let names = "pli or memory or redb or rocksdb or faulty";
         assert_eq!(
             error_output,
-            "pli-compare: unknown store \"leveldb\": use pli or memory or redb or faulty\n"
+            format!("pli-compare: unknown store \"leveldb\": use {names}\n")
         );
     }
 
