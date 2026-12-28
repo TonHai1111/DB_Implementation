@@ -691,6 +691,9 @@ opened in. A person can run the scripts by hand.
                scripts/run-issue.sh runs one issue, scripts/watch-pr.sh
                looks after an open pull request; each ends with one line
                that says how it ended
+  write-issues/ turn the rows of a milestone page into issues the factory
+               can build: issue-template.md is the form of an issue,
+               scripts/check-issue.sh checks a text against the rules
 ```
 
 Rules for a skill:

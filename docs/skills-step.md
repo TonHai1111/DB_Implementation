@@ -5,7 +5,8 @@ Drafted by Claude on 2026-12-27 at Hai's request. Hai read the list of
 skills the same day and asked for two more, which are skills 6 and 7 below.
 
 State: being built. The seven issues are #76 to #82 on GitHub, grouped under
-the milestone "Skills for the work". Skills 1 to 4, `run-tests`, `run-bench`, `read-ci` and `run-factory`, are built.
+the milestone "Skills for the work". Skills 1 to 5, `run-tests`, `run-bench`, `read-ci`, `run-factory` and
+`write-issues`, are built.
 
 ## The goal
 
