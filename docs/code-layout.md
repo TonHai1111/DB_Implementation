@@ -517,8 +517,10 @@ compare/
     rng.rs         the generator of the random numbers (SplitMix64)
   tests/
     program.rs     the real program run as a process: a small run with
-                   both stores, --help, and an unknown store name, a
-                   wrong option and a wrong value with the exit code 2
+                   both stores, --help, an unknown store name, a
+                   wrong option and a wrong value with the exit code 2,
+                   and a run with the store faulty, which is left out,
+                   with the exit code 1
 ```
 
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
