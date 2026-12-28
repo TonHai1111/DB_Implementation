@@ -820,6 +820,9 @@ opened in. A person can run the scripts by hand.
                request: a small finding goes back to the factory, a
                decision goes to Hai; scripts/findings.sh prints the
                verdict and the open findings
+  report-status/ say in a few lines where the work stands, with what
+               waits for Hai first; scripts/status.sh gathers the facts
+               from GitHub and changes nothing
 ```
 
 Rules for a skill:
