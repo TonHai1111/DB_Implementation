@@ -83,6 +83,7 @@ fn scans_return_what_a_sorted_map_beside_the_store_returns() {
         bucket_capacity: BUCKET_CAPACITY,
         // One open bucket: the buckets fill one after the other.
         max_open_buckets: 1,
+        ..Options::default()
     };
     let mut store = Store::open_with(&path, options).expect("open the store");
 

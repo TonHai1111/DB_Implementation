@@ -4,6 +4,10 @@
 //! from the rule the store routes keys by. No timing is checked: timings are
 //! reported and never fail anything.
 //!
+//! A run writes far less than the 64 MiB of log at which the store makes a
+//! save point by itself, so its only save points are its two closes, and
+//! the bucket files are the ones of a store with no log.
+//!
 //! The store of a run has several open buckets, so the number of its bucket
 //! files depends on the keys and on the order they arrive in. The test
 //! reads that order back from the bucket files and works the number out
@@ -47,11 +51,14 @@ impl Expected {
     /// every entry, which is a put, and a checksum of 4 bytes. The store list is a header
     /// of 36 bytes, 24 bytes for every bucket file, 8 bytes for the number
     /// of open buckets, 16 bytes for the owned range of each, and a
-    /// checksum of 4 bytes.
+    /// checksum of 4 bytes. The log is empty after the close, which is a
+    /// save point: the 12 bytes of its header, a marker of 8 bytes and a
+    /// version of 4.
     fn bytes_on_disk(&self, keys: u64) -> u64 {
         let bucket_files = self.bucket_files * (20 + 4) + keys * (25 + 8);
         let store_list = 36 + self.bucket_files * 24 + 8 + self.open_buckets * 16 + 4;
-        bucket_files + store_list
+        let log = 8 + 4;
+        bucket_files + store_list + log
     }
 }
 
@@ -196,14 +203,15 @@ fn a_small_run_of_each_pattern_reports_the_expected_counts() {
             assert!(per_scan <= 2.0, "{per_scan}");
         }
 
-        // The folder holds what the report says: the bucket files and the
-        // store list.
+        // The folder holds what the report says: the bucket files, the
+        // store list and the log.
         let names: Vec<String> = fs::read_dir(&path)
             .expect("read the folder")
             .map(|entry| entry.expect("a folder entry").file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names.len() as u64, report.bucket_files + 1, "{pattern}");
+        assert_eq!(names.len() as u64, report.bucket_files + 2, "{pattern}");
+        assert!(names.iter().any(|name| name == "store-log"), "{pattern}");
         let buckets = names.iter().filter(|n| n.starts_with("bucket-")).count();
         assert_eq!(buckets as u64, report.bucket_files, "{pattern}");
 

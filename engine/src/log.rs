@@ -298,6 +298,27 @@ impl LogWriter {
         self.file.write_all(bytes)
     }
 
+    /// The length of the log file in bytes: the header and every record
+    /// added without an error. An empty log has the 12 bytes of its header.
+    pub fn file_len(&self) -> u64 {
+        self.good_len
+    }
+
+    /// Starts the log again, empty: every record is cut off, and the file
+    /// keeps its header. The next records follow the header.
+    ///
+    /// The store calls this at a save point, when everything the log holds
+    /// is in other files. What a failed write left in the file is cut off
+    /// too, so the writer takes records again after it. When the file
+    /// cannot be cut, the error is returned and the writer is as it was.
+    pub fn clear(&mut self) -> io::Result<()> {
+        self.file.set_len(HEADER_LEN as u64)?;
+        self.file.seek(SeekFrom::Start(HEADER_LEN as u64))?;
+        self.good_len = HEADER_LEN as u64;
+        self.broken = false;
+        Ok(())
+    }
+
     /// Forces everything added so far to disk.
     pub fn sync(&self) -> io::Result<()> {
         self.file.sync_all()
@@ -455,6 +476,61 @@ mod tests {
             ends.push(HEADER_LEN + bytes.len());
         }
         ends
+    }
+
+    #[test]
+    fn file_len_is_the_header_and_every_record_added() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("log");
+        let mut writer = LogWriter::open(&path).expect("the log is created");
+        assert_eq!(writer.file_len(), HEADER_LEN as u64);
+        let records = small_records();
+        writer.append(&records[..2]).expect("the records are added");
+        assert_eq!(writer.file_len(), record_ends(&records)[1] as u64);
+        writer.append(&records[2..]).expect("the records are added");
+        let file_len = fs::metadata(&path).expect("the log is there").len();
+        assert_eq!(writer.file_len(), file_len);
+        drop(writer);
+        // A log that is opened again has the length of its file.
+        let writer = LogWriter::open(&path).expect("the log is opened");
+        assert_eq!(writer.file_len(), file_len);
+    }
+
+    #[test]
+    fn clear_starts_the_log_again_empty_and_new_records_follow_the_header() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("log");
+        let mut writer = LogWriter::open(&path).expect("the log is created");
+        writer
+            .append(&small_records())
+            .expect("the records are added");
+        writer.clear().expect("the log is started again");
+        assert_eq!(writer.file_len(), HEADER_LEN as u64);
+        let empty = read_log(&path).expect("the log is read");
+        assert_eq!(empty.records, []);
+        assert!(!empty.damaged_end);
+        assert_eq!(empty.good_len, HEADER_LEN as u64);
+
+        let later = [put(3, 6, b"three"), delete(3, 7)];
+        writer.append(&later).expect("the records are added");
+        let contents = read_log(&path).expect("the log is read");
+        assert_eq!(contents.records, later);
+        assert!(!contents.damaged_end);
+        assert_eq!(contents.good_len, writer.file_len());
+        // A writer whose failed write could not be cut off takes records
+        // again after a clear.
+        writer.fail_next_write_after = Some(5);
+        writer.fail_cut_back = true;
+        writer.append(&later).expect_err("the write fails");
+        writer.append(&later).expect_err("the writer refuses");
+        writer.fail_cut_back = false;
+        writer.clear().expect("the log is started again");
+        writer.append(&later).expect("the records are added");
+        assert_eq!(read_log(&path).expect("the log is read").records, later);
+        // Clearing an empty log changes nothing.
+        writer.clear().expect("the log is started again");
+        writer.clear().expect("the log is started again");
+        assert_eq!(fs::read(&path).expect("the log is there").len(), HEADER_LEN);
     }
 
     #[test]

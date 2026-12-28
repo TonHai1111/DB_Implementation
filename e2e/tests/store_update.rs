@@ -82,6 +82,7 @@ fn overwritten_keys_return_their_newest_value_in_memory_and_on_disk() {
         bucket_capacity: BUCKET_CAPACITY,
         // One open bucket: the buckets fill one after the other.
         max_open_buckets: 1,
+        ..Options::default()
     };
     let mut store = Store::open_with(&path, options).expect("open the store");
 

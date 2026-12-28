@@ -14,6 +14,7 @@ fn options() -> Options {
     Options {
         bucket_capacity: 2,
         max_open_buckets: 1,
+        ..Options::default()
     }
 }
 
@@ -34,7 +35,8 @@ fn contents(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// A closed store with a capacity of 2 that holds the keys 1, 2 and 3: the
-/// files `bucket-000001`, `bucket-000002` and `store-list`.
+/// files `bucket-000001`, `bucket-000002`, `store-list` and the empty log,
+/// `store-log`.
 fn closed_store(folder: &Path) -> Result<(), Error> {
     let mut store = Store::open_with(folder, options())?;
     store.put(1, b"one")?;
@@ -53,7 +55,7 @@ fn open_removes_the_leftovers_and_leaves_every_other_file_untouched() -> Result<
         fs::write(folder.path().join(name), name).expect("write a file");
     }
     let before = contents(folder.path());
-    assert_eq!(before.len(), 6);
+    assert_eq!(before.len(), 7);
 
     // The leftovers: of a bucket file that is there, of the bucket file the
     // store writes next, and of the list.
@@ -88,6 +90,7 @@ fn open_removes_the_leftovers_and_leaves_every_other_file_untouched() -> Result<
             "notes.tmp",
             "notes.txt",
             "store-list",
+            "store-log",
         ]
     );
     for (name, bytes) in &before {
@@ -108,7 +111,9 @@ fn a_folder_with_leftovers_and_nothing_else_of_a_store_opens_as_a_new_store() ->
     }
 
     let mut store = Store::open(folder.path())?;
-    assert!(contents(folder.path()).is_empty());
+    // The leftovers are gone. The new store has its log, and nothing else.
+    let names: Vec<String> = contents(folder.path()).into_keys().collect();
+    assert_eq!(names, ["store-log"]);
     assert_eq!(store.scan(everything())?, []);
     store.put(7, b"seven")?;
     store.close()?;
