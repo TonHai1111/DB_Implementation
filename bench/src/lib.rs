@@ -16,5 +16,6 @@ mod workload;
 
 pub use config::{Config, Pattern, MAX_THREADS};
 pub use error::Error;
+pub use keys::keys;
 pub use report::Report;
 pub use workload::run;

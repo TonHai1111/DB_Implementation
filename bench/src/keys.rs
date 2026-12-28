@@ -24,7 +24,10 @@ const DRIFT_SPREAD: u64 = 1_600;
 
 /// The keys of `pattern` for `seed`, in the order they are put. There are
 /// `count` of them, and no key is there twice.
-pub(crate) fn keys(pattern: Pattern, count: usize, seed: u64) -> Vec<u64> {
+///
+/// It is public so that the comparison program, `pli-compare`, loads the
+/// same keys as this one for the same pattern, count and seed.
+pub fn keys(pattern: Pattern, count: usize, seed: u64) -> Vec<u64> {
     let mut rng = Rng::new(seed);
     match pattern {
         Pattern::Sequential => {

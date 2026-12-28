@@ -30,6 +30,7 @@ The crates, as `Cargo.toml` at the root lists them:
 | `pli-local` | the store itself: open, put, get, delete, scan |
 | `pli-cli` | the command-line program `pli` |
 | `pli-bench` | the performance program |
+| `pli-compare` | the comparison program: one workload against several stores |
 | `pli-e2e` | the end-to-end tests of all of them |
 
 ## Finding the tests for a topic

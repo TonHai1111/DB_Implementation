@@ -10,6 +10,7 @@ pli-engine = { path = "../engine" }
 pli-local = { path = "../local" }
 pli-bench = { path = "../bench" }
 pli-cli = { path = "../cli" }
+pli-compare = { path = "../compare" }
 
 [dev-dependencies]
 tempfile = "3"

@@ -353,3 +353,37 @@ fn a_second_run_on_the_same_folder_is_refused() {
         Err(Error::FolderNotEmpty)
     ));
 }
+
+#[test]
+fn the_public_key_generator_gives_the_keys_a_run_puts() {
+    use pli_local::{Interval, Store};
+
+    for pattern in Pattern::ALL {
+        let keys = pli_bench::keys(pattern, 200, 5);
+        assert_eq!(keys.len(), 200, "{pattern}");
+        // The same pattern, count and seed give the same keys.
+        assert_eq!(keys, pli_bench::keys(pattern, 200, 5), "{pattern}");
+        assert_ne!(keys, pli_bench::keys(pattern, 200, 6), "{pattern}");
+
+        // They are the keys of a run with that pattern, count and seed.
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let config = Config {
+            keys: 200,
+            pattern,
+            seed: 5,
+            ..Config::default()
+        };
+        run(&config, folder.path()).expect("run");
+        let store = Store::open_existing(folder.path()).expect("the store of the run");
+        let everything = Interval::new(0, u64::MAX).expect("a range");
+        let stored: Vec<u64> = store
+            .scan(everything)
+            .expect("scan")
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        let mut sorted = keys;
+        sorted.sort_unstable();
+        assert_eq!(stored, sorted, "{pattern}");
+    }
+}

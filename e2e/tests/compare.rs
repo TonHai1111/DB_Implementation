@@ -1,0 +1,192 @@
+//! The comparison program at a small size: one run of each load pattern
+//! with this project's store and the plain map, through the library
+//! function of `pli-compare`, on a temporary folder.
+//!
+//! The bucket capacity is small, so the store writes bucket files. The
+//! table must have a row for each store, every exact count must be equal
+//! for the two, and it must equal a value worked out here from the
+//! configuration. No timing is checked: timings are reported and never
+//! fail anything.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use pli_bench::Pattern;
+use pli_local::{Interval, Options, Store};
+
+const KEYS: u64 = 1_000;
+const SEED: u64 = 11;
+/// Not a divisor of the number of keys, so the last bucket is partly filled.
+const BUCKET_CAPACITY: u64 = 64;
+const OPEN_BUCKETS: u64 = 4;
+const VALUE_SIZE: u64 = 40;
+/// An odd number: the half that is left over looks for a key that was not
+/// put.
+const LOOKUPS: u64 = 201;
+const SCANS: u64 = 20;
+/// The last width is above the number of keys: such a scan covers them all.
+const SCAN_WIDTHS: [u64; 3] = [10, 150, 5_000];
+
+/// The columns with the exact counts, and the value each must have.
+fn expected_counts() -> Vec<(String, u64)> {
+    let mut counts = vec![
+        ("keys put".to_string(), KEYS),
+        // Every second lookup is for a key that was put.
+        ("lookups found".to_string(), LOOKUPS / 2),
+        ("lookups not found".to_string(), LOOKUPS - LOOKUPS / 2),
+    ];
+    for width in SCAN_WIDTHS {
+        // A scan covers its width of the keys, or all of them.
+        counts.push((format!("scan {width} entries"), SCANS * width.min(KEYS)));
+    }
+    counts
+}
+
+/// The cells of one line of the table. Two spaces or more stand between two
+/// columns, and a heading has single spaces inside.
+fn cells(line: &str) -> Vec<String> {
+    line.split("  ")
+        .map(str::trim)
+        .filter(|cell| !cell.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// The table of a run: for each store, in the order of the rows, its name
+/// and its cells by heading.
+fn rows(output: &str) -> Vec<(String, BTreeMap<String, String>)> {
+    let mut lines = output.lines().skip_while(|line| !line.starts_with("store"));
+    let headings = cells(lines.next().expect("the line of headings"));
+    let dashes = lines.next().expect("the line of dashes");
+    assert!(dashes.chars().all(|c| c == '-' || c == ' '), "{output}");
+    lines
+        .map(|line| {
+            let row = cells(line);
+            assert_eq!(row.len(), headings.len(), "{output}");
+            let by_heading = headings.iter().cloned().zip(row.iter().cloned()).collect();
+            (row[0].clone(), by_heading)
+        })
+        .collect()
+}
+
+fn bucket_files(folder: &Path) -> usize {
+    fs::read_dir(folder)
+        .expect("read the folder")
+        .map(|entry| entry.expect("an entry").file_name())
+        .filter(|name| name.to_string_lossy().starts_with("bucket-"))
+        .count()
+}
+
+fn small_run(pattern: Pattern) {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let base = folder.path().join("run");
+    let widths: Vec<String> = SCAN_WIDTHS.iter().map(u64::to_string).collect();
+    let arguments: Vec<String> = [
+        "--stores",
+        "pli,memory",
+        "--keys",
+        &KEYS.to_string(),
+        "--pattern",
+        pattern.name(),
+        "--seed",
+        &SEED.to_string(),
+        "--value-size",
+        &VALUE_SIZE.to_string(),
+        "--lookups",
+        &LOOKUPS.to_string(),
+        "--scans",
+        &SCANS.to_string(),
+        "--scan-widths",
+        &widths.join(","),
+        "--bucket-capacity",
+        &BUCKET_CAPACITY.to_string(),
+        "--open-buckets",
+        &OPEN_BUCKETS.to_string(),
+        "--folder",
+        base.to_str().expect("a path that is text"),
+    ]
+    .map(String::from)
+    .to_vec();
+
+    let (mut output, mut error_output) = (Vec::new(), Vec::new());
+    let code = pli_compare::run(&arguments, &mut output, &mut error_output);
+    let output = String::from_utf8(output).expect("text");
+    assert_eq!(String::from_utf8(error_output).expect("text"), "");
+    assert_eq!(code, 0, "{pattern}");
+
+    // The settings of both stores come before the table.
+    let pli_settings =
+        format!("settings of pli: bucket capacity {BUCKET_CAPACITY}, open buckets {OPEN_BUCKETS},");
+    assert!(output.contains(&pli_settings), "{output}");
+    assert!(output.contains("settings of memory: "), "{output}");
+
+    // Both rows, in the order of --stores.
+    let rows = rows(&output);
+    let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["pli", "memory"], "{output}");
+    let (pli, memory) = (&rows[0].1, &rows[1].1);
+
+    // Every exact count is equal for the two stores, and is the value
+    // worked out here.
+    for (heading, expected) in expected_counts() {
+        let of_pli = pli.get(&heading).expect("the column");
+        let of_memory = memory.get(&heading).expect("the column");
+        assert_eq!(of_pli, of_memory, "{pattern}, {heading}");
+        assert_eq!(of_pli, &expected.to_string(), "{pattern}, {heading}");
+    }
+    // The timings are there and are numbers. Their values are not checked.
+    let mut timings = vec!["puts/s".to_string(), "lookups/s".to_string()];
+    timings.extend(SCAN_WIDTHS.map(|width| format!("scan {width} (us)")));
+    assert_eq!(pli.len(), 1 + timings.len() + expected_counts().len());
+    for heading in timings {
+        for row in [pli, memory] {
+            let timing = row.get(&heading).expect("the column");
+            assert!(timing.parse::<f64>().is_ok(), "{heading}: {timing}");
+        }
+    }
+
+    // The store of this project wrote bucket files: every key is in one,
+    // so there are at least as many as full buckets. The plain map wrote
+    // nothing.
+    let of_pli = base.join("pli");
+    assert!(bucket_files(&of_pli) as u64 >= KEYS.div_ceil(BUCKET_CAPACITY));
+    assert_eq!(fs::read_dir(base.join("memory")).expect("read").count(), 0);
+
+    // The store the run left holds the keys of pli-bench for this pattern
+    // and seed, each with a value of the size asked for.
+    let mut keys = pli_bench::keys(pattern, KEYS as usize, SEED);
+    keys.sort_unstable();
+    let store = Store::open_existing_with(
+        &of_pli,
+        Options {
+            bucket_capacity: BUCKET_CAPACITY as usize,
+            max_open_buckets: OPEN_BUCKETS as usize,
+            ..Options::default()
+        },
+    )
+    .expect("open the store of the run");
+    let everything = Interval::new(0, u64::MAX).expect("a range");
+    let entries = store.scan(everything).expect("scan");
+    let stored: Vec<u64> = entries.iter().map(|(key, _)| *key).collect();
+    assert_eq!(stored, keys, "{pattern}");
+    assert!(entries
+        .iter()
+        .all(|(_, value)| value.len() as u64 == VALUE_SIZE));
+    store.close().expect("close");
+}
+
+#[test]
+fn a_small_run_of_the_sequential_pattern() {
+    small_run(Pattern::Sequential);
+}
+
+#[test]
+fn a_small_run_of_the_random_pattern() {
+    small_run(Pattern::Random);
+}
+
+#[test]
+fn a_small_run_of_the_drifting_pattern() {
+    small_run(Pattern::Drifting);
+}
