@@ -769,6 +769,10 @@ opened in. A person can run the scripts by hand.
                and read its table: scripts/bench.sh builds pli-bench in
                release mode, runs it and ends with a summary; it uses
                run.sh of run-tests
+  read-ci/     read the state of CI for a pull request or a branch:
+               scripts/ci-state.sh tells a job that failed from a job
+               GitHub cancelled and prints why a job failed;
+               scripts/rerun-cancelled.sh starts cancelled jobs again
 ```
 
 Rules for a skill:
