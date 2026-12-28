@@ -13,7 +13,7 @@ content can still change, and each gets its own detailed page before its first
 issue is written. Their order was agreed by Hai on 2026-12-27; see
 [The order, and what changed](#the-order-and-what-changed). Between
 milestones 2 and 3 there is one short step that is not a milestone:
-[skills for the work](#between-milestones-2-and-3-skills-for-the-work-sketch).
+[skills for the work](#between-milestones-2-and-3-skills-for-the-work-being-built).
 
 ## The four things being built
 
@@ -31,7 +31,7 @@ All four share one engine: buckets, bucket files and the IB-Tree.
 | 0 | Foundations | Run one issue through the factory, with unit, integration and end-to-end tests checked in CI | Done 2026-12-27 |
 | 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Done 2026-12-27 |
 | 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Being built, issues #38 to #50 |
-| | Skills for the work (a short step, not a milestone) | Have the agent run the tests and read the logs the same way every time | Sketch |
+| | Skills for the work (a short step, not a milestone) | Have the agent run the tests and read the logs the same way every time | Being built, issues #76 to #82 |
 | 3 | Comparison, first part: the key-value store | See first numbers for the store against other open-source stores on the same workloads | Planned, issues #64 to #72 |
 | 4 | Portable columnar database | Keep a table with typed columns on one device, and query it by a range on an indexed column | Sketch |
 | 5 | Comparison, second part: both stores | See, in one report, how the key-value store and the columnar database do against others | Sketch |
@@ -109,7 +109,7 @@ Detail: [`milestone-2.md`](milestone-2.md). Hai agreed to its choices on
 - **Several threads at once.** Several threads read and write at the same
   time. Writes are lined up and applied one at a time (Hai, 2026-12-27).
 
-## Between milestones 2 and 3: skills for the work (sketch)
+## Between milestones 2 and 3: skills for the work (being built)
 
 Asked for by Hai on 2026-12-27: the agent should not work out again, on every
 task, how to run the tests or read a log. A skill is a short page of
