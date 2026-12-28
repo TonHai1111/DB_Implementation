@@ -37,7 +37,12 @@ and a test of eight threads writing to one store,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
-`--sync-writes`, `--deletes`, `--writers` and `--readers`, and the `cli` crate with the command-line program `pli`.
+`--sync-writes`, `--deletes`, `--writers` and `--readers`, and the `cli` crate with the command-line program `pli`,
+and the `compare` crate with the comparison program `pli-compare`, which
+runs one workload against this project's store and a plain map in memory,
+after a check that each store gives the answers of a plain map,
+and its end-to-end tests, a small run for each load pattern and a small run
+with a store that answers wrongly on purpose and is left out.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -85,6 +90,12 @@ bench/         crate pli-bench: the performance program, a library
 cli/           crate pli-cli: the command-line program pli, a library
                with one function that runs a command and a program
                that calls it: put, get, delete, scan, stats, check
+compare/       crate pli-compare: the comparison program, a library and
+               a program that runs one workload against several
+               key-value stores and prints one table; so far this
+               project's store and a plain map in memory; before a
+               store is timed, its answers are checked against a
+               plain map
 docs/          the roadmap, this file, and file-formats.md: the files of
                a store folder and the rule for a change of a format
 .gitattributes marks everything under e2e/tests/data/ as binary, so git
@@ -96,7 +107,8 @@ cpp/ python/ simulation/ data/ results/    the papers' research code
 ```
 
 - A crate is added only by the issue that first needs it. The workspace has
-  five members so far, `engine/`, `local/`, `bench/`, `cli/` and `e2e/`.
+  six members so far, `engine/`, `local/`, `bench/`, `cli/`, `compare/` and
+  `e2e/`.
 - The research code is reference material. Rust work does not change anything
   under `cpp/`, `python/`, `simulation/`, `data/` or `results/`.
 - `/target/` (Cargo's build output) is never committed.
@@ -109,15 +121,16 @@ pli-local  ─┐
 pli-cloud  ─┘
 pli-bench  ──>  pli-local, and pli-cloud (later)
 pli-cli    ──>  pli-local
+pli-compare ─>  pli-local, pli-bench
 pli-e2e    ──>  all of the above
 ```
 
-So far `pli-e2e` uses `pli-engine`, `pli-local`, `pli-bench` and `pli-cli`,
-the four crates there are. `pli-local` uses `pli-engine` for its buckets,
-bucket files and range index. `pli-bench` uses `pli-local` only, and so does
-`pli-cli`.
+So far `pli-e2e` uses `pli-engine`, `pli-local`, `pli-bench`, `pli-cli` and
+`pli-compare`, the five crates there are. `pli-local` uses `pli-engine` for
+its buckets, bucket files and range index. `pli-bench` uses `pli-local`
+only, and so does `pli-cli`. `pli-compare` uses `pli-local` and `pli-bench`.
 Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
-all five so far. No crate has any other dependency from
+all six so far. No crate has any other dependency from
 outside the workspace; the CRC-32 of the bucket file is written in
 `pli-engine` itself, the log of `pli-engine` uses it for its records, and
 `pli-local` uses that same function, `crc32`, for its store list.
@@ -129,11 +142,21 @@ outside the workspace; the CRC-32 of the bucket file is written in
 - Nothing uses `pli-e2e`.
 - `pli-bench` uses the stores the way a user would, through their public
   functions only. Nothing uses it except `pli-e2e`, which runs it at a small
-  size. Its random numbers come from a small generator written in the crate.
+  size, and `pli-compare`, which takes `Pattern` and the key generator,
+  `keys`, from it. Its random numbers come from a small generator written in
+  the crate.
 - `pli-cli` uses the portable store through its public functions only, and
   nothing from outside the workspace: it reads its arguments by hand, as
   `pli-bench` does. Nothing uses it except `pli-e2e`, which runs a session
   through its library function.
+- `pli-compare` uses `pli-local` for this project's store, through its
+  public functions only, and `pli-bench` for `Pattern` and the key
+  generator, so that both programs load the same keys for the same pattern,
+  count and seed. It uses nothing from outside the workspace, except
+  `tempfile` in its tests, and reads its arguments by hand, as `pli-bench`
+  does. Inside it, a store is used through the trait `KvStore` and in no
+  other way. Nothing uses it except `pli-e2e`, which runs it at a small
+  size through its library function.
 
 ## Inside one crate
 
@@ -363,7 +386,8 @@ bench/
                    refuses more deletes than keys, no writer thread and
                    more than MAX_THREADS threads, and Pattern, the three
                    load patterns: sequential, random, drifting
-    keys.rs        the keys of each pattern for a seed, each key once
+    keys.rs        keys, public: the keys of each pattern for a seed, each
+                   key once; pli-compare loads the same keys with it
     rng.rs         the generator of the random numbers (SplitMix64)
     workload.rs    run: open a store on a folder, put the keys, from one
                    thread or from several, delete the keys chosen from
@@ -389,7 +413,8 @@ bench/
                    deletes, with four writers, with four readers and
                    with all of them together; a wrong value is refused
                    by run and by the program itself, which is also run
-                   with the new options
+                   with the new options; the public key generator gives
+                   the keys a run puts
 ```
 
 The `cli` crate is a library and a program too. The library has one public
@@ -425,6 +450,77 @@ cli/
                    two separate runs, a missing key and its exit code,
                    errors and their exit code, --help and --version, and
                    on Unix an argument that is not valid UTF-8
+```
+
+The `compare` crate is a library and a program as well. The library has one
+public function, `run`, which takes the arguments and two writers, for the
+standard output and the error output, does the run and returns the exit
+code: 0, 1 for a store that was left out or a run that failed, 2 for a
+wrong command line. It also has the public trait `KvStore` and the stores
+behind it: the two that are compared, and `FaultyStore`, which answers
+wrongly on purpose, for testing the check.
+
+```
+compare/
+  Cargo.toml
+  src/
+    lib.rs         run, the public function: reads the command line, makes
+                   two new folders for each store, in the folder that was
+                   named or in a temporary one that is removed, runs the
+                   check and then the workload against each store, each
+                   on a new store, and prints the workload, the settings
+                   of every store, the difference of each store that was
+                   left out, the table, and the result when a store was
+                   left out, which is also the exit code 1; the usage
+                   text that --help prints; an error is one line
+    main.rs        the program pli-compare: calls run with the command
+                   line, the standard output and the error output, and
+                   ends with the exit code it returns
+    args.rs        Config, the configuration of one run with its defaults,
+                   and parse, which reads the command line by hand: the
+                   options --stores, --check-keys, --keys, --pattern, --seed,
+                   --value-size, --lookups, --scans, --scan-widths,
+                   --bucket-capacity, --open-buckets, --folder and
+                   --help; a wrong option, a wrong value and an unknown
+                   store name are refused with a message of one line
+    store.rs       KvStore, the one public trait every store is used
+                   through: name, settings, open, put, get, scan, close;
+                   the names of the stores, and the store of a name
+    pli.rs         PliStore: the adapter for pli_local::Store, with the
+                   bucket capacity and the number of open buckets given
+    memory.rs      MemoryStore: the adapter for a BTreeMap, which ignores
+                   the folder and keeps its entries across a close
+    faulty.rs      FaultyStore, the store named faulty: the plain map
+                   with a wrong value for the first key that is put, in
+                   a lookup and in a scan; for testing the check
+    check.rs       Check, the workload of the check, worked out from the
+                   seed and --check-keys: puts, puts again to every third
+                   key with other values, lookups of keys that are there
+                   and of keys that are not, scans, some of an empty
+                   range; run: open, the puts, the lookups and the scans,
+                   close, open again, the lookups and the scans once
+                   more, every answer compared with that of a BTreeMap
+                   with the same puts; Difference, the first answer that
+                   differs, where the check stops: the store, the
+                   operation, the key or the range and both answers,
+                   shortened when they are long
+    workload.rs    Workload: the keys of pli-bench for the pattern, the
+                   value of a key, worked out from the key and the seed,
+                   the lookups, half for keys that were put and half for
+                   keys that were not, and the scans of each width; run:
+                   open, put the keys, close, open again, the lookups,
+                   each answer checked against its value, the scans,
+                   close, with the counts and the timings of one store
+    table.rs       Measured, the exact counts and the timings of one
+                   store, Row, which is those or a store that was left
+                   out, and the table with one row for each store
+    rng.rs         the generator of the random numbers (SplitMix64)
+  tests/
+    program.rs     the real program run as a process: a small run with
+                   both stores, --help, an unknown store name, a
+                   wrong option and a wrong value with the exit code 2,
+                   and a run with the store faulty, which is left out,
+                   with the exit code 1
 ```
 
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
@@ -543,6 +639,24 @@ e2e/
                        given and read with --hex, stats, and check on the
                        sound store; then one byte of a bucket file is
                        damaged, and check reports it with exit code 1
+    compare.rs         the comparison program at a small size, through the
+                       library function of pli-compare: one run of each
+                       load pattern with this project's store and the
+                       plain map, with a small bucket capacity, so that
+                       bucket files are written; the table has both rows,
+                       every exact count is equal for the two stores and
+                       equals a value worked out in the test; the store
+                       the run left holds the keys of pli-bench; no
+                       timing is checked
+    compare_agreement.rs  the stores must agree: a small run of the
+                       comparison program with this project's store, the
+                       plain map and the store named faulty; faulty is
+                       left out, with a message that names the operation
+                       and the key and shows both answers; the other two
+                       are in the table with their exact counts; the
+                       result says that one store was left out, and the
+                       exit code is 1; a run with the two stores that
+                       agree has the exit code 0
     kept_store.rs      the kept stores: each folder under data/ is copied
                        to a temporary folder, the copy is checked and
                        opened, and every key and a scan of the whole key
@@ -665,6 +779,14 @@ says how to read its table and where to find the table of a CI run:
 cargo run --release -p pli-bench -- --help
 ```
 
+The comparison program is run by hand only, in a release build; no CI job
+runs it, beyond its tests in the jobs above. `README.md` says how to read
+its table:
+
+```
+cargo run --release -p pli-compare -- --help
+```
+
 ## Skills (`.claude/skills/`)
 
 A skill is a short page of instructions for the agent, with small scripts
@@ -682,6 +804,25 @@ opened in. A person can run the scripts by hand.
                and read its table: scripts/bench.sh builds pli-bench in
                release mode, runs it and ends with a summary; it uses
                run.sh of run-tests
+  read-ci/     read the state of CI for a pull request or a branch:
+               scripts/ci-state.sh tells a job that failed from a job
+               GitHub cancelled and prints why a job failed;
+               scripts/rerun-cancelled.sh starts cancelled jobs again
+  run-factory/ take one issue through the mini factory to a merged pull
+               request: scripts/ready.sh says whether a run can start,
+               scripts/run-issue.sh runs one issue, scripts/watch-pr.sh
+               looks after an open pull request; each ends with one line
+               that says how it ended
+  write-issues/ turn the rows of a milestone page into issues the factory
+               can build: issue-template.md is the form of an issue,
+               scripts/check-issue.sh checks a text against the rules
+  sort-findings/ sort what the factory's reviewer left open on a pull
+               request: a small finding goes back to the factory, a
+               decision goes to Hai; scripts/findings.sh prints the
+               verdict and the open findings
+  report-status/ say in a few lines where the work stands, with what
+               waits for Hai first; scripts/status.sh gathers the facts
+               from GitHub and changes nothing
 ```
 
 Rules for a skill:
@@ -706,5 +847,5 @@ The plan for the first seven skills is in [`skills-step.md`](skills-step.md).
 ## Not settled yet
 
 - The crate name `pli-cloud` is proposed. It can still change before the
-  first issue uses it. `pli-engine`, `pli-local`, `pli-bench`, `pli-cli` and `pli-e2e` are in use.
+  first issue uses it. `pli-engine`, `pli-local`, `pli-bench`, `pli-cli`, `pli-compare` and `pli-e2e` are in use.
 - Where benchmarks against the research code live, and how they are run.

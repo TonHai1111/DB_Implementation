@@ -7,13 +7,13 @@ built. Each milestone ends with something a person can use and measure.
 
 Written 2026-12-27. Milestone 1 is built; its page is
 [`milestone-1.md`](milestone-1.md). Milestone 2 is built too; its page is
-[`milestone-2.md`](milestone-2.md). Milestone 3 is planned in detail in
+[`milestone-2.md`](milestone-2.md). Milestone 3 is being built; its page is
 [`milestone-3.md`](milestone-3.md). Milestones 4 to 9 are sketches: their
 content can still change, and each gets its own detailed page before its first
 issue is written. Their order was agreed by Hai on 2026-12-27; see
 [The order, and what changed](#the-order-and-what-changed). Between
 milestones 2 and 3 there is one short step that is not a milestone:
-[skills for the work](#between-milestones-2-and-3-skills-for-the-work-being-built).
+[skills for the work](#between-milestones-2-and-3-skills-for-the-work-done).
 
 ## The four things being built
 
@@ -31,8 +31,8 @@ All four share one engine: buckets, bucket files and the IB-Tree.
 | 0 | Foundations | Run one issue through the factory, with unit, integration and end-to-end tests checked in CI | Done 2026-12-27 |
 | 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Done 2026-12-27 |
 | 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Done 2026-12-27 |
-| | Skills for the work (a short step, not a milestone) | Have the agent run the tests and read the logs the same way every time | Being built, issues #76 to #82 |
-| 3 | Comparison, first part: the key-value store | See first numbers for the store against other open-source stores on the same workloads | Planned, issues #64 to #72 |
+| | Skills for the work (a short step, not a milestone) | Have the agent run the tests and read the logs the same way every time | Done 2026-12-27 |
+| 3 | Comparison, first part: the key-value store | See first numbers for the store against other open-source stores on the same workloads | Being built, issues #64 to #72 |
 | 4 | Portable columnar database | Keep a table with typed columns on one device, and query it by a range on an indexed column | Sketch |
 | 5 | Comparison, second part: both stores | See, in one report, how the key-value store and the columnar database do against others | Sketch |
 | 6 | Both portable stores, tuned | See both keep up with changing data, and see the comparison improve | Sketch |
@@ -110,33 +110,34 @@ numbers. Hai agreed to its choices on 2026-12-27, and its thirteen issues,
 - **Several threads at once.** Several threads read and write at the same
   time. Writes are lined up and applied one at a time (Hai, 2026-12-27).
 
-## Between milestones 2 and 3: skills for the work (being built)
+## Between milestones 2 and 3: skills for the work (done)
 
 Asked for by Hai on 2026-12-27: the agent should not work out again, on every
 task, how to run the tests or read a log. A skill is a short page of
 instructions, kept in this repository, that the agent loads when the task
 calls for it.
 
-This step adds nothing to the stores, so it has no milestone number. It is
-done once, after milestone 2 and before milestone 3. Which skills are written
-is agreed with Hai first; the proposal is in
-[`skills-step.md`](skills-step.md). Candidates, from what was done by hand in
-milestones 1 and 2 (Claude's list):
+This step adds nothing to the stores, so it has no milestone number. It was
+done once, after milestone 2 and before milestone 3. Detail, and how it went:
+[`skills-step.md`](skills-step.md). The seven skills are in
+`.claude/skills/`, and their issues are #76 to #82:
 
-- **Run the checks and the tests.** There is no Rust toolchain on the work
-  machine, so they run in the factory's container. The skill holds the exact
-  commands for the checks, the end-to-end tests and one single test.
-- **Run the performance program** and read its table.
-- **Read the log of a factory run** and say where it stopped and why.
-- **Read a failed CI job**, and tell a real failure from a job that GitHub
-  cancelled because no machine was free, which is run again.
-- **Sort the reviewer's findings** into small ones, which go back to the
-  factory, and decisions, which go to Hai.
-- **Report where the work stands**, in a few lines.
+- **`run-tests`**: run the checks and the tests, with or without a Rust
+  toolchain on the machine.
+- **`run-bench`**: run the performance program and read its table.
+- **`read-ci`**: read the state of CI, and tell a real failure from a job
+  that GitHub cancelled because no machine was free, which is run again.
+- **`run-factory`**: take one issue through the factory to a merged pull
+  request, and know when to stop and ask.
+- **`write-issues`**: turn the rows of a milestone page into issues the
+  factory can build.
+- **`sort-findings`**: sort the reviewer's findings into small ones, which
+  go back to the factory, and decisions, which go to Hai.
+- **`report-status`**: say where the work stands, in a few lines.
 
 This repository is public, so a skill holds no password, key or private path.
 
-## Milestone 3: comparison, first part: the key-value store (planned)
+## Milestone 3: comparison, first part: the key-value store (being built)
 
 Asked for by Hai on 2026-12-27: know how the store does against others, to
 see where to improve it. This part is a first look, to get a feeling of where
