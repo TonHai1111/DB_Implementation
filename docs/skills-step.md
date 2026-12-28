@@ -4,8 +4,9 @@ The short step between milestones 2 and 3 of the [milestones](milestones.md).
 Drafted by Claude on 2026-12-27 at Hai's request. Hai read the list of
 skills the same day and asked for two more, which are skills 6 and 7 below.
 
-State: being built. The seven issues are #76 to #82 on GitHub, grouped under
-the milestone "Skills for the work". All seven skills are built.
+State: done on 2026-12-27. The seven issues are #76 to #82 on GitHub, grouped
+under the milestone "Skills for the work". All seven skills are built and
+merged. How it went is at the end of this page.
 
 ## The goal
 
@@ -94,6 +95,36 @@ finding that comes back after it was sent back once. `run-factory` uses
   says what happened.
 - `docs/code-layout.md` and `README.md` describe the folder.
 - The state on this page and in [`milestones.md`](milestones.md) is updated.
+
+## How it went
+
+The seven skills were written on 2026-12-27, right after milestone 2, each in
+its own pull request: #86, #87, #88 and the four that followed. Each was
+used by a fresh agent that had only the skill's page and one line of
+request.
+
+- **Every test changed its skill.** No agent failed its task, and every one
+  named places where the page had made it guess: a script path that did
+  not work when copied, a word that was not explained, a case the page did
+  not cover. Those were fixed before the merge. A page that its writer
+  finds clear is not yet clear.
+- **The real run found a real fault.** The test of `run-factory` was a real
+  run, of issue 65. It went well until GitHub cancelled a macOS job; then
+  the script could not find its sister script, because it looked for it by
+  a path from the wrong folder. Tests by hand had not reached that line.
+- **Two faults were found by using a skill on the day's work.**
+  `rerun-cancelled.sh` was started on `main`, and a merge arrived while it
+  waited; it would have started the jobs of the old run again. The check
+  for a running factory matched nothing, because the factory is not
+  started the way the script assumed.
+- **A skill found a fault outside itself.** The test of `write-issues`
+  checked issue 68 and found two lines in its "Done when" list that a
+  reviewer cannot tick before the pull request exists, the fault that made
+  issue 38 end as a draft. The issue was corrected before the factory
+  reached it.
+- **The factory keeps the skills current.** The pull request of issue 65
+  added a crate, and its agent added the crate to the page of `run-tests`
+  without being asked, by the rule in `docs/code-layout.md`.
 
 ## Not in this step
 
