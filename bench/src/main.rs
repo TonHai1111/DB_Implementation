@@ -11,8 +11,9 @@ use pli_bench::{run, Config};
 const USAGE: &str = "\
 Usage: pli-bench [OPTIONS]
 
-Puts keys into a new store, closes it, opens it again, looks keys up and
-scans key ranges. Prints the counts and the timings as one table.
+Puts keys into a new store, deletes some of them when asked to, closes it,
+opens it again, looks keys up and scans key ranges. Prints the counts and
+the timings as one table.
 
 Options:
   --keys <N>             the number of keys to put            [100000]
@@ -24,6 +25,14 @@ Options:
   --scan-width <N>       the width of a scan in keys          [100]
   --sync-writes          force every put to disk before it is confirmed:
                          safe from a power cut, and slower
+  --deletes <N>          the number of keys to delete after   [0]
+                         the puts, chosen from the seed; at most --keys
+  --writers <N>          the threads that put the keys; every [1]
+                         key is still put once; 1 to 256
+  --readers <N>          the threads that run the lookups     [0]
+                         while one more thread puts as many keys again,
+                         above the keys from before; 0 to 256, and with 0
+                         the lookups run alone
   --folder <PATH>        a missing or empty folder for the store; it is
                          kept. Without it the store is in a temporary
                          folder that is removed after the run.
@@ -66,10 +75,14 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
             "--lookups" => config.lookups = value.parse().map_err(bad)?,
             "--scans" => config.scans = value.parse().map_err(bad)?,
             "--scan-width" => config.scan_width = value.parse().map_err(bad)?,
+            "--deletes" => config.deletes = value.parse().map_err(bad)?,
+            "--writers" => config.writers = value.parse().map_err(bad)?,
+            "--readers" => config.readers = value.parse().map_err(bad)?,
             "--folder" => folder = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option {option}")),
         }
     }
+    config.check()?;
     Ok(Command::Run(config, folder))
 }
 
@@ -126,7 +139,7 @@ mod tests {
     fn every_option_is_read() {
         let line = "--keys 500 --pattern drifting --seed 9 --bucket-capacity 32 \
                     --lookups 70 --scans 8 --scan-width 12 --sync-writes \
-                    --folder some/where";
+                    --deletes 40 --writers 4 --readers 3 --folder some/where";
         let expected = Config {
             keys: 500,
             pattern: Pattern::Drifting,
@@ -136,6 +149,9 @@ mod tests {
             scans: 8,
             scan_width: 12,
             sync_writes: true,
+            deletes: 40,
+            writers: 4,
+            readers: 3,
         };
         assert_eq!(
             parse(&arguments(line)),
@@ -195,6 +211,38 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_value_of_a_new_option_is_refused_with_a_clear_message() {
+        let error = |line: &str| parse(&arguments(line)).expect_err("a bad command line");
+        assert!(error("--deletes some").contains("\"some\" of --deletes is not a number"));
+        assert!(error("--writers -2").contains("\"-2\" of --writers is not a number"));
+        assert!(error("--readers 1.5").contains("\"1.5\" of --readers is not a number"));
+        assert!(error("--deletes").contains("--deletes needs a value"));
+        assert!(error("--writers 0").contains("--writers must be at least 1"));
+        assert!(error("--writers 257").contains("--writers must not be above 256"));
+        assert!(error("--readers 257").contains("--readers must not be above 256"));
+        // The deletes are checked against the keys wherever they stand.
+        let too_many = "cannot delete 6 keys of 5";
+        assert!(error("--keys 5 --deletes 6").contains(too_many));
+        assert!(error("--deletes 6 --keys 5").contains(too_many));
+        assert!(error("--deletes 100001").contains("--deletes must not be above --keys"));
+    }
+
+    #[test]
+    fn the_new_options_take_their_lowest_and_highest_values() {
+        let expected = Config {
+            keys: 5,
+            deletes: 5,
+            writers: 256,
+            readers: 0,
+            ..Config::default()
+        };
+        assert_eq!(
+            parse(&arguments("--keys 5 --deletes 5 --writers 256 --readers 0")),
+            Ok(Command::Run(expected, None))
+        );
+    }
+
+    #[test]
     fn the_usage_text_names_every_option() {
         for option in [
             "--keys",
@@ -205,6 +253,9 @@ mod tests {
             "--scans",
             "--scan-width",
             "--sync-writes",
+            "--deletes",
+            "--writers",
+            "--readers",
             "--folder",
             "--help",
         ] {

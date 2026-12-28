@@ -18,7 +18,20 @@
 //! other count is that of the run without the option. No test cuts the
 //! power, so this shows that the forcing happens, by its count, and not
 //! that the disk kept the data.
+//!
+//! The options of a run are checked too, each in a small run. With
+//! `--deletes` the test reads the puts and the deletes back from the bucket
+//! files and makes the lookups of the run again, with the generator of the
+//! program written out here, so it knows how many of them looked for a
+//! deleted key. With `--readers` a thread puts as many keys again beside
+//! the lookups, after the reopen, and the model of the open buckets closes
+//! the store between the two lists of keys as the run does. With
+//! `--writers` the order the keys reach the store in depends on timing:
+//! the counts that follow from it are worked out from the order this run
+//! left in its bucket files, and the two counts of the log, which no file
+//! keeps, are only held between their limits.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -61,7 +74,14 @@ impl Expected {
     /// save point: the 12 bytes of its header, a marker of 8 bytes and a
     /// version of 4.
     fn bytes_on_disk(&self, keys: u64) -> u64 {
-        let bucket_files = self.bucket_files * (20 + 4) + keys * (25 + 8);
+        self.bytes_on_disk_with_deletes(keys, 0)
+    }
+
+    /// The same for a run that also deleted this many keys. A delete is an
+    /// entry of 17 bytes in a bucket file: it has no value and no length
+    /// of one.
+    fn bytes_on_disk_with_deletes(&self, keys: u64, deletes: u64) -> u64 {
+        let bucket_files = self.bucket_files * (20 + 4) + keys * (25 + 8) + deletes * 17;
         let store_list = 36 + self.bucket_files * 24 + 8 + self.open_buckets * 16 + 4;
         let log = 8 + 4;
         bucket_files + store_list + log
@@ -79,34 +99,51 @@ impl Expected {
 /// all its keys are equal. Close makes a file of every open bucket that
 /// holds a key.
 fn model(keys: &[u64], bucket_capacity: usize) -> Expected {
+    model_of_sessions(&[keys], bucket_capacity)
+}
+
+/// The same model for a store that was closed and opened again between
+/// these lists of keys, and closed after the last. A close makes a file of
+/// every open bucket that holds a key and splits nothing, and the store
+/// that is opened again has the same open buckets, all empty. A delete is
+/// an entry like a put, so its key is in the list like any other.
+fn model_of_sessions(sessions: &[&[u64]], bucket_capacity: usize) -> Expected {
     let max_open_buckets = Options::default().max_open_buckets;
     // The lowest key each open bucket owns, and the keys it holds. A bucket
     // owns the keys up to the lowest key of the next one.
     let mut open: Vec<(u64, Vec<u64>)> = vec![(0, Vec::new())];
     let mut bucket_files = 0;
-    for &key in keys {
-        let at = open.iter().rposition(|(low, _)| *low <= key).expect("0");
-        open[at].1.push(key);
-        if open[at].1.len() < bucket_capacity {
-            continue;
+    for keys in sessions {
+        for &key in *keys {
+            let at = open.iter().rposition(|(low, _)| *low <= key).expect("0");
+            open[at].1.push(key);
+            if open[at].1.len() < bucket_capacity {
+                continue;
+            }
+            bucket_files += 1;
+            let mut held = std::mem::take(&mut open[at].1);
+            if open.len() == max_open_buckets {
+                continue;
+            }
+            held.sort_unstable();
+            let median = held[held.len() / 2];
+            let start = if median > held[0] {
+                Some(median)
+            } else {
+                held.iter().copied().find(|&key| key > held[0])
+            };
+            if let Some(start) = start {
+                open.insert(at + 1, (start, Vec::new()));
+            }
         }
-        bucket_files += 1;
-        let mut held = std::mem::take(&mut open[at].1);
-        if open.len() == max_open_buckets {
-            continue;
-        }
-        held.sort_unstable();
-        let median = held[held.len() / 2];
-        let start = if median > held[0] {
-            Some(median)
-        } else {
-            held.iter().copied().find(|&key| key > held[0])
-        };
-        if let Some(start) = start {
-            open.insert(at + 1, (start, Vec::new()));
+        // The close.
+        for (_, held) in &mut open {
+            if !held.is_empty() {
+                bucket_files += 1;
+                held.clear();
+            }
         }
     }
-    bucket_files += open.iter().filter(|(_, held)| !held.is_empty()).count() as u64;
     Expected {
         bucket_files,
         open_buckets: open.len() as u64,
@@ -116,7 +153,14 @@ fn model(keys: &[u64], bucket_capacity: usize) -> Expected {
 /// The keys of the closed store in the folder, in the order they were put:
 /// every entry of every bucket file, by its sequence number.
 fn keys_in_arrival_order(folder: &Path) -> Vec<u64> {
-    let mut entries: Vec<(u64, u64)> = Vec::new();
+    let entries = entries_in_arrival_order(folder);
+    entries.into_iter().map(|(key, _)| key).collect()
+}
+
+/// The entries of the closed store in the folder, in the order they were
+/// written: the key of each, and whether it is a delete.
+fn entries_in_arrival_order(folder: &Path) -> Vec<(u64, bool)> {
+    let mut entries: Vec<(u64, u64, bool)> = Vec::new();
     for entry in fs::read_dir(folder).expect("read the folder") {
         let entry = entry.expect("a folder entry");
         if !entry.file_name().to_string_lossy().starts_with("bucket-") {
@@ -124,14 +168,68 @@ fn keys_in_arrival_order(folder: &Path) -> Vec<u64> {
         }
         let bucket = read_bucket_file(entry.path()).expect("read the bucket file");
         for entry in bucket.entries() {
-            entries.push((entry.sequence(), entry.key()));
+            entries.push((entry.sequence(), entry.key(), entry.is_delete()));
         }
     }
     entries.sort_unstable();
-    for (position, (sequence, _)) in entries.iter().enumerate() {
+    for (position, (sequence, _, _)) in entries.iter().enumerate() {
         assert_eq!(*sequence, position as u64 + 1, "the sequence numbers");
     }
-    entries.into_iter().map(|(_, key)| key).collect()
+    let entries = entries.into_iter();
+    entries.map(|(_, key, delete)| (key, delete)).collect()
+}
+
+/// The generator of the random numbers of the performance program,
+/// SplitMix64, written out again here so that the test can make the
+/// lookups of a run again without asking the program.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (mixed ^ (mixed >> 31)) % bound
+    }
+}
+
+/// How many of the lookups of a run look for one of the keys in `gone`.
+/// `put` holds the keys of the run in the order of its pattern. The
+/// generator of the lookups starts from the seed with every bit turned
+/// over, and each lookup takes the key at the place of the next number
+/// below the number of keys.
+fn lookups_of_keys_in(put: &[u64], gone: &HashSet<u64>, seed: u64) -> u64 {
+    let mut rng = SplitMix64(!seed);
+    (0..LOOKUPS)
+        .filter(|_| gone.contains(&put[rng.below(put.len() as u64) as usize]))
+        .count() as u64
+}
+
+/// The value of a row of the table, and the kind of the row.
+fn row(table: &str, measure: &str) -> (String, String) {
+    let line = table.lines().find(|line| line.contains(measure));
+    let line = line.unwrap_or_else(|| panic!("no row {measure}"));
+    let value = line.split_whitespace().last().expect("a value");
+    (line[..10].trim_end().to_string(), value.to_string())
+}
+
+/// A row of the kind `count` with this value.
+fn count(value: u64) -> (String, String) {
+    ("count".to_string(), value.to_string())
+}
+
+/// The keys the closed store in the folder holds, in key order, each with
+/// the key as its value.
+fn keys_of_the_store(folder: &Path) -> Vec<u64> {
+    let store = Store::open(folder).expect("open the store of the run");
+    let everything = Interval::new(0, u64::MAX).expect("low <= high");
+    let entries = store.scan(everything).expect("scan");
+    for (key, value) in &entries {
+        assert_eq!(value, &key.to_le_bytes());
+    }
+    store.close().expect("close");
+    entries.into_iter().map(|(key, _)| key).collect()
 }
 
 fn config(pattern: Pattern) -> Config {
@@ -144,6 +242,9 @@ fn config(pattern: Pattern) -> Config {
         scans: SCANS as usize,
         scan_width: SCAN_WIDTH as usize,
         sync_writes: false,
+        deletes: 0,
+        writers: 1,
+        readers: 0,
     }
 }
 
@@ -164,6 +265,15 @@ fn a_small_run_of_each_pattern_reports_the_expected_counts() {
         assert_eq!(report.scan_entries, SCANS * SCAN_WIDTH, "{pattern}");
         // Without the option no put forces the log to disk.
         assert_eq!(report.log_forced_to_disk, 0, "{pattern}");
+        // One thread put the keys: one write to the log for every key.
+        assert_eq!(report.log_written_to, KEYS, "{pattern}");
+        // Nothing was deleted, and nothing was written after the reopen:
+        // the log is its header of 12 bytes before the last close. The
+        // store was closed before the reopen, which recovered nothing.
+        assert_eq!(report.keys_deleted, 0, "{pattern}");
+        assert_eq!(report.lookups_not_found, 0, "{pattern}");
+        assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+        assert_eq!(report.entries_recovered, 0, "{pattern}");
 
         // The bucket files and the open buckets, worked out from the keys
         // in the order they were put.
@@ -251,6 +361,10 @@ fn a_small_run_with_sync_writes_forces_the_log_to_disk_once_for_every_key() {
         // The two closes, the lookups and the scans are not counted.
         assert_eq!(report.log_forced_to_disk, KEYS, "{pattern}");
         assert_eq!(report.log_forced_to_disk, 1_000, "{pattern}");
+        // Each forcing follows one write to the log.
+        assert_eq!(report.log_written_to, KEYS, "{pattern}");
+        assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+        assert_eq!(report.entries_recovered, 0, "{pattern}");
 
         // The exact counts beside it, worked out as for a run without the
         // option.
@@ -363,6 +477,9 @@ fn a_scan_wider_than_the_store_and_a_run_without_lookups() {
         scans: 5,
         scan_width: 100,
         sync_writes: false,
+        deletes: 0,
+        writers: 1,
+        readers: 0,
     };
     let report = run(&config, folder.path()).expect("run");
     assert_eq!(report.keys_put, 30);
@@ -378,4 +495,344 @@ fn a_scan_wider_than_the_store_and_a_run_without_lookups() {
     assert_eq!(report.bucket_files, expected.bucket_files);
     assert_eq!(report.bytes_on_disk, expected.bytes_on_disk(30));
     assert_eq!(report.files_read_per_lookup, 0.0);
+}
+
+const DELETES: u64 = 300;
+
+#[test]
+fn a_small_run_with_deletes_counts_the_lookups_found_and_not_found() {
+    for pattern in [Pattern::Sequential, Pattern::Random, Pattern::Drifting] {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("store");
+        let config = Config {
+            deletes: DELETES as usize,
+            ..config(pattern)
+        };
+        let report = run(&config, &path).expect("run");
+        assert_eq!(report.config, config, "{pattern}");
+
+        // What the run wrote, read back from the bucket files: the 1,000
+        // puts, and then the 300 deletes, each of a key that was put and
+        // of no key twice.
+        let entries = entries_in_arrival_order(&path);
+        assert_eq!(entries.len() as u64, KEYS + DELETES, "{pattern}");
+        let (puts, deletes) = entries.split_at(KEYS as usize);
+        assert!(puts.iter().all(|(_, delete)| !delete), "{pattern}");
+        assert!(deletes.iter().all(|(_, delete)| *delete), "{pattern}");
+        let put: Vec<u64> = puts.iter().map(|(key, _)| *key).collect();
+        let gone: HashSet<u64> = deletes.iter().map(|(key, _)| *key).collect();
+        assert_eq!(gone.len() as u64, DELETES, "{pattern}");
+        assert!(gone.iter().all(|key| put.contains(key)), "{pattern}");
+        // Chosen from the seed, and not the first keys that were put.
+        let first: HashSet<u64> = put[..DELETES as usize].iter().copied().collect();
+        assert_ne!(gone, first, "{pattern}");
+
+        assert_eq!(report.keys_put, KEYS, "{pattern}");
+        assert_eq!(report.keys_deleted, DELETES, "{pattern}");
+        // A lookup of a deleted key finds nothing, every other one finds
+        // its key: the lookups of the run, made again here.
+        let not_found = lookups_of_keys_in(&put, &gone, config.seed);
+        assert!(not_found > 0 && not_found < LOOKUPS, "{pattern}");
+        assert_eq!(report.lookups_not_found, not_found, "{pattern}");
+        assert_eq!(report.lookups_found, LOOKUPS - not_found, "{pattern}");
+        // A scan covers 10 of the 700 keys that are left.
+        assert_eq!(report.scan_entries, SCANS * SCAN_WIDTH, "{pattern}");
+
+        // A delete is an entry like a put: it fills buckets, and it is 17
+        // bytes of a bucket file.
+        let arrived: Vec<u64> = entries.iter().map(|(key, _)| *key).collect();
+        let expected = model(&arrived, BUCKET_CAPACITY as usize);
+        assert!(expected.bucket_files >= (KEYS + DELETES).div_ceil(BUCKET_CAPACITY));
+        assert_eq!(report.bucket_files, expected.bucket_files, "{pattern}");
+        let bytes_on_disk = expected.bytes_on_disk_with_deletes(KEYS, DELETES);
+        assert_eq!(report.bytes_on_disk, bytes_on_disk, "{pattern}");
+
+        // One write to the log for every put and for every delete, none of
+        // them forced. Nothing was written after the reopen.
+        assert_eq!(report.log_written_to, KEYS + DELETES, "{pattern}");
+        assert_eq!(report.log_forced_to_disk, 0, "{pattern}");
+        assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+        assert_eq!(report.entries_recovered, 0, "{pattern}");
+
+        // The files read are whole numbers of files, and at least one for
+        // each lookup: also a deleted key has the file of its put.
+        let per_lookup = report.files_read_per_lookup;
+        let lookup_files = (per_lookup * LOOKUPS as f64).round();
+        assert_eq!(per_lookup, lookup_files / LOOKUPS as f64, "{pattern}");
+        assert!(per_lookup >= 1.0, "{pattern}");
+
+        // The run left a closed store with the keys that were not deleted.
+        let mut left: Vec<u64> = put.iter().copied().filter(|k| !gone.contains(k)).collect();
+        left.sort_unstable();
+        assert_eq!(left.len() as u64, KEYS - DELETES);
+        assert_eq!(keys_of_the_store(&path), left, "{pattern}");
+
+        // The table shows the setting and the counts, all of them exact.
+        let table = report.to_string();
+        assert_eq!(row(&table, "deletes ").1, "300", "{pattern}");
+        assert_eq!(row(&table, "keys deleted"), count(DELETES));
+        assert_eq!(row(&table, "lookups found"), count(LOOKUPS - not_found));
+        assert_eq!(row(&table, "lookups not found"), count(not_found));
+        assert_eq!(row(&table, "log written to"), count(KEYS + DELETES));
+        assert!(!table.contains("by timing"), "{pattern}");
+    }
+}
+
+#[test]
+fn a_small_run_with_four_writers_puts_every_key_once() {
+    for pattern in [Pattern::Sequential, Pattern::Random, Pattern::Drifting] {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("store");
+        let config = Config {
+            writers: 4,
+            ..config(pattern)
+        };
+        let report = run(&config, &path).expect("run");
+        assert_eq!(report.config, config, "{pattern}");
+
+        // The counts that do not depend on the order of the puts are those
+        // of the run with one writer.
+        assert_eq!(report.keys_put, KEYS, "{pattern}");
+        assert_eq!(report.keys_deleted, 0, "{pattern}");
+        assert_eq!(report.lookups_found, LOOKUPS, "{pattern}");
+        assert_eq!(report.lookups_not_found, 0, "{pattern}");
+        assert_eq!(report.scan_entries, SCANS * SCAN_WIDTH, "{pattern}");
+        assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+        assert_eq!(report.entries_recovered, 0, "{pattern}");
+
+        // Every key was put once: the store holds the keys of the run with
+        // one writer.
+        let one_folder = tempfile::tempdir().expect("a temporary folder");
+        run(&self::config(pattern), one_folder.path()).expect("run");
+        let keys = keys_of_the_store(&path);
+        assert_eq!(keys.len() as u64, KEYS, "{pattern}");
+        assert_eq!(keys, keys_of_the_store(one_folder.path()), "{pattern}");
+
+        // The bucket files follow from the order the keys reached the
+        // store in, which depends on timing. The order of this run is in
+        // its files, and the model gives the files and the bytes for it.
+        let arrived = keys_in_arrival_order(&path);
+        assert_eq!(arrived.len() as u64, KEYS, "{pattern}");
+        let expected = model(&arrived, BUCKET_CAPACITY as usize);
+        assert_eq!(report.bucket_files, expected.bucket_files, "{pattern}");
+        let bytes_on_disk = expected.bytes_on_disk(KEYS);
+        assert_eq!(report.bytes_on_disk, bytes_on_disk, "{pattern}");
+        let files = report.bucket_files as f64;
+        assert!((1.0..=files).contains(&report.files_read_per_lookup));
+        assert!((1.0..=files).contains(&report.files_read_per_scan));
+
+        // The log: puts that waited together went into it as one write, so
+        // it was written to at least once and at most once for each key.
+        assert!((1..=KEYS).contains(&report.log_written_to), "{pattern}");
+        assert_eq!(report.log_forced_to_disk, 0, "{pattern}");
+
+        // The table marks the counts that depend on timing, and no other.
+        let table = report.to_string();
+        assert_eq!(row(&table, "writer threads").1, "4", "{pattern}");
+        assert_eq!(row(&table, "keys put"), count(KEYS));
+        assert_eq!(row(&table, "lookups found"), count(LOOKUPS));
+        assert_eq!(row(&table, "scan entries"), count(SCANS * SCAN_WIDTH));
+        let marked: Vec<&str> = table
+            .lines()
+            .filter(|line| line.starts_with("by timing"))
+            .map(|line| line[12..30].trim_end())
+            .collect();
+        let depend_on_timing = [
+            "bucket files",
+            "bytes on disk",
+            "files per lookup",
+            "files per scan",
+            "log written to",
+            "log forced to disk",
+        ];
+        assert_eq!(marked, depend_on_timing, "{pattern}");
+    }
+}
+
+#[test]
+fn a_small_run_with_four_readers_finds_every_key_beside_a_writing_thread() {
+    for pattern in [Pattern::Sequential, Pattern::Random, Pattern::Drifting] {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("store");
+        let config = Config {
+            readers: 4,
+            ..config(pattern)
+        };
+        let report = run(&config, &path).expect("run");
+        assert_eq!(report.config, config, "{pattern}");
+
+        // Beside the lookups one thread put 1,000 more keys: the keys of
+        // the run again, each moved up by one more than the highest key.
+        assert_eq!(report.keys_put, 2 * KEYS, "{pattern}");
+        let arrived = keys_in_arrival_order(&path);
+        assert_eq!(arrived.len() as u64, 2 * KEYS, "{pattern}");
+        let (before, beside) = arrived.split_at(KEYS as usize);
+        let up = before.iter().max().expect("a key") + 1;
+        let moved: Vec<u64> = before.iter().map(|key| key + up).collect();
+        assert_eq!(beside, moved, "{pattern}");
+
+        // Every lookup is of a key from before, and finds it whatever the
+        // thread beside it had put by then.
+        assert_eq!(report.lookups_found, LOOKUPS, "{pattern}");
+        assert_eq!(report.lookups_not_found, 0, "{pattern}");
+        assert_eq!(report.keys_deleted, 0, "{pattern}");
+        // A scan covers 10 of the 2,000 keys the store holds by then.
+        assert_eq!(report.scan_entries, SCANS * SCAN_WIDTH, "{pattern}");
+
+        // The store was closed between the two lists of keys.
+        let expected = model_of_sessions(&[before, beside], BUCKET_CAPACITY as usize);
+        assert_eq!(report.bucket_files, expected.bucket_files, "{pattern}");
+        let bytes_on_disk = expected.bytes_on_disk(2 * KEYS);
+        assert_eq!(report.bytes_on_disk, bytes_on_disk, "{pattern}");
+
+        // The new keys are above every key from before, and so is every
+        // file that holds them: a lookup reads the files it reads in the
+        // run without readers, however far the writing thread has come.
+        let plain_folder = tempfile::tempdir().expect("a temporary folder");
+        let plain = run(&self::config(pattern), plain_folder.path()).expect("run");
+        assert_eq!(report.files_read_per_lookup, plain.files_read_per_lookup);
+        if pattern == Pattern::Sequential {
+            assert_eq!(report.files_read_per_lookup, 1.0);
+        }
+
+        // One thread wrote before the reopen and one after it: one write
+        // to the log for every key. The 1,000 puts after the reopen are in
+        // the log before the last close: a record is 8 bytes of length and
+        // checksum, 17 of kind, key and sequence number, and the value of
+        // 8, behind the header of 12.
+        assert_eq!(report.log_written_to, 2 * KEYS, "{pattern}");
+        assert_eq!(report.log_forced_to_disk, 0, "{pattern}");
+        let log_bytes = 12 + KEYS * (8 + 17 + 8);
+        assert_eq!(report.log_bytes_before_close, log_bytes, "{pattern}");
+        assert_eq!(report.entries_recovered, 0, "{pattern}");
+
+        // The run left a closed store that holds every key once.
+        let mut all = arrived.clone();
+        all.sort_unstable();
+        assert_eq!(keys_of_the_store(&path), all, "{pattern}");
+
+        // The table: every count is exact, with any number of readers.
+        let table = report.to_string();
+        assert_eq!(row(&table, "reader threads").1, "4", "{pattern}");
+        assert_eq!(row(&table, "keys put"), count(2 * KEYS));
+        assert_eq!(row(&table, "lookups found"), count(LOOKUPS));
+        assert_eq!(row(&table, "log written to"), count(2 * KEYS));
+        assert_eq!(row(&table, "log bytes at close"), count(33_012));
+        assert_eq!(row(&table, "entries recovered"), count(0));
+        assert!(!table.contains("by timing"), "{pattern}");
+
+        // Another number of readers gives the same counts.
+        let one_folder = tempfile::tempdir().expect("a temporary folder");
+        let one = Config {
+            readers: 1,
+            ..config
+        };
+        let one = run(&one, one_folder.path()).expect("run");
+        assert_eq!(one.bucket_files, report.bucket_files, "{pattern}");
+        assert_eq!(one.bytes_on_disk, report.bytes_on_disk, "{pattern}");
+        assert_eq!(one.files_read_per_lookup, report.files_read_per_lookup);
+        assert_eq!(one.files_read_per_scan, report.files_read_per_scan);
+        assert_eq!(one.log_bytes_before_close, report.log_bytes_before_close);
+    }
+}
+
+#[test]
+fn a_small_run_with_writers_deletes_and_sync_writes_together_works() {
+    for pattern in [Pattern::Sequential, Pattern::Random, Pattern::Drifting] {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("store");
+        let config = Config {
+            writers: 4,
+            deletes: DELETES as usize,
+            sync_writes: true,
+            ..config(pattern)
+        };
+        let report = run(&config, &path).expect("run");
+        assert_eq!(report.config, config, "{pattern}");
+        assert_eq!(report.keys_put, KEYS, "{pattern}");
+        assert_eq!(report.keys_deleted, DELETES, "{pattern}");
+        assert_eq!(report.scan_entries, SCANS * SCAN_WIDTH, "{pattern}");
+
+        // The deletes do not depend on the writers: they are those of the
+        // run with one writer, and so are the lookups that find nothing.
+        let entries = entries_in_arrival_order(&path);
+        assert_eq!(entries.len() as u64, KEYS + DELETES, "{pattern}");
+        let (puts, deletes) = entries.split_at(KEYS as usize);
+        assert!(puts.iter().all(|(_, delete)| !delete), "{pattern}");
+        assert!(deletes.iter().all(|(_, delete)| *delete), "{pattern}");
+        let gone: HashSet<u64> = deletes.iter().map(|(key, _)| *key).collect();
+        let one_folder = tempfile::tempdir().expect("a temporary folder");
+        let one = Config {
+            writers: 1,
+            ..config
+        };
+        let one = run(&one, one_folder.path()).expect("run");
+        let one_entries = entries_in_arrival_order(one_folder.path());
+        assert_eq!(one_entries[KEYS as usize..], *deletes, "{pattern}");
+        // The lookups, made again from the keys in the order of the
+        // pattern, which is the order one writer put them in.
+        let in_order: Vec<u64> = one_entries.iter().map(|(key, _)| *key).collect();
+        let in_order = &in_order[..KEYS as usize];
+        let not_found = lookups_of_keys_in(in_order, &gone, config.seed);
+        assert_eq!(report.lookups_not_found, not_found, "{pattern}");
+        assert_eq!(report.lookups_found, LOOKUPS - not_found, "{pattern}");
+        assert_eq!(one.lookups_not_found, not_found, "{pattern}");
+
+        // The bucket files and the bytes, from the order of this run.
+        let arrived: Vec<u64> = entries.iter().map(|(key, _)| *key).collect();
+        let expected = model(&arrived, BUCKET_CAPACITY as usize);
+        assert_eq!(report.bucket_files, expected.bucket_files, "{pattern}");
+        let bytes_on_disk = expected.bytes_on_disk_with_deletes(KEYS, DELETES);
+        assert_eq!(report.bytes_on_disk, bytes_on_disk, "{pattern}");
+
+        // The log. One thread deleted: one write for each delete. The puts
+        // of the four writers shared writes when they waited together: at
+        // least one write, at most one for each key. Every write to the
+        // log was forced to disk once. With one writer both counts are
+        // exact.
+        let writes = DELETES + 1..=DELETES + KEYS;
+        assert!(writes.contains(&report.log_written_to), "{pattern}");
+        assert_eq!(report.log_forced_to_disk, report.log_written_to);
+        assert_eq!(one.log_written_to, KEYS + DELETES, "{pattern}");
+        assert_eq!(one.log_forced_to_disk, KEYS + DELETES, "{pattern}");
+        assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+        assert_eq!(report.entries_recovered, 0, "{pattern}");
+
+        // Both runs left the same keys.
+        let left = keys_of_the_store(&path);
+        assert_eq!(left.len() as u64, KEYS - DELETES, "{pattern}");
+        assert_eq!(left, keys_of_the_store(one_folder.path()), "{pattern}");
+
+        let table = report.to_string();
+        assert_eq!(row(&table, "sync writes").1, "on", "{pattern}");
+        assert_eq!(row(&table, "lookups not found"), count(not_found));
+        assert_eq!(row(&table, "log written to").0, "by timing");
+        assert_eq!(row(&table, "log forced to disk").0, "by timing");
+        let one_table = one.to_string();
+        assert_eq!(row(&one_table, "log written to"), count(KEYS + DELETES));
+        assert_eq!(row(&one_table, "log forced to disk"), count(1_300));
+    }
+}
+
+#[test]
+fn the_model_of_the_open_buckets_closes_the_store_between_two_lists() {
+    let expected = |bucket_files, open_buckets| Expected {
+        bucket_files,
+        open_buckets,
+    };
+    // One list is the model of one store.
+    assert_eq!(
+        model_of_sessions(&[&[10, 20, 5, 30]], 2),
+        model(&[10, 20, 5, 30], 2)
+    );
+    // 10 is written by the close, so 20 and 30 fill a bucket of their own:
+    // three files, where one store had two full buckets and nothing left.
+    assert_eq!(model(&[10, 20, 30, 40], 2), expected(2, 3));
+    assert_eq!(
+        model_of_sessions(&[&[10], &[20, 30, 40]], 2),
+        expected(3, 2)
+    );
+    // A close with nothing in memory writes nothing.
+    assert_eq!(model_of_sessions(&[&[10, 20], &[]], 2), expected(1, 2));
+    assert_eq!(model_of_sessions(&[&[], &[]], 2), expected(0, 1));
 }
