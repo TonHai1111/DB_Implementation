@@ -773,6 +773,11 @@ opened in. A person can run the scripts by hand.
                scripts/ci-state.sh tells a job that failed from a job
                GitHub cancelled and prints why a job failed;
                scripts/rerun-cancelled.sh starts cancelled jobs again
+  run-factory/ take one issue through the mini factory to a merged pull
+               request: scripts/ready.sh says whether a run can start,
+               scripts/run-issue.sh runs one issue, scripts/watch-pr.sh
+               looks after an open pull request; each ends with one line
+               that says how it ended
 ```
 
 Rules for a skill:
