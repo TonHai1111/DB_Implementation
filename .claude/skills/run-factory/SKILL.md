@@ -28,9 +28,11 @@ repository. The variable `MINI_FACTORY` names another place.
    last line is `READY`.
 2. Run `run-issue.sh <issue>` **in the background**. It takes from ten
    minutes to more than an hour: the agents work, CI runs on three systems,
-   and macOS machines are often not free.
-3. Read its last line, which begins with `RESULT:`, and act by the table
-   below.
+   and macOS machines are often not free. Wait until the command has
+   ended. Do not start it a second time, and do nothing in the repository
+   meanwhile.
+3. Read the end of its output. The last line begins with `RESULT:`; act by
+   the table below.
 4. Check that the issue is closed (`gh issue view <issue>`), then start the
    next issue.
 
@@ -58,6 +60,30 @@ Hai.
 
 The scripts start jobs again that GitHub cancelled, without asking, and
 never a job that really failed.
+
+If the last line does not begin with `RESULT:`, a script broke; that is a
+fault of the skill, not of the change. Look at the pull request with
+`gh pr view <N>`. If it is open and not a draft, `watch-pr.sh <N>` carries
+on from there. Report the broken script as well.
+
+## Reading the factory's own lines
+
+The scripts pass on what the factory prints. Some of it needs a word:
+
+- `Review verdict after 2 review(s): approve` gives the number of reviews.
+  `The reviewer asked for changes (1 finding(s))` before it means the first
+  review had findings and the factory's agent answered them. What the
+  findings were is in the pull request; `findings.sh` of the skill
+  `sort-findings` prints them.
+- `CI passed (7 check(s) ...)` followed by `CI is not fully green:
+  check-macos (cancel)` is not a contradiction worth reporting: no job
+  failed, and a job was cancelled. The script then starts it again.
+- `Not merging it. Over to a person` and a comment on the pull request that
+  it is "left for a person" are the factory's words for every case it does
+  not merge. They are not a request to merge by hand. Follow the table
+  above.
+- `gh pr checks` shows a cancelled job as `fail`. Use `ci-state.sh` of the
+  skill `read-ci`, which tells the two apart.
 
 ## When the factory will not merge
 
