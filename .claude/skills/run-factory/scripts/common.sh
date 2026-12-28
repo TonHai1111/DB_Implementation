@@ -3,7 +3,8 @@
 # Sets: repo     the main checkout of this repository, where the factory works
 #       factory  the factory's program
 #       ci       the folder of the scripts of the skill read-ci
-# and gives the functions say_result and finish.
+#       here     the full path of the folder of these scripts
+# and gives the functions factory_is_running and finish.
 
 here=$(cd "$(dirname "$0")" && pwd)
 common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)
@@ -31,6 +32,12 @@ if [ -z "$release" ]; then
   echo "RESULT: not started: .sandcastle/factory.json names no factory release" >&2
   exit 2
 fi
+
+# Is the factory working on this repository now? It is started as
+# "... run --repo <folder> --issue <n>" or "... watch --repo <folder> --pr <n>".
+factory_is_running() {
+  pgrep -f -- "(run|watch) --repo $repo --(issue|pr|parallel)" >/dev/null 2>&1
+}
 
 # After the factory is done with a pull request: say how it ended, in one
 # line that begins with RESULT:, and end with the matching exit code.
