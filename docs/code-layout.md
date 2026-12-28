@@ -494,6 +494,14 @@ The same file names the release of the mini factory this project runs on, as
 `factoryVersion`: 1.1.0. A newer release reaches this project only when that
 number is changed, in a pull request that a person merges.
 
+The container is built from `.sandcastle/Dockerfile`: the factory's base
+image, then the Clang library, then the Rust toolchain with `rustfmt` and
+`clippy`. The Clang library is there for one thing: the crate `rocksdb`
+compiles RocksDB from its C++ source and reads its headers with Clang. Only
+the comparison program of milestone 3 uses it, behind a switch that is off by
+default, so the commands below do not build RocksDB. After a change to the
+Dockerfile the image is rebuilt with `factory build-image`.
+
 ```
 checks       cargo fmt --all -- --check
              cargo clippy --workspace --all-targets -- -D warnings
