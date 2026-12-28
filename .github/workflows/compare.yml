@@ -1,0 +1,159 @@
+# The comparison of milestone 3: pli-compare, built with RocksDB.
+#
+# Started by hand, it runs every store for the three load patterns at the
+# size that is given, and saves the tables. On a pull request that changes
+# the comparison program it runs the tests with RocksDB switched on and the
+# same run at a small size, so that the RocksDB code cannot break unseen.
+#
+# It runs on nothing else: not on other pull requests, and not on a push to
+# main. It is not a required check of main. README.md says how to start it
+# and where the tables are; docs/code-layout.md lists its commands.
+name: Compare
+
+on:
+  workflow_dispatch:
+    inputs:
+      keys:
+        description: "Keys each store is loaded with, for each load pattern"
+        required: true
+        default: "1000000"
+      bucket_capacity:
+        description: "For pli: the entries a bucket holds"
+        required: true
+        default: "1000"
+      open_buckets:
+        description: "For pli: the highest number of open buckets"
+        required: true
+        default: "64"
+  pull_request:
+    paths:
+      - "compare/**"
+      - "Cargo.lock"
+      - ".github/workflows/compare.yml"
+
+permissions:
+  contents: read
+
+# A new push to a pull request stops the run of the push before it. Runs
+# started by hand never stop each other: each is in a group of its own.
+concurrency:
+  group: compare-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    # A guard, not a goal: a run that takes this long is stopped.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 45 || 180 }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the stable Rust toolchain
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      # The crate rocksdb reads the C header of RocksDB with the Clang library.
+      - name: Install the Clang library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev
+      # RocksDB is compiled from source, which takes minutes. What cargo
+      # built is kept between runs, so that only the first run after a change
+      # of Cargo.lock or of the Rust version pays for it. A pull request can
+      # use what a run on main has kept, so a run started by hand on main
+      # fills this for every pull request.
+      - name: Keep the build between runs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: compare-${{ runner.os }}-rust-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            compare-${{ runner.os }}-rust-${{ steps.rust.outputs.version }}-
+      - name: Build pli-compare with RocksDB
+        run: cargo build --release -p pli-compare --features rocksdb
+      # The tests run in a release build here, and nowhere else: RocksDB is
+      # then compiled once, for the tests and for the run. The job check of
+      # the workflow CI runs the tests in a debug build, without RocksDB.
+      - name: Run the tests with RocksDB switched on
+        if: github.event_name == 'pull_request'
+        run: |
+          cargo clippy --release -p pli-compare --features rocksdb --all-targets -- -D warnings
+          cargo test --release -p pli-compare --features rocksdb
+          cargo test --release -p pli-e2e --features rocksdb
+      - name: Run every store for each load pattern
+        shell: bash
+        env:
+          KEYS: ${{ inputs.keys }}
+          BUCKET_CAPACITY: ${{ inputs.bucket_capacity }}
+          OPEN_BUCKETS: ${{ inputs.open_buckets }}
+        run: |
+          set -uo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # The small run of a pull request.
+            keys=20000; lookups=1000; scans=100; widths=100,1000
+            capacity=1000; open=16
+          else
+            for value in "$KEYS" "$BUCKET_CAPACITY" "$OPEN_BUCKETS"; do
+              if ! [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
+                echo "not a whole number above 0: $value" >&2
+                exit 2
+              fi
+            done
+            # The sizes of docs/milestone-3.md; the number of keys is given.
+            keys=$KEYS; lookups=100000; scans=1000; widths=100,10000
+            capacity=$BUCKET_CAPACITY; open=$OPEN_BUCKETS
+          fi
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "machine: GitHub runner ${ImageOS:-unknown} ${ImageVersion:-}, $(uname -sr), $(nproc) processors, $(awk '/MemTotal/ {printf "%.1f GiB of memory", $2 / 1048576}' /proc/meminfo)"
+            echo "processor: $(awk -F': ' '/model name/ {print $2; found = 1; exit} END {if (!found) print "not named by the system"}' /proc/cpuinfo)"
+            echo "compiler: $(rustc --version)"
+          } > compare-tables.txt
+          {
+            echo "### pli-compare, $keys keys"
+            echo
+            echo '```text'
+            cat compare-tables.txt
+            echo '```'
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          for pattern in sequential random drifting; do
+            started=$SECONDS
+            # The exit code is 1 when a store was left out or failed; the
+            # table of the other stores is still printed, so it is kept.
+            ./target/release/pli-compare --pattern "$pattern" --keys "$keys" --seed 1 \
+              --lookups "$lookups" --scans "$scans" --scan-widths "$widths" \
+              --bucket-capacity "$capacity" --open-buckets "$open" \
+              > "compare-$pattern.txt" || failed=1
+            took=$((SECONDS - started))
+            {
+              echo
+              echo "pattern: $pattern (the whole run took $took s)"
+              echo
+              cat "compare-$pattern.txt"
+            } >> compare-tables.txt
+            {
+              echo "### pattern $pattern (the whole run took $took s)"
+              echo
+              echo '```text'
+              cat "compare-$pattern.txt"
+              echo '```'
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
+      - name: Save the tables with the run
+        if: always() && hashFiles('compare-tables.txt') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: compare-tables
+          path: compare-tables.txt
+          if-no-files-found: error

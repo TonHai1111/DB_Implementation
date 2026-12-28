@@ -16,6 +16,7 @@ in.
 | With the reason of every job that failed | `.claude/skills/read-ci/scripts/ci-state.sh --log 86` |
 | An older run, by its number; `--log` may be left out | `.claude/skills/read-ci/scripts/ci-state.sh --log --run 52212441112` |
 | Wait for CI, and start cancelled jobs again | `.claude/skills/read-ci/scripts/rerun-cancelled.sh 86` |
+| The comparison workflow of a pull request or branch | `.claude/skills/read-ci/scripts/ci-state.sh --workflow compare.yml 86` |
 
 `ci-state.sh` changes nothing. It looks at the CI run of the newest commit
 of the pull request or branch, prints one line for each job, and ends with
@@ -31,6 +32,27 @@ a line that begins with `State:`.
   started, and whether its commit is still the newest of that branch. An
   old run tells what was wrong with that commit. Before saying that
   something is wrong now, look at the branch or pull request itself.
+
+## Two workflows
+
+The project has two workflows on GitHub.
+
+- `CI` (`ci.yml`) runs on every pull request and every push to `main`. The
+  state that `ci-state.sh` prints is the state of this one, and
+  `rerun-cancelled.sh` waits for this one only.
+- `Compare` (`compare.yml`) builds the comparison program with RocksDB. It
+  runs when a person starts it, and on a pull request that changes
+  `compare/`, `Cargo.lock` or the workflow file. It has one job, `compare`,
+  on Linux. Its first run after a change of `Cargo.lock` compiles RocksDB
+  and takes several minutes longer than CI.
+
+When the commit also has a run of the other workflow, `ci-state.sh` prints
+one more line above the `State:` line: "Also for this commit, not counted
+in the state below", with the workflow, the number of the run and how it
+ended. Read that run with `--run <number>`, or with `--workflow
+compare.yml` and the pull request. A pull request is ready only when that
+run passed too. A run started by hand belongs to no pull request: find it
+with `gh run list --workflow compare.yml` and read it with `--run`.
 
 ## The five states
 
@@ -91,4 +113,5 @@ code.
 
 `main` is protected: `check` and `e2e` must pass before GitHub allows a
 merge. The other five jobs are not required by GitHub, but this project
-merges only when all seven passed.
+merges only when all seven passed, and the job `compare` too on a pull
+request that has it.
