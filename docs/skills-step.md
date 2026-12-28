@@ -1,0 +1,93 @@
+# Skills for the work
+
+The short step between milestones 2 and 3 of the [milestones](milestones.md).
+Drafted by Claude on 2026-12-27 at Hai's request. Hai has not agreed to it
+yet.
+
+State: proposed. Nothing is built.
+
+## The goal
+
+Hai asked for it on 2026-12-27: the agent should not work out again, on every
+task, how to run the tests or read a log.
+
+A skill is a short page of instructions, with small scripts next to it, that
+the agent loads when a task calls for it. After this step the agent does five
+routine things the same way every time, from one line of request, and a
+person can run the same scripts by hand.
+
+This step adds nothing to the stores. It changes no Rust code, no test and no
+CI job.
+
+## Why it is needed
+
+Each of these was worked out by hand during milestones 1 and 2, some of them
+several times:
+
+- There is no Rust toolchain on the work machine. Every test run was a long
+  container command typed from memory.
+- A factory run ends in one of several ways: merged, a draft with findings,
+  or left open because GitHub cancelled a job. Each needs a different next
+  step.
+- GitHub cancelled macOS jobs for lack of a machine about ten times on
+  2026-12-27. Telling that from a real failure, and starting the job again,
+  was done by hand until a script did it.
+- The issues of two milestones were written from scratch, and one rule was
+  learned the hard way: a "Done when" line must be something the reviewer can
+  check before the pull request exists.
+
+## Choices
+
+Claude recommends these. Hai has not agreed to them yet.
+
+| Question | Choice | Why |
+| -------- | ------ | --- |
+| Where the skills live | In this repository, under `.claude/skills/`, one folder per skill: a page `SKILL.md` and a folder `scripts/`. | Claude Code loads skills from that folder in the project it is opened in. They are versioned with the code they describe. |
+| Who writes them | Claude, in ordinary pull requests that Hai merges. Not the factory. | A skill must be tried on the work machine, with its container, `gh` and the factory. The factory's own container has none of these. |
+| How a skill is tested | It is used for a real task by a fresh agent that has only the skill and one line of request. What the agent did goes into the pull request. | A skill that only its author can follow is not a skill. The end-to-end rule of this project, applied to instructions. |
+| Where the commands come from | A script reads the check and test commands from `.sandcastle/factory.json`. It does not repeat them. | One place for the commands, so the skill cannot drift from what the factory and CI run. |
+| With or without a container | A script uses `cargo` directly when it is installed, and the factory's container when it is not. | The same script then works on the work machine, in the factory's container and in CI. |
+| What a skill may not hold | No password, key, token, account name or private path. The mini factory is found as the folder next to this one, or by a variable the user sets. | This repository is public and the mini factory is not. |
+| Agents | None in this step. | A skill is enough for all five jobs. An agent of its own is worth it only when a job needs its own tools or its own model. |
+
+## The skills
+
+Five, in the order they are written. Each is one pull request.
+
+| # | Skill | What the agent can do with it | Scripts |
+| - | ----- | ----------------------------- | ------- |
+| 1 | `run-tests` | Run all checks as the factory does, the end-to-end tests, the tests of one crate, or one test by name, and report what failed with the failing output. | `run.sh`: runs any `cargo` command directly or in the container. `checks.sh`: runs the commands of `factory.json`. |
+| 2 | `run-bench` | Build the performance program in release mode, run it for the three load patterns at the sizes CI uses or at given sizes, and set the table next to the numbers in the milestone pages. | `bench.sh` |
+| 3 | `read-ci` | Say, for a pull request or for `main`, which jobs passed, which really failed and which GitHub cancelled; show the end of a failed job's log; start cancelled jobs again, a limited number of times. | `ci-state.sh`, `rerun-cancelled.sh` |
+| 4 | `run-factory` | Take one issue through the mini factory to a merged pull request: check that the project names a factory release, run the issue, wait, start cancelled jobs again, bring `main` up to date. It says when to stop and ask: a draft, a real failure, a change to CI or to the factory's settings. | `run-issue.sh`, `watch-pr.sh` |
+| 5 | `write-issues` | Turn the rows of a milestone page into GitHub issues the factory can build: the parts of an issue, a "Done when" list that names an end-to-end test and that a reviewer can check before the pull request exists, the label, the GitHub milestone, the order. | A template of an issue. |
+
+The scripts of skills 3 and 4 exist today as working drafts outside the
+repository. They were written and used during milestone 2.
+
+What `run-factory` does with a small finding of the reviewer follows Hai's
+rule of 2026-12-27: it is sent back to the factory as a comment on the pull
+request, without asking first. The skill says what counts as small and what
+still goes to Hai.
+
+## What changes in the repository
+
+- `.claude/skills/` with the five folders.
+- `docs/code-layout.md` gets the folder in its tree and a short section on
+  what a skill is and when one is added or changed.
+- `README.md` gets a row for the folder.
+
+## When it is done
+
+- The five skills are merged.
+- Each was used once by a fresh agent for a real task, and the pull request
+  says what happened.
+- `docs/code-layout.md` and `README.md` describe the folder.
+- The state on this page and in [`milestones.md`](milestones.md) is updated.
+
+## Not in this step
+
+- Skills for the comparison and for the columnar database. They are written
+  when those milestones show what is repeated.
+- Any change to the mini factory. An idea for it becomes an issue there.
+- Hooks or settings that run something without being asked.

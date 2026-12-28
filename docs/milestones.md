@@ -117,8 +117,9 @@ calls for it.
 
 This step adds nothing to the stores, so it has no milestone number. It is
 done once, after milestone 2 and before milestone 3. Which skills are written
-is agreed with Hai first. Candidates, from what was done by hand in milestones
-1 and 2 (Claude's list):
+is agreed with Hai first; the proposal is in
+[`skills-step.md`](skills-step.md). Candidates, from what was done by hand in
+milestones 1 and 2 (Claude's list):
 
 - **Run the checks and the tests.** There is no Rust toolchain on the work
   machine, so they run in the factory's container. The skill holds the exact
