@@ -84,6 +84,9 @@ pub fn run<A: AsRef<OsStr>>(
     match result {
         Ok(code) => code,
         Err(message) => {
+            // An argument or a folder name in the message can hold a line
+            // end: it is escaped, so the message stays one line.
+            let message = message.replace('\n', "\\n").replace('\r', "\\r");
             // Nothing more can be done when this fails too.
             let _ = writeln!(error_output, "pli: {message}");
             2
@@ -162,6 +165,33 @@ mod tests {
             assert!(error_output.ends_with('\n'), "{error_output}");
             assert_eq!(error_output.lines().count(), 1, "{error_output}");
         }
+    }
+
+    #[test]
+    fn an_error_with_a_line_end_in_an_argument_is_still_one_line() {
+        let option_like = [
+            "put",
+            "folder-that-is-never-made",
+            "1",
+            "---\ntitle: x\r\n---",
+        ];
+        let folder_name = ["get", "no\nfolder\rhere", "1"];
+        for (arguments, escaped) in [
+            (&option_like[..], "---\\ntitle: x\\r\\n---"),
+            (&folder_name[..], "no\\nfolder\\rhere"),
+        ] {
+            let (mut output, mut error_output) = (Vec::new(), Vec::new());
+            let code = run(arguments, &mut output, &mut error_output);
+            let error_output = String::from_utf8(error_output).expect("text");
+            assert_eq!(code, 2, "{error_output}");
+            assert!(output.is_empty());
+            assert!(error_output.starts_with("pli: "), "{error_output}");
+            assert!(error_output.ends_with('\n'), "{error_output}");
+            assert_eq!(error_output.lines().count(), 1, "{error_output}");
+            assert!(!error_output.contains('\r'), "{error_output}");
+            assert!(error_output.contains(escaped), "{error_output}");
+        }
+        assert!(!std::path::Path::new("folder-that-is-never-made").exists());
     }
 
     /// An output that cannot be written to.
