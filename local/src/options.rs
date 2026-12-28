@@ -44,6 +44,18 @@ pub struct Options {
     /// stored, and a disk takes far longer for that than memory takes for a
     /// copy: about a millisecond or more for each write on many disks.
     ///
+    /// For the promise of `true`, the store does three more things. When it
+    /// is opened it forces its folder to disk, which makes the name of the
+    /// log file last, and the folder above it when it created its folder;
+    /// on Windows a folder cannot be forced to disk, and this is left out.
+    /// When it is opened on a log that holds records, it makes a save point
+    /// before it takes a write: the records of the store before may never
+    /// have reached the disk, and a new record behind them would be lost
+    /// with them. And when a forcing fails, the put or the delete returns
+    /// the error, and every later one returns
+    /// [`Error::LogNotForced`](crate::Error::LogNotForced), until the store
+    /// is closed or opened again.
+    ///
     /// [`Counts::log_forced_to_disk`](crate::Counts::log_forced_to_disk)
     /// counts the times the log was forced to disk for a write.
     pub sync_writes: bool,

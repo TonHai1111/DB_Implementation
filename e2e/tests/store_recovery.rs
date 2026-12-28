@@ -12,7 +12,9 @@
 //! with the option to force every write to disk. In each, the count of the
 //! times the log was forced to disk for a write is checked: 0 without the
 //! option, and with it the number of the puts and deletes of the store
-//! since it was opened.
+//! since it was opened. With the option, an open that applied log records
+//! makes a save point before it takes new writes, so the log is empty after
+//! it; without the option the log is kept.
 //!
 //! No test here cuts the power. So this shows that the forcing happens, by
 //! its count, and that the store behaves the same under both settings. It
@@ -298,12 +300,24 @@ fn scenario(sync_writes: bool) {
         assert_eq!(store.counts().log_forced_to_disk, 0, "{when}");
         check(&store, &expected, &when);
         assert_eq!(store.counts().log_forced_to_disk, 0, "{when}");
-        if round == CUT_ROUND {
-            // The damaged end is gone from the log.
-            let records = log_len(&path) - EMPTY_LOG_LEN;
-            assert!(records > 0 && records < MAX_LOG_BYTES, "{when}");
+        if sync_writes {
+            // With the option the open does not build on the log of the
+            // store before, whose records may never have reached the disk:
+            // it made a save point after it applied them, so the log is
+            // empty, and the damaged end is gone with it.
+            assert_eq!(log_len(&path), EMPTY_LOG_LEN, "{when}");
+            writes_in_the_log = 0;
+        } else {
+            if round == CUT_ROUND {
+                // The damaged end is gone from the log.
+                let records = log_len(&path) - EMPTY_LOG_LEN;
+                assert!(records > 0 && records < MAX_LOG_BYTES, "{when}");
+            } else {
+                // The log is kept as it was, and new records follow it.
+                assert_eq!(log_len(&path) > EMPTY_LOG_LEN, applied > 0, "{when}");
+            }
+            writes_in_the_log = applied;
         }
-        writes_in_the_log = applied;
     }
     assert_eq!(dropped_rounds, ROUNDS - 1);
 

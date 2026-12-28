@@ -185,7 +185,10 @@ local/
                    a write; a put or a delete adds its record to the log,
                    the file `store-log`, before it changes the store in
                    memory, and with the option sync_writes it forces the
-                   log to disk before it returns; a save point writes the open buckets, forces
+                   log to disk before it returns, refuses every write
+                   after a forcing that failed, and at open forces the
+                   folder to disk and makes a save point when the log
+                   held a record; a save point writes the open buckets, forces
                    the bucket files written since the last one, the store
                    list and, except on Windows, the folder to disk, and
                    starts the log again, empty; close is a save point, and

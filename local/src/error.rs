@@ -26,6 +26,11 @@ pub enum Error {
     /// The list of the store's state names a bucket file that is not in the
     /// folder. This is the name of that file.
     MissingBucketFile(String),
+    /// An earlier put or delete could not force the log to disk, with
+    /// `Options::sync_writes`, so the log on disk may have a hole and the
+    /// store takes no more writes. Nothing was written and the store is
+    /// unchanged. Close the store, or open it again, to write again.
+    LogNotForced,
     /// The options ask for buckets that hold no entry.
     ZeroBucketCapacity,
     /// The options ask for a store with no open bucket.
@@ -50,6 +55,11 @@ impl fmt::Display for Error {
                 f,
                 "the list of the store's state names the bucket file {name}, which is missing"
             ),
+            Error::LogNotForced => write!(
+                f,
+                "an earlier write could not force the log to disk: \
+                 close the store or open it again before the next write"
+            ),
             Error::ZeroBucketCapacity => write!(f, "the bucket capacity must be at least 1"),
             Error::ZeroMaxOpenBuckets => {
                 write!(f, "the number of open buckets must be at least 1")
@@ -70,6 +80,7 @@ impl std::error::Error for Error {
             Error::StoreList(error) => Some(error),
             Error::Log(error) => Some(error),
             Error::MissingList
+            | Error::LogNotForced
             | Error::MissingBucketFile(_)
             | Error::ZeroBucketCapacity
             | Error::ZeroMaxOpenBuckets
@@ -166,6 +177,17 @@ mod tests {
         let error = Error::from(LogError::Io(io::Error::other("no access")));
         assert!(matches!(error, Error::Io(_)));
         assert!(error.to_string().contains("no access"));
+    }
+
+    #[test]
+    fn the_log_not_forced_error_says_what_to_do() {
+        let error = Error::LogNotForced;
+        assert_eq!(
+            error.to_string(),
+            "an earlier write could not force the log to disk: \
+             close the store or open it again before the next write"
+        );
+        assert!(error.source().is_none());
     }
 
     #[test]
