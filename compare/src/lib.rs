@@ -27,6 +27,7 @@ mod outcome;
 mod pli;
 mod redb;
 mod rng;
+mod spread;
 mod store;
 mod system;
 mod table;
@@ -262,7 +263,7 @@ fn one_store(config: &Config, base: &Path, name: &str, meter: Meter) -> Result<O
     let folder = new_folder(base, name)?;
     let workload = Workload::new(config);
     let measured = workload.run(new_store(name, config)?.as_mut(), &folder, meter)?;
-    Ok(Outcome::Measured(measured))
+    Ok(Outcome::Measured(Box::new(measured)))
 }
 
 /// The process of one store: [`one_store`] for the one store of `config`,
@@ -529,16 +530,24 @@ mod tests {
         assert!(lines[8].starts_with("memory "), "{output}");
         assert!(lines[9].starts_with("redb "), "{output}");
         // The exact counts close each row: keys put, lookups found and not
-        // found, and the entries of the scans of each width.
+        // found, the entries of the scans of each width, and how many
+        // times were measured: one for each lookup and each scan.
         for row in &lines[7..10] {
             let cells: Vec<&str> = row.split_whitespace().collect();
-            assert_eq!(cells[cells.len() - 5..], ["200", "10", "10", "15", "150"]);
+            assert_eq!(
+                cells[cells.len() - 9..],
+                ["200", "10", "10", "15", "150", "10", "10", "3", "3"]
+            );
         }
         // Under the table: which columns are what.
         assert_eq!(lines[10], "");
         assert_eq!(
             lines[11],
-            "timings, which change from run to run: puts/s, lookups/s, scan 5 (us), scan 50 (us)"
+            "timings, which change from run to run: puts/s, lookups/s, \
+             found median (us), found 99 in 100 (us), found longest (us), \
+             not found median (us), not found 99 in 100 (us), not found longest (us), \
+             scan 5 (us), scan 5 median (us), scan 5 99 in 100 (us), scan 5 longest (us), \
+             scan 50 (us), scan 50 median (us), scan 50 99 in 100 (us), scan 50 longest (us)"
         );
         assert_eq!(
             lines[12],
@@ -547,7 +556,8 @@ mod tests {
         assert_eq!(
             lines[13],
             "exact counts, the same in every run: keys put, lookups found, lookups not found, \
-             scan 5 entries, scan 50 entries"
+             scan 5 entries, scan 50 entries, found times, not found times, scan 5 times, \
+             scan 50 times"
         );
     }
 
@@ -673,6 +683,16 @@ mod tests {
         assert_eq!(measured.store, "pli");
         assert_eq!(measured.keys_put, 200);
         assert_eq!(measured.scan_entries, [15, 150]);
+        // The file carries the spreads: a time for each of the 10 lookups
+        // of each kind and for each of the 3 scans of each width.
+        let mut spreads = vec![measured.found_times, measured.not_found_times];
+        spreads.extend(&measured.scan_times);
+        let counts: Vec<u64> = spreads.iter().map(|spread| spread.count).collect();
+        assert_eq!(counts, [10, 10, 3, 3]);
+        for spread in spreads {
+            assert!(spread.median <= spread.ninety_nine, "{spread:?}");
+            assert!(spread.ninety_nine <= spread.longest, "{spread:?}");
+        }
         assert_eq!(measured.bytes_stored, 200 * (8 + 16));
         assert!(measured.bytes_on_disk >= measured.bytes_stored);
         assert!(base.join("pli").join("store-list").is_file());
@@ -746,7 +766,7 @@ mod tests {
                 .take(3)
                 .map(|row| {
                     let cells: Vec<&str> = row.split_whitespace().collect();
-                    cells[cells.len() - 5..]
+                    cells[cells.len() - 9..]
                         .iter()
                         .map(|cell| cell.to_string())
                         .collect()
@@ -889,7 +909,10 @@ mod tests {
         // The other stores were timed as before.
         for row in [lines[11], lines[13]] {
             let cells: Vec<&str> = row.split_whitespace().collect();
-            assert_eq!(cells[cells.len() - 5..], ["200", "10", "10", "15", "150"]);
+            assert_eq!(
+                cells[cells.len() - 9..],
+                ["200", "10", "10", "15", "150", "10", "10", "3", "3"]
+            );
         }
         assert_eq!(lines[14], "");
         assert!(lines[15].starts_with("timings, "), "{output}");
