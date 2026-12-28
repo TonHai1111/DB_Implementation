@@ -18,13 +18,23 @@
 //!
 //! # Several threads
 //!
-//! One store can be shared between threads. Writes take turns behind one
-//! lock, the writer lock, which a put or a delete holds from start to end.
+//! One store can be shared between threads, and any number of them may
+//! write. A put or a delete first gets into the line of the store, which
+//! is the order the store took the writes in. One thread at a time works
+//! for the line: it takes every write that waits there, its own among
+//! them, as one group, and holds the writer lock while it adds the records
+//! of the group to the log with one write to the file, forces the log to
+//! disk once with [`Options::sync_writes`], and applies the records to the
+//! memory in their order. Then it hands every other thread of the group
+//! its result. The writes that got into the line in the meantime are the
+//! next group, which one of their threads takes.
+//!
 //! What reads need is behind a second lock, the lock of the state: the open
 //! buckets, the index and the list of the bucket files. A read holds it
 //! only while it copies from memory, and a write only while it changes the
-//! memory, so neither waits for the other's work on files. The section on
-//! threads at [`Store`] says what a caller can rely on.
+//! memory, so neither waits for the other's work on files, and a read
+//! never waits for the line. The section on threads at [`Store`] says what
+//! a caller can rely on.
 //!
 //! # The log and the save points
 //!
@@ -99,7 +109,7 @@ use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use pli_engine::{
     read_bucket_file, read_log, write_bucket_file, Bucket, BucketId, Interval, IntervalIndex,
@@ -133,11 +143,21 @@ pub struct Counts {
     /// deletes that were in the log and not yet in the list of the store's
     /// state. It is 0 for a new store and for one that was closed.
     pub log_records_applied: u64,
+    /// The times the log was written to for a put or a delete since the
+    /// store was opened: one write to the file adds the records of every
+    /// put and delete that waited together. With one thread it is the
+    /// number of puts and deletes whose record went into the log. With
+    /// several threads that write at once it is at most that number, and
+    /// lower when writes waited together. A write that failed is not
+    /// counted, and neither is what a save point does to the log.
+    pub log_written_to: u64,
     /// The times the log was forced to disk for a write, a put or a delete,
     /// since the store was opened. With [`Options::sync_writes`] off it
-    /// stays 0. With it on it is the number of puts and deletes that
-    /// returned without an error. The forcing of a save point is not
-    /// counted.
+    /// stays 0. With it on, the log is forced once after every write to it
+    /// that [`Counts::log_written_to`] counts: with one thread that is the
+    /// number of puts and deletes that returned without an error, and with
+    /// several threads that write at once it is at most that number. The
+    /// forcing of a save point is not counted.
     pub log_forced_to_disk: u64,
 }
 
@@ -236,13 +256,42 @@ struct OpenBucket {
 /// **Reads while another thread writes.** Any number of threads may call
 /// `get`, `scan` and `counts` while others call `put` and `delete`.
 ///
-/// **Writes are applied one at a time.** A put or a delete is applied as a
-/// whole, with its record in the log, before the next one starts. When
-/// several threads write, they take turns: each write gets its own sequence
-/// number, and the order is the same in the log and in memory. Nothing
-/// more is promised about several writers yet: a thread that writes waits
-/// for the whole write of the thread before it, and for a save point that
-/// write makes.
+/// **Any number of threads may write.** Any number of threads may call
+/// `put` and `delete` at the same time. The store lines the writes up and
+/// applies them one at a time, never two in parallel. Each write gets its
+/// own sequence number, and the order of the sequence numbers is the order
+/// of the records in the log, the order in which the writes are applied in
+/// memory, and the order after the store was opened again.
+///
+/// **The order of the writes.** The writes of one thread keep their order:
+/// a write that a thread makes after another of its writes has returned
+/// comes after it. Between threads the order is the one in which the store
+/// took the writes, and nothing else is promised about it. When two threads
+/// put the same key at the same time, either put can be the later one. The
+/// later one is what `get` returns from then on, also after the store was
+/// opened again.
+///
+/// **Writes that wait together go into the log together.** While one write
+/// is being added to the log, the writes of the other threads wait in line.
+/// When the log is free again, the records of all that wait are added to
+/// it with one write to the file, and with [`Options::sync_writes`] the
+/// log is forced to disk once for all of them. That is what keeps the store
+/// fast with many writers, above all with that option: the threads share
+/// the forcings. [`Counts::log_written_to`] and
+/// [`Counts::log_forced_to_disk`] count these writes and forcings. There is
+/// one limit: a group never holds more writes for one open bucket than the
+/// bucket has room for, so that a full bucket is always written to disk
+/// before the log takes another record for it. The writes behind that
+/// point are the next group.
+///
+/// **A write returns when it is done itself.** A put or a delete returns
+/// only when its own record is in the log, forced to disk with
+/// [`Options::sync_writes`], and applied to the store, exactly as with one
+/// thread. A write that failed returns its error to its own caller. When
+/// the write of a group to the log fails, each write of the group is added
+/// again alone, so a write only fails when its own record cannot be
+/// written. When the forcing of a group fails, no write of the group is
+/// confirmed, and each of them returns the error.
 ///
 /// **A read sees one moment.** A `get` or a `scan` returns what the store
 /// held at one moment between the start of the call and its return. It
@@ -281,8 +330,9 @@ struct OpenBucket {
 ///
 /// If a thread panics inside a put or a delete, the write may be half
 /// applied. Every later put, delete, `stats` and `close` on the store then
-/// panics too, and so does a read when the panic came while the memory was
-/// being changed. Drop the store and open it again to go on.
+/// panics too, and so does a put or a delete that waited in line at that
+/// moment, and a read when the panic came while the memory was being
+/// changed. Drop the store and open it again to go on.
 #[derive(Debug)]
 pub struct Store {
     folder: PathBuf,
@@ -293,15 +343,25 @@ pub struct Store {
     max_log_bytes: u64,
     /// Whether a put or a delete forces the log to disk before it returns.
     sync_writes: bool,
-    /// What only a write uses, the log first of all. A put, a delete and a
-    /// save point hold this lock from start to end, so writes take turns.
-    /// It is taken before the lock on `state`, never after it.
+    /// The puts and deletes that wait to be written, in the order the
+    /// store took them, and the results of the ones that are done. This
+    /// lock is held only for moments, never across a write to a file, and
+    /// never while another lock of the store is taken.
+    line: Mutex<Line>,
+    /// Wakes the threads that wait in the line when a group is done.
+    line_moved: Condvar,
+    /// What only a write uses, the log first of all. The thread that writes
+    /// a group of the line holds this lock from start to end, and so does a
+    /// save point, so one write is applied at a time. It is taken before
+    /// the lock on `state`, never after it.
     writer: Mutex<Writer>,
     /// What a read copies from. A read holds this lock only while it
     /// copies, and a write only while it changes the memory: neither holds
     /// it across a write to a file, and a read does not hold it while it
     /// reads one.
     state: RwLock<State>,
+    /// The times the log was written to for a put or a delete.
+    log_written_to: AtomicU64,
     /// The times the log was forced to disk for a put or a delete.
     log_forced_to_disk: AtomicU64,
     /// The bucket files `get` has read since the store was opened.
@@ -311,6 +371,48 @@ pub struct Store {
     /// The lock this store holds on its folder. It is released when the
     /// store is dropped. It is the last field, so it is dropped last.
     _lock: FolderLock,
+}
+
+/// The line of a store: the puts and deletes of all threads, from the
+/// moment a thread calls until it has its result. It is behind the store's
+/// lock of the line.
+#[derive(Debug, Default)]
+struct Line {
+    /// The writes that no thread has taken yet, in the order the store took
+    /// them, each with its ticket. The sequence number of a record is 0
+    /// here: it gets its number when it is written.
+    waiting: Vec<(u64, LogRecord)>,
+    /// The results of the writes that another thread wrote, by ticket, until
+    /// the threads that wait for them take them.
+    done: BTreeMap<u64, Result<(), Error>>,
+    /// The ticket the next write gets. It only tells the writes in the line
+    /// apart.
+    next_ticket: u64,
+    /// Whether a thread is writing a group now. The others wait.
+    writing: bool,
+    /// Whether a thread panicked while it wrote a group. The writes of the
+    /// group may be half applied, and no write is taken any more.
+    panicked: bool,
+}
+
+/// Held by the thread that writes a group, while it writes it. When the
+/// write of the group panics, this is dropped and tells the line, so that
+/// the threads that wait there panic too and do not wait for ever. When the
+/// group is written, the thread forgets this instead of dropping it: a
+/// thread may write while it is already unwinding from a panic of its own,
+/// so `thread::panicking` does not tell whether the write panicked.
+struct WritingGroup<'a>(&'a Store);
+
+impl Drop for WritingGroup<'_> {
+    fn drop(&mut self) {
+        let mut line = match self.0.line.lock() {
+            Ok(line) => line,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        line.panicked = true;
+        drop(line);
+        self.0.line_moved.notify_all();
+    }
 }
 
 /// The part of a store that only a write uses. It is behind the store's
@@ -334,6 +436,17 @@ struct Writer {
     /// Makes the next forcing of the log for a write fail.
     #[cfg(test)]
     fail_next_log_sync: bool,
+    /// Makes every write to the log fail that holds a record of this key.
+    #[cfg(test)]
+    fail_log_writes_with_key: Option<u64>,
+    /// Makes every forcing of the log fail that follows a write to the log
+    /// with a record of this key.
+    #[cfg(test)]
+    fail_log_syncs_with_key: Option<u64>,
+    /// Holds the next write to the log in the middle: the write tells the
+    /// test that it is there, and goes on when the test says so.
+    #[cfg(test)]
+    hold_next_log_write: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
 }
 
 /// The part of a store that reads copy from. It is behind the store's
@@ -550,6 +663,12 @@ impl Store {
             fail_next_log_write: false,
             #[cfg(test)]
             fail_next_log_sync: false,
+            #[cfg(test)]
+            fail_log_writes_with_key: None,
+            #[cfg(test)]
+            fail_log_syncs_with_key: None,
+            #[cfg(test)]
+            hold_next_log_write: None,
         };
         let state = State {
             open: list
@@ -572,22 +691,18 @@ impl Store {
             max_open_buckets: options.max_open_buckets,
             max_log_bytes: options.max_log_bytes,
             sync_writes: options.sync_writes,
+            line: Mutex::new(Line::default()),
+            line_moved: Condvar::new(),
             writer: Mutex::new(writer),
             state: RwLock::new(state),
+            log_written_to: AtomicU64::new(0),
             log_forced_to_disk: AtomicU64::new(0),
             files_read_by_get: AtomicU64::new(0),
             files_read_by_scan: AtomicU64::new(0),
             _lock: lock,
         };
         for record in logged.unwrap_or_default() {
-            let (key, sequence, value) = match &record {
-                LogRecord::Put {
-                    key,
-                    sequence,
-                    value,
-                } => (*key, *sequence, Some(value.as_slice())),
-                LogRecord::Delete { key, sequence } => (*key, *sequence, None),
-            };
+            let (key, sequence, value) = parts(&record);
             // A record below the list's next sequence number is in a bucket
             // file the list names: the store stopped between writing the
             // list and starting the log again.
@@ -642,6 +757,14 @@ impl Store {
     /// [`Options::max_open_buckets`]. When the log has grown past
     /// [`Options::max_log_bytes`], the store then makes a save point.
     ///
+    /// Any number of threads may call this at once. The puts and deletes
+    /// that wait while another one is added to the log share one write to
+    /// the log file and one forcing: see the section on threads at
+    /// [`Store`]. A put still returns only when its own record is in the
+    /// log, forced to disk with the option, and in the store. The save
+    /// point is then made once for the group, and its error, when it
+    /// fails, goes to the last write of the group.
+    ///
     /// An old value is not removed. It stays where it is, in an open bucket
     /// or in its bucket file on disk, until buckets are merged in a later
     /// milestone. It is never returned.
@@ -668,64 +791,207 @@ impl Store {
         self.add(key, None)
     }
 
-    /// Adds an entry for `key` with the next sequence number: a put with
-    /// `Some` value, or a delete with `None`. The record goes into the log
-    /// first, and then the entry into the store, as [`Store::apply`] does
-    /// it. With [`Options::sync_writes`] the log is forced to disk before
-    /// this returns. Makes a save point when the log has grown past its
-    /// limit.
+    /// Adds an entry for `key`: a put with `Some` value, or a delete with
+    /// `None`. The write gets into the line and returns when it is done:
+    /// its record is in the log, forced to disk with
+    /// [`Options::sync_writes`], and its entry is in the store, or it has
+    /// failed.
     ///
-    /// It holds the writer lock from start to end, so one write is applied
-    /// at a time.
+    /// While another thread writes a group, this one waits, and that thread
+    /// or a later one may do this write with its group. Otherwise this
+    /// thread takes every write that waits in the line, its own among them,
+    /// writes them as [`Store::write_group`] does it, and hands the other
+    /// threads their results.
     fn add(&self, key: u64, value: Option<&[u8]>) -> Result<(), Error> {
-        let mut writer = self.writer();
-        if writer.log_not_forced {
-            return Err(Error::LogNotForced);
+        // The sequence number is given when the record is written.
+        let record = match value {
+            Some(value) => LogRecord::Put {
+                key,
+                sequence: 0,
+                value: value.to_vec(),
+            },
+            None => LogRecord::Delete { key, sequence: 0 },
+        };
+        let mut line = self.line();
+        let ticket = line.next_ticket;
+        line.next_ticket += 1;
+        line.waiting.push((ticket, record));
+        while line.writing {
+            line = self.line_moved.wait(line).expect(LOCK_POISONED);
+            assert!(!line.panicked, "{LOCK_POISONED}");
+            if let Some(result) = line.done.remove(&ticket) {
+                return result;
+            }
         }
-        // Only after an earlier write of the full bucket failed. It is done
-        // before the record is logged, so that an error here leaves the
-        // store unchanged.
-        let (at, is_full, sequence) = {
+        // No thread writes, so no thread has taken this write: it is in the
+        // group this thread takes now.
+        line.writing = true;
+        let (tickets, mut records): (Vec<u64>, Vec<LogRecord>) =
+            mem::take(&mut line.waiting).into_iter().unzip();
+        drop(line);
+
+        let writing = WritingGroup(self);
+        let results = self.write_group(&mut records);
+        // The group is written, so nothing is to tell the line.
+        mem::forget(writing);
+
+        let mut line = self.line();
+        line.writing = false;
+        let mut own = Ok(());
+        for (other, result) in tickets.into_iter().zip(results) {
+            if other == ticket {
+                own = result;
+            } else {
+                line.done.insert(other, result);
+            }
+        }
+        drop(line);
+        self.line_moved.notify_all();
+        own
+    }
+
+    /// Writes a group of puts and deletes, in the order of `records`, and
+    /// returns the result of each: the records get the next sequence
+    /// numbers and go into the log with one write to the file, the log is
+    /// forced to disk once with [`Options::sync_writes`], and the entries
+    /// go into the store one after the other.
+    ///
+    /// The group is written in more than one part in two cases. A part
+    /// never holds more records for one open bucket than the bucket has
+    /// room for: a full bucket is written to disk before the log takes
+    /// another record for it, so that an error there leaves the store
+    /// unchanged. And when the write of a part to the log fails, each of
+    /// its records is added again alone, so that a write only fails when
+    /// its own record cannot be written.
+    ///
+    /// It holds the writer lock from start to end, so one group is written
+    /// at a time.
+    fn write_group(&self, records: &mut [LogRecord]) -> Vec<Result<(), Error>> {
+        let mut writer = self.writer();
+        let mut results = Vec::with_capacity(records.len());
+        // The records before this one go into the log alone.
+        let mut alone_before = 0;
+        while results.len() < records.len() {
+            let rest = &mut records[results.len()..];
+            if writer.log_not_forced {
+                results.push(Err(Error::LogNotForced));
+                continue;
+            }
+            // Only after an earlier write of the full bucket failed. It is
+            // done before the record is logged, so that an error here
+            // leaves the store unchanged.
+            if let Err(error) = self.flush_if_full(parts(&rest[0]).0) {
+                results.push(Err(error));
+                continue;
+            }
+            let alone = results.len() < alone_before;
+            let part = if alone { 1 } else { self.fitting(rest) };
+            let part = &mut rest[..part];
+            match self.log(&mut writer, part) {
+                Ok(()) => results.extend(self.apply_logged(&mut writer, part)),
+                Err(error) if part.len() == 1 => results.push(Err(error)),
+                Err(_) => alone_before = results.len() + part.len(),
+            }
+        }
+        results
+    }
+
+    /// Writes the open bucket that owns `key` to disk when it is full.
+    fn flush_if_full(&self, key: u64) -> Result<(), Error> {
+        let (at, is_full) = {
             let state = self.state();
             let at = owner(&state.open, key);
-            let is_full = state.open[at].bucket.is_full();
-            (at, is_full, state.last_sequence + 1)
+            (at, state.open[at].bucket.is_full())
         };
         if is_full {
             self.flush_full(at)?;
         }
-        let record = match value {
-            Some(value) => LogRecord::Put {
-                key,
-                sequence,
-                value: value.to_vec(),
-            },
-            None => LogRecord::Delete { key, sequence },
-        };
-        append_to_log(&mut writer, &record)?;
-        // The record is in the log from here, so the entry goes into the
-        // store too, whether the log could be forced to disk or not: the
-        // store in memory and the log must say the same.
-        let forced = self.force_log_for_write(&mut writer);
-        writer.log_not_forced = forced.is_err();
-        self.apply(key, sequence, value)?;
-        forced?;
-        if writer.log.file_len() > self.max_log_bytes {
-            self.save_point(&mut writer)?;
+        Ok(())
+    }
+
+    /// How many of the first of `records` can be logged together: all of
+    /// them, or the ones before the first that finds no room in its open
+    /// bucket when the ones before it are in.
+    fn fitting(&self, records: &[LogRecord]) -> usize {
+        let state = self.state();
+        let mut room = BTreeMap::new();
+        for (before, record) in records.iter().enumerate() {
+            let at = owner(&state.open, parts(record).0);
+            let room = room
+                .entry(at)
+                .or_insert_with(|| self.bucket_capacity - state.open[at].bucket.len());
+            if *room == 0 {
+                return before;
+            }
+            *room -= 1;
+        }
+        records.len()
+    }
+
+    /// Gives `records` the next sequence numbers and adds them to the log
+    /// with one write to the file. When that fails, nothing is in the log
+    /// and the store is unchanged.
+    fn log(&self, writer: &mut Writer, records: &mut [LogRecord]) -> Result<(), Error> {
+        let next = self.state().last_sequence + 1;
+        for (record, number) in records.iter_mut().zip(next..) {
+            match record {
+                LogRecord::Put { sequence, .. } | LogRecord::Delete { sequence, .. } => {
+                    *sequence = number;
+                }
+            }
+        }
+        append_to_log(writer, records)?;
+        self.log_written_to.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        if holds_key(records, writer.fail_log_syncs_with_key) {
+            writer.fail_next_log_sync = true;
         }
         Ok(())
     }
 
-    /// Forces the log to disk for a put or a delete, and counts it, when
-    /// the store was opened with [`Options::sync_writes`]. Does nothing
-    /// without it.
-    fn force_log_for_write(&self, writer: &mut Writer) -> Result<(), Error> {
+    /// Finishes the writes whose `records` were just added to the log, and
+    /// returns the result of each: forces the log to disk once with
+    /// [`Options::sync_writes`], puts the entries into the store in order,
+    /// and makes a save point when the log has grown past its limit.
+    fn apply_logged(&self, writer: &mut Writer, records: &[LogRecord]) -> Vec<Result<(), Error>> {
+        // The records are in the log, so the entries go into the store
+        // too, whether the log could be forced to disk or not: the store in
+        // memory and the log must say the same.
+        let forced = self.force_log_for_write(writer);
+        writer.log_not_forced = forced.is_err();
+        let mut results: Vec<Result<(), Error>> = records
+            .iter()
+            .map(|record| {
+                let (key, sequence, value) = parts(record);
+                self.apply(key, sequence, value)?;
+                match &forced {
+                    Ok(()) => Ok(()),
+                    // Every write of the group gets the error: none of
+                    // them was forced to disk.
+                    Err(error) => Err(io::Error::new(error.kind(), error.to_string()).into()),
+                }
+            })
+            .collect();
+        if let Some(last @ Ok(())) = results.last_mut() {
+            if writer.log.file_len() > self.max_log_bytes {
+                *last = self.save_point(writer);
+            }
+        }
+        results
+    }
+
+    /// Forces the log to disk once for the puts and deletes that were just
+    /// added to it, and counts it, when the store was opened with
+    /// [`Options::sync_writes`]. Does nothing without it.
+    fn force_log_for_write(&self, writer: &mut Writer) -> io::Result<()> {
         if !self.sync_writes {
             return Ok(());
         }
         #[cfg(test)]
         if mem::take(&mut writer.fail_next_log_sync) {
-            return Err(io::Error::other("the test made the forcing of the log fail").into());
+            return Err(io::Error::other(
+                "the test made the forcing of the log fail",
+            ));
         }
         writer.log.sync()?;
         self.log_forced_to_disk.fetch_add(1, Ordering::Relaxed);
@@ -735,7 +1001,7 @@ impl Store {
     /// Puts an entry for `key` with this sequence number into the open
     /// bucket that owns the key: a put with `Some` value, or a delete with
     /// `None`. Writes the bucket to disk when that fills it. Nothing is
-    /// added to the log: the record is there already, from [`Store::add`]
+    /// added to the log: the record is there already, from [`Store::log`]
     /// or from before the store was opened.
     ///
     /// Only for the thread that holds the writer lock, or for `open`,
@@ -933,7 +1199,7 @@ impl Store {
     /// Returns the counts of this store since it was opened: the bucket
     /// files read by [`Store::get`] and by [`Store::scan`], the bucket files
     /// on disk, the records of the log that [`Store::open`] applied, and the
-    /// times the log was forced to disk for a write.
+    /// times the log was written to and forced to disk for a write.
     ///
     /// It does not wait for a write. While other threads read and write,
     /// each count is right for a moment during the call, but the counts are
@@ -948,6 +1214,7 @@ impl Store {
             files_read_by_scan: self.files_read_by_scan.load(Ordering::Relaxed),
             bucket_files,
             log_records_applied,
+            log_written_to: self.log_written_to.load(Ordering::Relaxed),
             log_forced_to_disk: self.log_forced_to_disk.load(Ordering::Relaxed),
         }
     }
@@ -982,6 +1249,13 @@ impl Store {
             log_bytes: writer.log.file_len(),
             next_sequence: state.last_sequence + 1,
         })
+    }
+
+    /// Takes the lock of the line.
+    fn line(&self) -> MutexGuard<'_, Line> {
+        let line = self.line.lock().expect(LOCK_POISONED);
+        assert!(!line.panicked, "{LOCK_POISONED}");
+        line
     }
 
     /// Takes the writer lock. A thread that panicked while it held the
@@ -1078,14 +1352,41 @@ fn owner(open: &[OpenBucket], key: u64) -> usize {
     open.partition_point(|open| open.range.low() <= key) - 1
 }
 
-/// Adds one record to the log, with one write to the file.
-fn append_to_log(writer: &mut Writer, record: &LogRecord) -> Result<(), Error> {
+/// Adds `records` to the log, with one write to the file.
+fn append_to_log(writer: &mut Writer, records: &[LogRecord]) -> Result<(), Error> {
     #[cfg(test)]
-    if mem::take(&mut writer.fail_next_log_write) {
-        return Err(io::Error::other("the test made the write to the log fail").into());
+    {
+        if mem::take(&mut writer.fail_next_log_write)
+            || holds_key(records, writer.fail_log_writes_with_key)
+        {
+            return Err(io::Error::other("the test made the write to the log fail").into());
+        }
+        if let Some((there, go_on)) = writer.hold_next_log_write.take() {
+            there.send(()).expect("the test waits for the write");
+            go_on.recv().expect("the test lets the write go on");
+        }
     }
-    writer.log.append(std::slice::from_ref(record))?;
+    writer.log.append(records)?;
     Ok(())
+}
+
+/// Whether one of `records` is for `key`.
+#[cfg(test)]
+fn holds_key(records: &[LogRecord], key: Option<u64>) -> bool {
+    records.iter().any(|record| Some(parts(record).0) == key)
+}
+
+/// The key and the sequence number of a record of the log, and the value
+/// of a put or `None` for a delete.
+fn parts(record: &LogRecord) -> (u64, u64, Option<&[u8]>) {
+    match record {
+        LogRecord::Put {
+            key,
+            sequence,
+            value,
+        } => (*key, *sequence, Some(value.as_slice())),
+        LogRecord::Delete { key, sequence } => (*key, *sequence, None),
+    }
 }
 
 /// The range of an open bucket that owns every key.
@@ -1278,6 +1579,7 @@ fn collect_newest(newest: &mut Newest, bucket: &Bucket, range: &Interval) {
 mod tests {
     use super::*;
     use crate::store_list;
+    use std::thread;
 
     fn open(folder: &tempfile::TempDir) -> Store {
         Store::open(folder.path()).expect("open the store")
@@ -4106,5 +4408,291 @@ mod tests {
         assert!(store.counts().bucket_files >= WRITES / 2);
         assert!(store.state().open.len() > 1);
         assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
+    }
+
+    /// Starts a put of the key 0 and holds it in the middle of its write to
+    /// the log. Then starts a put of each of `keys` in a thread of its own,
+    /// each when the one before is in the line, so they wait there in this
+    /// order. Returns what lets the held put go on, and the threads, the
+    /// one of the held put first.
+    ///
+    /// Nothing here depends on timing: the held put waits for the test,
+    /// and the test waits until it sees each write in the line.
+    fn held_put_and_line<'scope>(
+        scope: &'scope thread::Scope<'scope, '_>,
+        store: &'scope Store,
+        keys: &[u64],
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        Vec<thread::ScopedJoinHandle<'scope, Result<(), Error>>>,
+    ) {
+        let (there, is_there) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel();
+        store.writer().hold_next_log_write = Some((there, may_go_on));
+        let mut threads = vec![scope.spawn(move || store.put(0, b"held"))];
+        is_there.recv().expect("the put reaches its log write");
+        for (before, &key) in keys.iter().enumerate() {
+            threads.push(scope.spawn(move || store.put(key, &key.to_le_bytes())));
+            while store.line().waiting.len() <= before {
+                thread::yield_now();
+            }
+        }
+        (go_on, threads)
+    }
+
+    /// Holds a put of the key 0 in its log write, lines puts of `keys` up
+    /// behind it, lets go, and returns the results of the puts of `keys`.
+    /// The held put must work.
+    fn results_of_a_held_put_and_line(store: &Store, keys: &[u64]) -> Vec<Result<(), Error>> {
+        thread::scope(|scope| {
+            let (go_on, threads) = held_put_and_line(scope, store, keys);
+            go_on.send(()).expect("the held put waits");
+            let mut results = threads
+                .into_iter()
+                .map(|thread| thread.join().expect("no put panics"));
+            results.next().expect("the held put").expect("the held put");
+            results.collect()
+        })
+    }
+
+    /// The record of a put that `held_put_and_line` lined up.
+    fn lined_up(key: u64, sequence: u64) -> LogRecord {
+        put_record(key, sequence, &key.to_le_bytes())
+    }
+
+    #[test]
+    fn writes_that_wait_while_another_is_added_to_the_log_go_into_the_log_as_one_write() {
+        for sync_writes in [false, true] {
+            let folder = folder();
+            let options = Options {
+                sync_writes,
+                ..Options::default()
+            };
+            let store = Store::open_with(folder.path(), options).expect("open the store");
+            thread::scope(|scope| {
+                let (go_on, threads) = held_put_and_line(scope, &store, &[1, 2, 3, 4, 5]);
+                // The first put is in the middle of its log write, and the
+                // five others wait in line: nothing is written yet.
+                assert_eq!(store.line().waiting.len(), 5);
+                assert_eq!(store.counts().log_written_to, 0);
+                assert_eq!(store.counts().log_forced_to_disk, 0);
+                assert_eq!(logged(&folder), []);
+                // Readers are not held up by the writers in line.
+                assert_eq!(store.get(0).expect("get"), None);
+                assert_eq!(store.scan(range(0, u64::MAX)).expect("scan"), []);
+                go_on.send(()).expect("the held put waits");
+                for thread in threads {
+                    thread.join().expect("no put panics").expect("put");
+                }
+            });
+            // One write to the log for the put that was held, and one for
+            // the five that waited: and as many forcings with the option.
+            let counts = store.counts();
+            assert_eq!(counts.log_written_to, 2, "sync_writes: {sync_writes}");
+            let forced = if sync_writes { 2 } else { 0 };
+            assert_eq!(counts.log_forced_to_disk, forced);
+            // The sequence numbers follow the order in the line.
+            let records = [
+                put_record(0, 1, b"held"),
+                lined_up(1, 2),
+                lined_up(2, 3),
+                lined_up(3, 4),
+                lined_up(4, 5),
+                lined_up(5, 6),
+            ];
+            assert_eq!(logged(&folder), records);
+            assert_eq!(store.state().last_sequence, 6);
+            let sequences: Vec<u64> = store.state().open[0]
+                .bucket
+                .entries()
+                .iter()
+                .map(|entry| entry.sequence())
+                .collect();
+            assert_eq!(sequences, [1, 2, 3, 4, 5, 6]);
+            assert!(store.line().waiting.is_empty());
+            assert!(store.line().done.is_empty());
+            let held = store.scan(range(0, u64::MAX)).expect("scan");
+            assert_eq!(held.len(), 6);
+            drop(store);
+            let store = Store::open_with(folder.path(), options).expect("open again");
+            assert_eq!(store.counts().log_records_applied, 6);
+            assert_eq!(store.scan(range(0, u64::MAX)).expect("scan"), held);
+        }
+    }
+
+    #[test]
+    fn with_one_thread_every_write_is_one_write_to_the_log() {
+        for sync_writes in [false, true] {
+            let folder = folder();
+            let options = Options {
+                bucket_capacity: 3,
+                max_log_bytes: 200,
+                sync_writes,
+                ..Options::default()
+            };
+            let store = Store::open_with(folder.path(), options).expect("open the store");
+            assert_eq!(store.counts().log_written_to, 0);
+            for key in 0..20u64 {
+                store.put(key, b"value").expect("put");
+                store.delete(key / 2).expect("delete");
+                assert_eq!(store.counts().log_written_to, 2 * (key + 1));
+            }
+            let forced = if sync_writes { 40 } else { 0 };
+            assert_eq!(store.counts().log_forced_to_disk, forced);
+            // A write that cannot be logged is not counted.
+            store.writer().fail_next_log_write = true;
+            assert!(matches!(store.put(1, b"one"), Err(Error::Io(_))));
+            assert_eq!(store.counts().log_written_to, 40);
+            drop(store);
+            // The count starts again when the store is opened.
+            let store = Store::open_with(folder.path(), options).expect("open again");
+            assert_eq!(store.counts().log_written_to, 0);
+        }
+    }
+
+    #[test]
+    fn a_group_holds_no_more_writes_for_a_bucket_than_the_bucket_has_room_for() {
+        let folder = folder();
+        let store = open_with_buckets(&folder, 2, 1);
+        let results = results_of_a_held_put_and_line(&store, &[1, 2, 3, 4]);
+        assert!(results.iter().all(|result| result.is_ok()), "{results:?}");
+        // The held put left room for one entry, so the put of the key 1
+        // goes into the log alone and fills the bucket, which is written.
+        // The puts of the keys 2 and 3 fill the next bucket, and the put of
+        // the key 4 follows them.
+        assert_eq!(store.counts().log_written_to, 4);
+        assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
+        assert_eq!(entries_of(&folder, "bucket-000001"), [(0, 1), (1, 2)]);
+        assert_eq!(entries_of(&folder, "bucket-000002"), [(2, 3), (3, 4)]);
+        assert_eq!(logged(&folder).len(), 5);
+        assert_eq!(logged(&folder)[4], lined_up(4, 5));
+        assert_eq!(store.scan(range(0, u64::MAX)).expect("scan").len(), 5);
+    }
+
+    #[test]
+    fn a_write_of_a_group_that_cannot_be_logged_returns_its_error_to_its_own_caller() {
+        let folder = folder();
+        let store = open(&folder);
+        store.writer().fail_log_writes_with_key = Some(3);
+        let results = results_of_a_held_put_and_line(&store, &[1, 2, 3, 4]);
+        // Only the put of the key 3 failed. The others are in the log and
+        // in the store, in their order, and no sequence number is missing.
+        assert!(matches!(
+            results[..],
+            [Ok(()), Ok(()), Err(Error::Io(_)), Ok(())]
+        ));
+        assert_eq!(
+            logged(&folder),
+            [
+                put_record(0, 1, b"held"),
+                lined_up(1, 2),
+                lined_up(2, 3),
+                lined_up(4, 4),
+            ]
+        );
+        assert_eq!(store.state().last_sequence, 4);
+        assert_eq!(store.get(3).expect("get"), None);
+        assert_eq!(
+            store.get(4).expect("get"),
+            Some(4u64.to_le_bytes().to_vec())
+        );
+        // The write of the four together failed, and then three of them
+        // were written alone.
+        assert_eq!(store.counts().log_written_to, 4);
+    }
+
+    #[test]
+    fn when_the_forcing_of_a_group_fails_every_write_of_the_group_returns_the_error() {
+        let folder = folder();
+        let store = open_with_sync_writes(&folder, 1000);
+        store.writer().fail_log_syncs_with_key = Some(2);
+        let results = results_of_a_held_put_and_line(&store, &[1, 2, 3]);
+        assert!(matches!(
+            results[..],
+            [Err(Error::Io(_)), Err(Error::Io(_)), Err(Error::Io(_))]
+        ));
+        // Only the forcing for the held put is counted. The records are in
+        // the log, so the entries are in the store.
+        assert_eq!(store.counts().log_forced_to_disk, 1);
+        assert_eq!(store.counts().log_written_to, 2);
+        assert_eq!(logged(&folder).len(), 4);
+        assert_eq!(store.scan(range(0, u64::MAX)).expect("scan").len(), 4);
+        // No write is taken after that, alone or in a group.
+        store.writer().fail_log_syncs_with_key = None;
+        assert!(matches!(store.put(9, b"nine"), Err(Error::LogNotForced)));
+        assert_eq!(logged(&folder).len(), 4);
+    }
+
+    #[test]
+    fn after_a_forcing_that_failed_a_group_is_refused_write_by_write() {
+        let folder = folder();
+        let store = open_with_sync_writes(&folder, 1000);
+        // The forcing for the held put fails, and the puts in line behind
+        // it are refused.
+        store.writer().fail_log_syncs_with_key = Some(0);
+        thread::scope(|scope| {
+            let (go_on, threads) = held_put_and_line(scope, &store, &[1, 2]);
+            go_on.send(()).expect("the held put waits");
+            let results: Vec<Result<(), Error>> = threads
+                .into_iter()
+                .map(|thread| thread.join().expect("no put panics"))
+                .collect();
+            assert!(matches!(
+                results[..],
+                [
+                    Err(Error::Io(_)),
+                    Err(Error::LogNotForced),
+                    Err(Error::LogNotForced)
+                ]
+            ));
+        });
+        assert_eq!(logged(&folder), [put_record(0, 1, b"held")]);
+        assert_eq!(store.state().last_sequence, 1);
+    }
+
+    #[test]
+    fn when_the_thread_that_writes_a_group_panics_the_writes_in_line_panic_too() {
+        let folder = folder();
+        let store = open(&folder);
+        thread::scope(|scope| {
+            let (go_on, threads) = held_put_and_line(scope, &store, &[1, 2]);
+            // The held put panics: nothing lets it go on any more.
+            drop(go_on);
+            for thread in threads {
+                assert!(thread.join().is_err());
+            }
+            // And so does every later write. None of them waits for ever.
+            assert!(scope.spawn(|| store.put(3, b"three")).join().is_err());
+        });
+    }
+
+    #[test]
+    fn a_put_made_while_its_thread_unwinds_from_another_panic_works() {
+        /// Puts to the store when it is dropped.
+        struct PutsWhenDropped<'a>(&'a Store);
+
+        impl Drop for PutsWhenDropped<'_> {
+            fn drop(&mut self) {
+                self.0.put(1, b"one").expect("put while unwinding");
+                self.0.delete(2).expect("delete while unwinding");
+            }
+        }
+
+        let folder = folder();
+        let store = open(&folder);
+        store.put(2, b"two").expect("put");
+        thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                let _puts = PutsWhenDropped(&store);
+                panic!("a panic that has nothing to do with the store");
+            });
+            assert!(thread.join().is_err());
+        });
+        // The writes worked, and the panic was not one inside a write: the
+        // store goes on.
+        assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
+        assert_eq!(store.get(2).expect("get"), None);
+        store.put(3, b"three").expect("put after the panic");
+        assert_eq!(store.get(3).expect("get"), Some(b"three".to_vec()));
     }
 }
