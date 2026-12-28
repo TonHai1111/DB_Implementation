@@ -1,6 +1,8 @@
 //! The real program `pli-compare`, run as a process: its output, its error
 //! output and its exit code.
 
+use std::fs;
+use std::path::Path;
 use std::process::{Command, Output};
 
 /// Runs the program `pli-compare` with these arguments and waits for its
@@ -14,6 +16,46 @@ fn pli_compare(arguments: &[&str]) -> Output {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).expect("text")
+}
+
+/// The cells of one line of the table, which are two spaces or more apart.
+fn cells(line: &str) -> Vec<&str> {
+    line.split("  ")
+        .map(str::trim)
+        .filter(|cell| !cell.is_empty())
+        .collect()
+}
+
+/// The sizes of all files in `folder`, each file asked for its own size.
+fn sizes_of_files(folder: &Path) -> u64 {
+    fs::read_dir(folder)
+        .expect("read the folder")
+        .map(|entry| entry.expect("an entry").path())
+        .map(|path| {
+            let metadata = fs::metadata(&path).expect("the file");
+            assert!(metadata.is_file(), "{}", path.display());
+            metadata.len()
+        })
+        .sum()
+}
+
+/// The names of what is in `folder`, sorted.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .expect("read the folder")
+        .map(|entry| entry.expect("an entry").file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Whether this system gives the bytes written and the memory of a process:
+/// Linux, when the two files can be read.
+fn the_system_measures() -> bool {
+    cfg!(target_os = "linux")
+        && fs::read_to_string("/proc/self/io").is_ok_and(|text| text.contains("wchar:"))
+        && fs::read_to_string("/proc/self/status").is_ok_and(|text| text.contains("VmHWM:"))
 }
 
 #[test]
@@ -48,7 +90,7 @@ fn a_small_run_with_the_three_stores_prints_their_settings_and_one_row_for_each(
     assert_eq!(run.status.code(), Some(0));
     let output = text(&run.stdout);
     let lines: Vec<&str> = output.lines().collect();
-    assert_eq!(lines.len(), 10, "{output}");
+    assert_eq!(lines.len(), 14, "{output}");
     assert_eq!(
         lines[0],
         "workload: pattern drifting, keys 300, seed 3, value size 32, lookups 40, \
@@ -75,18 +117,173 @@ fn a_small_run_with_the_three_stores_prints_their_settings_and_one_row_for_each(
     ] {
         assert!(lines[5].contains(heading), "{heading}: {output}");
     }
-    // Each row: the name, four timings, and the exact counts: 300 keys, 20
-    // lookups of each kind, and 5 scans of 4 and of 25 entries.
-    for (row, name) in lines[7..].iter().zip(["pli", "memory", "redb"]) {
-        let cells: Vec<&str> = row.split_whitespace().collect();
-        assert_eq!(cells.len(), 10, "{output}");
+    let headings = cells(lines[5]);
+    assert_eq!(
+        headings[5..8],
+        [
+            "bytes on disk",
+            "written per stored byte",
+            "most memory (KiB)"
+        ]
+    );
+    // Each store ran in a process of its own, and there is one row for
+    // each: the name, four timings, what was measured from the system, and
+    // the exact counts: 300 keys, 20 lookups of each kind, and 5 scans of
+    // 4 and of 25 entries.
+    for (row, name) in lines[7..10].iter().zip(["pli", "memory", "redb"]) {
+        let cells = cells(row);
+        assert_eq!(cells.len(), 13, "{output}");
         assert_eq!(cells[0], name);
-        assert_eq!(cells[5..], ["300", "20", "20", "20", "125"]);
+        assert_eq!(cells[8..], ["300", "20", "20", "20", "125"]);
+        // The bytes on disk are the sizes of the files in the folder of
+        // the store, which was kept.
+        let on_disk = sizes_of_files(&base.join(name));
+        assert_eq!(cells[5], on_disk.to_string(), "{name}: {output}");
+        // 300 keys of 8 bytes with values of 32 bytes.
+        let stored = 300 * (8 + 32);
+        if name == "memory" {
+            assert_eq!(on_disk, 0);
+        } else {
+            assert!(on_disk >= stored, "{name}: {on_disk}");
+        }
+        if the_system_measures() {
+            // The process of the plain map wrote nothing while it loaded.
+            // A store on disk wrote every byte it was given at least once.
+            let written: f64 = cells[6].parse().expect("a number");
+            if name == "memory" {
+                assert_eq!(cells[6], "0.00");
+            } else {
+                assert!(written >= 1.0, "{name}: {output}");
+            }
+            let memory: u64 = cells[7].parse().expect("a number");
+            assert!(memory > 0, "{name}: {output}");
+        } else {
+            // Never a made-up number.
+            assert_eq!(cells[6..8], ["not measured", "not measured"], "{output}");
+        }
     }
+    // Under the table: which numbers are timings, which are measured from
+    // the system and which are exact counts.
+    assert_eq!(lines[10], "");
+    assert_eq!(
+        lines[11],
+        "timings, which change from run to run: puts/s, lookups/s, scan 4 (us), scan 25 (us)"
+    );
+    assert_eq!(
+        lines[12],
+        "measured from the system: bytes on disk, written per stored byte, most memory (KiB)"
+    );
+    assert_eq!(
+        lines[13],
+        "exact counts, the same in every run: keys put, lookups found, lookups not found, \
+         scan 4 entries, scan 25 entries"
+    );
+    // Each store has its two folders, and no result file is left.
+    assert_eq!(
+        names_in(&base),
+        [
+            "memory",
+            "memory-check",
+            "pli",
+            "pli-check",
+            "redb",
+            "redb-check"
+        ]
+    );
     // The folder that was named is kept, with the store of this project.
     assert!(base.join("pli").join("store-list").is_file());
     // So is the folder of redb, with its one file.
     assert!(base.join("redb").join("store.redb").is_file());
+}
+
+#[test]
+fn a_store_whose_process_fails_is_reported_as_failed_and_the_others_are_reported() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let base = folder.path().join("run");
+    // The folder of the plain map holds something already. Its process
+    // refuses it and fails; the processes of the other stores do not.
+    fs::create_dir_all(base.join("memory")).expect("a folder");
+    fs::write(base.join("memory").join("left"), "over").expect("write");
+    let run = pli_compare(&[
+        "--stores",
+        "pli,memory,redb",
+        "--keys",
+        "100",
+        "--lookups",
+        "10",
+        "--scans",
+        "2",
+        "--scan-widths",
+        "5",
+        "--bucket-capacity",
+        "16",
+        "--folder",
+        base.to_str().expect("a path that is text"),
+    ]);
+    assert_eq!(run.status.code(), Some(1));
+    let result = "1 store failed: memory";
+    assert_eq!(text(&run.stderr), format!("pli-compare: {result}\n"));
+    let output = text(&run.stdout);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), 16, "{output}");
+    let headings = cells(lines[5]);
+    // The stores before and after the one that failed are in the table
+    // with their numbers.
+    for (row, name) in [(lines[7], "pli"), (lines[9], "redb")] {
+        let cells = cells(row);
+        assert_eq!(cells.len(), headings.len(), "{output}");
+        assert_eq!(cells[0], name);
+        assert_eq!(cells[cells.len() - 4..], ["100", "5", "5", "10"]);
+        assert_eq!(cells[4], sizes_of_files(&base.join(name)).to_string());
+    }
+    // The row of the store that failed says so, with the reason.
+    let failed = cells(lines[8]);
+    assert_eq!(failed.len(), 2, "{output}");
+    assert_eq!(failed[0], "memory");
+    assert!(
+        failed[1].starts_with("failed: its process ended with the exit code 1: the folder "),
+        "{output}"
+    );
+    assert!(
+        failed[1].ends_with("is not empty: every store of a run needs a new folder"),
+        "{output}"
+    );
+    assert_eq!(lines[14], "");
+    assert_eq!(lines[15], format!("result: {result}"));
+    // What was in the folder is still there, and nothing else.
+    assert_eq!(names_in(&base.join("memory")), ["left"]);
+}
+
+#[test]
+fn in_one_process_the_bytes_written_and_the_memory_are_not_measured() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let base = folder.path().join("run");
+    let run = pli_compare(&[
+        "--in-process",
+        "--keys",
+        "100",
+        "--lookups",
+        "10",
+        "--scans",
+        "2",
+        "--scan-widths",
+        "5",
+        "--bucket-capacity",
+        "16",
+        "--folder",
+        base.to_str().expect("a path that is text"),
+    ]);
+    assert_eq!(text(&run.stderr), "");
+    assert_eq!(run.status.code(), Some(0));
+    let output = text(&run.stdout);
+    let lines: Vec<&str> = output.lines().collect();
+    for (row, name) in lines[7..10].iter().zip(["pli", "memory", "redb"]) {
+        let cells = cells(row);
+        assert_eq!(cells.len(), 11, "{output}");
+        assert_eq!(cells[0], name);
+        assert_eq!(cells[4], sizes_of_files(&base.join(name)).to_string());
+        assert_eq!(cells[5..7], ["not measured", "not measured"], "{output}");
+    }
 }
 
 #[test]
@@ -109,6 +306,8 @@ fn help_prints_the_usage_text_with_every_option() {
         "--folder",
         "--bucket-capacity",
         "--open-buckets",
+        "--in-process",
+        "--result-file",
         "--help",
     ] {
         assert!(usage.contains(option), "{option}");

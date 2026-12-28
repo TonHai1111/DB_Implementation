@@ -11,19 +11,29 @@
 //! with the answer of a plain map. A store that differs is not timed: it is
 //! left out, with a message that shows the first difference.
 //! [`FaultyStore`] answers wrongly on purpose, for testing that check.
+//!
+//! By default each store runs in a process of its own: the program starts
+//! itself again once for each store, and that process hands its result
+//! back in a file. Then the bytes written and the memory of the process
+//! are those of the one store. With `--in-process` every store runs in the
+//! one process, and those two are not measured.
 
 mod args;
 mod check;
+mod child;
 mod faulty;
 mod memory;
+mod outcome;
 mod pli;
 mod redb;
 mod rng;
 mod store;
+mod system;
 mod table;
 mod workload;
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,6 +47,8 @@ pub use store::KvStore;
 
 use args::{Command, Config};
 use check::Check;
+use outcome::Outcome;
+use system::Meter;
 use table::Row;
 use workload::Workload;
 
@@ -48,6 +60,12 @@ Runs the same workload against several key-value stores, one after the
 other, each in a new folder of its own: open, put the keys, close, open
 again, the lookups, the scans, close. Prints the settings of every store
 and one table with a row for each store.
+
+Each store runs in a process of its own: the program starts itself again
+once for each store. So the bytes written and the most memory used, which
+Linux counts for a whole process, are those of one store. A store whose
+process fails has a row that says so, with the reason, and the other
+stores are still run.
 
 Before a store is timed it runs a check, in another new folder: puts, puts
 again to some of the keys, lookups and scans, also after a close and an
@@ -83,14 +101,24 @@ Options:
                          its check; they are kept. Without it they are
                          in a temporary folder that is removed after the
                          run.
+  --in-process           run every store in this one process. The bytes
+                         written and the memory are then not measured.
+  --result-file <PATH>   what the program gives the process of one store,
+                         with one store in --stores and a --folder: the
+                         result is written to this file and nothing is
+                         printed
   --help                 print this text
 
 A list is written as a,b,c.
 
+The table says \"not measured\" for the bytes written and for the memory
+with --in-process, on a system other than Linux, and when Linux does not
+let the program read /proc/self/io or /proc/self/status.
+
 Exit codes: 0 done, and every store agreed with the plain map; 1 a store
-was left out because its answers differ, or the run failed; 2 a wrong
-option, a wrong value or an unknown store name. An error is one line on the
-error output.
+was left out because its answers differ, the process of a store failed, or
+the run failed; 2 a wrong option, a wrong value or an unknown store name.
+An error is one line on the error output.
 ";
 
 /// Runs `pli-compare` and returns the exit code of the program.
@@ -108,10 +136,44 @@ error output.
 /// the result is on `error_output` too. It is also 1 when the run itself
 /// failed: a folder that is not empty, an error of a store, an output that
 /// cannot be written; then, as with 2, nothing was written to `output`.
+///
+/// The library can be asked for either way of running the stores:
+///
+/// - With `--in-process` among the arguments every store runs in the
+///   process of the caller. The bytes written and the memory are then not
+///   measured.
+/// - Without it each store runs in a process of its own: the program of
+///   the caller, [`std::env::current_exe`], is started once for each store
+///   with the arguments of this call and `--stores`, `--folder` and
+///   `--result-file` for the one store after them, and its result is read
+///   from that file. That program must hand its command line to this
+///   function, as `pli-compare` does. A store whose process fails or ends
+///   without a result has a row that says it failed, with the reason; the
+///   other stores are still run, and the exit code is 1.
+///
+/// With `--result-file` this is the process of one store: it does the
+/// check and the timed run, writes the result to the file and nothing to
+/// `output`. The exit code is 0 when the file was written, also for a
+/// store that was left out, which the file says.
 pub fn run(arguments: &[String], output: &mut dyn Write, error_output: &mut dyn Write) -> u8 {
     let result = match args::parse(arguments) {
         Ok(Command::Help) => Ok((USAGE.to_string(), None)),
-        Ok(Command::Run(config)) => compare(&config).map_err(|message| (1, message)),
+        Ok(Command::Run(config)) => {
+            // The program of this process, to start again for each store.
+            // Not asked for when it is not needed.
+            let program = || {
+                env::current_exe()
+                    .map_err(|error| format!("the path of this program is not known: {error}"))
+            };
+            let printed = match (&config.result_file, &config.folder) {
+                (Some(result_file), Some(base)) => {
+                    one_store_to_file(&config, base, result_file).map(|()| (String::new(), None))
+                }
+                _ if config.in_process => compare(&config, arguments, None),
+                _ => compare(&config, arguments, Some(&program)),
+            };
+            printed.map_err(|message| (1, message))
+        }
         Err(message) => Err((2, message)),
     };
     let result = result.and_then(|(text, left_out)| {
@@ -140,13 +202,26 @@ pub fn run(arguments: &[String], output: &mut dyn Write, error_output: &mut dyn 
 /// same time, as in the tests, get a folder each.
 static TEMPORARY_FOLDERS: AtomicU64 = AtomicU64::new(0);
 
-/// What a run prints, and what it says about the stores that were left out,
-/// when there is one.
+/// What a run prints, and what it says about the stores that were left out
+/// or that failed, when there is one.
 type Printed = (String, Option<String>);
+
+/// Gives the program that is started for each store, or the reason there is
+/// none.
+type Program<'a> = &'a dyn Fn() -> Result<PathBuf, String>;
 
 /// One run: the check and the workload against every store of `config`.
 /// Returns what the program prints.
-fn compare(config: &Config) -> Result<Printed, String> {
+///
+/// With a `program` each store runs in a process of its own: the program
+/// is started with `arguments`, the command line of this run, and the
+/// options for the one store after them. Without one every store runs in
+/// this process.
+fn compare(
+    config: &Config,
+    arguments: &[String],
+    program: Option<Program>,
+) -> Result<Printed, String> {
     // A folder of our own is removed after the run. A folder that was
     // named is kept.
     let (base, temporary) = match &config.folder {
@@ -157,7 +232,7 @@ fn compare(config: &Config) -> Result<Printed, String> {
             (env::temp_dir().join(name), true)
         }
     };
-    let result = compare_in(config, &base);
+    let result = compare_in(config, &base, arguments, program);
     if temporary {
         // Best effort: the table matters more than a folder that is left.
         let _ = fs::remove_dir_all(&base);
@@ -165,14 +240,80 @@ fn compare(config: &Config) -> Result<Printed, String> {
     result
 }
 
-/// The run of [`compare`], with the folders of each store inside `base`.
-fn compare_in(config: &Config, base: &Path) -> Result<Printed, String> {
-    // A new store for the settings, for the check and for the timed run:
-    // nothing of the check is in the store that is timed.
-    let new_store = |name: &String| {
-        store::store_by_name(name, config).ok_or_else(|| format!("unknown store {name:?}"))
-    };
+/// A new store of this name. There is one for the settings, one for the
+/// check and one for the timed run: nothing of the check is in the store
+/// that is timed.
+fn new_store(name: &str, config: &Config) -> Result<Box<dyn KvStore>, String> {
+    store::store_by_name(name, config).ok_or_else(|| format!("unknown store {name:?}"))
+}
 
+/// The check and then the timed run of the store `name`, in this process,
+/// in two new folders inside `base`. A store that differs from the plain
+/// map in the check is not timed.
+fn one_store(config: &Config, base: &Path, name: &str, meter: Meter) -> Result<Outcome, String> {
+    let check = Check::new(config.seed, config.check_keys);
+    let folder = new_folder(base, &format!("{name}{CHECK_FOLDER_SUFFIX}"))?;
+    if let Some(difference) = check.run(new_store(name, config)?.as_mut(), &folder)? {
+        return Ok(Outcome::LeftOut {
+            store: name.to_string(),
+            message: difference.message(),
+        });
+    }
+    let folder = new_folder(base, name)?;
+    let workload = Workload::new(config);
+    let measured = workload.run(new_store(name, config)?.as_mut(), &folder, meter)?;
+    Ok(Outcome::Measured(measured))
+}
+
+/// The process of one store: [`one_store`] for the one store of `config`,
+/// with the bytes written and the memory of this process measured, and the
+/// result written to `result_file`.
+fn one_store_to_file(config: &Config, base: &Path, result_file: &Path) -> Result<(), String> {
+    let outcome = one_store(config, base, &config.stores[0], Meter::SYSTEM)?;
+    fs::write(result_file, outcome::write(&outcome)).map_err(|error| {
+        format!(
+            "the result file {} cannot be written: {error}",
+            result_file.display()
+        )
+    })
+}
+
+/// The store `name` in a process of its own: `program` is started with
+/// the command line of this run and, after it, the one store, the folder
+/// and the file for the result, which is inside `base` and is removed when
+/// it was read. An error is the reason the store has no result.
+fn one_store_in_a_process(
+    program: Program,
+    arguments: &[String],
+    base: &Path,
+    name: &str,
+) -> Result<Outcome, String> {
+    let result_file = base.join(format!("{name}{RESULT_FILE_SUFFIX}"));
+    // The options of the one store come last: an option that is there
+    // twice has the value that comes last.
+    let mut of_child: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+    of_child.extend(["--stores".into(), name.into()]);
+    of_child.extend(["--folder".into(), base.into()]);
+    of_child.extend(["--result-file".into(), result_file.clone().into()]);
+    match child::run(&program()?, &of_child, &result_file)? {
+        Outcome::Measured(measured) if measured.store != name => Err(format!(
+            "its result is the one of the store {:?}",
+            measured.store
+        )),
+        Outcome::LeftOut { store, .. } if store != name => {
+            Err(format!("its result is the one of the store {store:?}"))
+        }
+        outcome => Ok(outcome),
+    }
+}
+
+/// The run of [`compare`], with the folders of each store inside `base`.
+fn compare_in(
+    config: &Config,
+    base: &Path,
+    arguments: &[String],
+    program: Option<Program>,
+) -> Result<Printed, String> {
     let widths: Vec<String> = config.scan_widths.iter().map(usize::to_string).collect();
     let mut text = format!(
         "workload: pattern {}, keys {}, seed {}, value size {}, lookups {}, \
@@ -186,7 +327,7 @@ fn compare_in(config: &Config, base: &Path) -> Result<Printed, String> {
         widths.join(",")
     );
     for name in &config.stores {
-        let store = new_store(name)?;
+        let store = new_store(name, config)?;
         text.push_str(&format!(
             "settings of {}: {}\n",
             store.name(),
@@ -195,47 +336,79 @@ fn compare_in(config: &Config, base: &Path) -> Result<Printed, String> {
     }
     text.push('\n');
 
-    let check = Check::new(config.seed, config.check_keys);
-    let workload = Workload::new(config);
     let mut rows = Vec::new();
     let mut left_out = Vec::new();
+    let mut failed = Vec::new();
     for name in &config.stores {
-        // First the check, in a folder of its own. A store that differs
-        // from the plain map is not timed.
-        let folder = new_folder(base, &format!("{name}{CHECK_FOLDER_SUFFIX}"))?;
-        if let Some(difference) = check.run(new_store(name)?.as_mut(), &folder)? {
-            text.push_str(&difference.message());
-            text.push('\n');
-            rows.push(Row::LeftOut(name.clone()));
-            left_out.push(name.clone());
-            continue;
+        let outcome = match program {
+            // In this process an error ends the run, and nothing of this
+            // process is measured: it runs every store.
+            None => one_store(config, base, name, Meter::NOTHING)?,
+            // A process that fails is the failure of its store only.
+            Some(program) => match one_store_in_a_process(program, arguments, base, name) {
+                Ok(outcome) => outcome,
+                Err(reason) => {
+                    // The reason is part of a row: it stays one line.
+                    let reason = reason.replace('\n', "\\n").replace('\r', "\\r");
+                    rows.push(Row::Failed(name.clone(), reason));
+                    failed.push(name.clone());
+                    continue;
+                }
+            },
+        };
+        match outcome {
+            Outcome::Measured(measured) => rows.push(Row::Measured(measured)),
+            Outcome::LeftOut { message, .. } => {
+                text.push_str(&message);
+                text.push('\n');
+                rows.push(Row::LeftOut(name.clone()));
+                left_out.push(name.clone());
+            }
         }
-        let folder = new_folder(base, name)?;
-        let measured = workload.run(new_store(name)?.as_mut(), &folder)?;
-        rows.push(Row::Measured(measured));
     }
     text.push_str(&table::table(&config.scan_widths, &rows));
+    text.push('\n');
+    text.push_str(&table::kinds(&config.scan_widths));
 
-    if left_out.is_empty() {
+    let mut results = Vec::new();
+    if !left_out.is_empty() {
+        results.push(format!(
+            "{} left out because {} differ from the plain map: {}",
+            if left_out.len() == 1 {
+                "1 store was".to_string()
+            } else {
+                format!("{} stores were", left_out.len())
+            },
+            if left_out.len() == 1 {
+                "its answers"
+            } else {
+                "their answers"
+            },
+            left_out.join(", ")
+        ));
+    }
+    if !failed.is_empty() {
+        results.push(format!(
+            "{} failed: {}",
+            if failed.len() == 1 {
+                "1 store".to_string()
+            } else {
+                format!("{} stores", failed.len())
+            },
+            failed.join(", ")
+        ));
+    }
+    if results.is_empty() {
         return Ok((text, None));
     }
-    let result = format!(
-        "{} left out because {} differ from the plain map: {}",
-        if left_out.len() == 1 {
-            "1 store was".to_string()
-        } else {
-            format!("{} stores were", left_out.len())
-        },
-        if left_out.len() == 1 {
-            "its answers"
-        } else {
-            "their answers"
-        },
-        left_out.join(", ")
-    );
+    let result = results.join("; ");
     text.push_str(&format!("\nresult: {result}\n"));
     Ok((text, Some(result)))
 }
+
+/// The result file of the process of a store has the name of the store
+/// with this after it, in the folder of the run.
+const RESULT_FILE_SUFFIX: &str = ".result";
 
 /// The folder of the check of a store has the name of the store with this
 /// after it.
@@ -276,8 +449,11 @@ mod tests {
         )
     }
 
+    /// A small run with every store in this process. The program of these
+    /// tests is not `pli-compare`, so it cannot be started again for a
+    /// store; `compare/tests/program.rs` does that with the real program.
     const SMALL: &str = "--keys 200 --lookups 20 --scans 3 --scan-widths 5,50 \
-                         --value-size 16 --bucket-capacity 16";
+                         --value-size 16 --bucket-capacity 16 --in-process";
 
     #[test]
     fn help_prints_the_usage_text_with_every_option_and_its_default() {
@@ -298,6 +474,8 @@ mod tests {
             "--bucket-capacity <N>  pli: the entries a bucket holds        [1000]",
             "--open-buckets <N>     pli: the highest number of open        [16]",
             "--folder <PATH>",
+            "--in-process ",
+            "--result-file <PATH>",
             "--help",
         ] {
             assert!(output.contains(option), "{option}");
@@ -335,7 +513,7 @@ mod tests {
         assert_eq!(error_output, "");
         assert_eq!(code, 0);
         let lines: Vec<&str> = output.lines().collect();
-        assert_eq!(lines.len(), 10, "{output}");
+        assert_eq!(lines.len(), 14, "{output}");
         assert_eq!(
             lines[0],
             "workload: pattern sequential, keys 200, seed 1, value size 16, lookups 20, \
@@ -352,10 +530,195 @@ mod tests {
         assert!(lines[9].starts_with("redb "), "{output}");
         // The exact counts close each row: keys put, lookups found and not
         // found, and the entries of the scans of each width.
-        for row in &lines[7..] {
+        for row in &lines[7..10] {
             let cells: Vec<&str> = row.split_whitespace().collect();
             assert_eq!(cells[cells.len() - 5..], ["200", "10", "10", "15", "150"]);
         }
+        // Under the table: which columns are what.
+        assert_eq!(lines[10], "");
+        assert_eq!(
+            lines[11],
+            "timings, which change from run to run: puts/s, lookups/s, scan 5 (us), scan 50 (us)"
+        );
+        assert_eq!(
+            lines[12],
+            "measured from the system: bytes on disk, written per stored byte, most memory (KiB)"
+        );
+        assert_eq!(
+            lines[13],
+            "exact counts, the same in every run: keys put, lookups found, lookups not found, \
+             scan 5 entries, scan 50 entries"
+        );
+    }
+
+    /// The cells of one line of the table, which are two spaces or more
+    /// apart.
+    fn cells(line: &str) -> Vec<&str> {
+        line.split("  ")
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn in_one_process_the_bytes_on_disk_are_measured_and_the_rest_is_not() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let base = folder.path().join("run");
+        let mut arguments: Vec<String> = SMALL.split_whitespace().map(String::from).collect();
+        arguments.push("--folder".to_string());
+        arguments.push(base.to_str().expect("a path that is text").to_string());
+        let (code, output, _) = run_arguments(&arguments);
+        assert_eq!(code, 0);
+        let lines: Vec<&str> = output.lines().collect();
+        let headings = cells(lines[5]);
+        let column = |heading: &str| {
+            headings
+                .iter()
+                .position(|name| *name == heading)
+                .expect("the heading")
+        };
+        for (row, name) in lines[7..10].iter().zip(["pli", "memory", "redb"]) {
+            let row = cells(row);
+            assert_eq!(row.len(), headings.len(), "{output}");
+            let on_disk: u64 = fs::read_dir(base.join(name))
+                .expect("the folder of the store")
+                .map(|entry| entry.expect("an entry").path())
+                .map(|path| fs::metadata(path).expect("the file").len())
+                .sum();
+            assert_eq!(row[column("bytes on disk")], on_disk.to_string(), "{name}");
+            assert_eq!(row[column("written per stored byte")], "not measured");
+            assert_eq!(row[column("most memory (KiB)")], "not measured");
+        }
+        // No result file was written or left.
+        assert!(!base.join("pli.result").exists());
+    }
+
+    #[test]
+    fn a_store_whose_process_fails_has_a_row_that_says_so_and_the_exit_code_is_1() {
+        // Without --in-process the program of this process is started for
+        // each store. Here that is the program of these tests, which
+        // refuses the options and writes no result: every store fails.
+        let line = SMALL.replace(" --in-process", "");
+        let (code, output, error_output) = run_line(&line);
+        assert_eq!(code, 1);
+        let result = "3 stores failed: pli, memory, redb";
+        assert_eq!(error_output, format!("pli-compare: {result}\n"));
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 16, "{output}");
+        // The settings and the headings are printed as ever, and each
+        // store was tried: one failure does not end the run.
+        assert!(lines[3].starts_with("settings of redb: "), "{output}");
+        assert!(lines[5].starts_with("store "), "{output}");
+        for (row, name) in lines[7..10].iter().zip(["pli", "memory", "redb"]) {
+            let row = cells(row);
+            assert_eq!(row.len(), 2, "{output}");
+            assert_eq!(row[0], name);
+            assert!(
+                row[1].starts_with("failed: its process ended with the exit code "),
+                "{output}"
+            );
+        }
+        assert_eq!(lines[14], "");
+        assert_eq!(lines[15], format!("result: {result}"));
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_started_fails_each_store_and_not_the_run() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let missing = folder.path().join("no-such-program");
+        let Ok(Command::Run(config)) = args::parse(&["--stores".into(), "memory,pli".into()])
+        else {
+            panic!("a run");
+        };
+        let (text, result) = compare(&config, &[], Some(&|| Ok(missing.clone()))).expect("a table");
+        assert_eq!(result.as_deref(), Some("2 stores failed: memory, pli"));
+        assert!(
+            text.contains("\nmemory  failed: its process cannot be started: "),
+            "{text}"
+        );
+        assert!(
+            text.contains("\npli     failed: its process cannot be started: "),
+            "{text}"
+        );
+
+        // So does a program whose path is not known.
+        let (text, result) =
+            compare(&config, &[], Some(&|| Err("no path".to_string()))).expect("a table");
+        assert_eq!(result.as_deref(), Some("2 stores failed: memory, pli"));
+        assert!(text.contains("\nmemory  failed: no path\n"), "{text}");
+    }
+
+    #[test]
+    fn the_process_of_one_store_writes_its_result_to_the_file_and_prints_nothing() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let base = folder.path().join("run");
+        let result_file = folder.path().join("result");
+        let child = |store: &str| {
+            let mut arguments: Vec<String> = SMALL.split_whitespace().map(String::from).collect();
+            for argument in ["--check-keys", "50", "--stores", store, "--folder"] {
+                arguments.push(argument.to_string());
+            }
+            arguments.push(base.to_str().expect("a path that is text").to_string());
+            arguments.push("--result-file".to_string());
+            arguments.push(result_file.to_str().expect("text").to_string());
+            let (code, output, error_output) = run_arguments(&arguments);
+            assert_eq!((code, &*output, &*error_output), (0, "", ""), "{store}");
+            outcome::read(&fs::read_to_string(&result_file).expect("the result file"))
+                .expect("a result")
+        };
+
+        let Outcome::Measured(measured) = child("pli") else {
+            panic!("pli agrees with the plain map");
+        };
+        assert_eq!(measured.store, "pli");
+        assert_eq!(measured.keys_put, 200);
+        assert_eq!(measured.scan_entries, [15, 150]);
+        assert_eq!(measured.bytes_stored, 200 * (8 + 16));
+        assert!(measured.bytes_on_disk >= measured.bytes_stored);
+        assert!(base.join("pli").join("store-list").is_file());
+        assert!(base.join("pli-check").join("store-list").is_file());
+        // This process is measured where the system says it.
+        assert_eq!(
+            measured.most_memory.is_some(),
+            system::most_memory().is_some()
+        );
+        assert_eq!(
+            measured.bytes_written.is_some(),
+            system::bytes_written().is_some()
+        );
+
+        // A store that is left out is a result too, with its message, and
+        // not a failure of the process.
+        let Outcome::LeftOut { store, message } = child("faulty") else {
+            panic!("faulty differs from the plain map");
+        };
+        assert_eq!(store, "faulty");
+        assert!(
+            message.starts_with("the store faulty differs from the plain map: get of the key "),
+            "{message}"
+        );
+        assert_eq!(message.lines().count(), 3, "{message}");
+        assert!(!base.join("faulty").exists());
+    }
+
+    #[test]
+    fn the_process_of_one_store_that_fails_writes_no_result_and_has_the_exit_code_1() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let base = folder.path().join("run");
+        let result_file = folder.path().join("result");
+        // The folder of the store holds something: it is refused.
+        fs::create_dir_all(base.join("memory")).expect("a folder");
+        fs::write(base.join("memory").join("left"), "over").expect("write");
+        let mut arguments: Vec<String> = SMALL.split_whitespace().map(String::from).collect();
+        arguments.extend(["--stores", "memory", "--folder"].map(String::from));
+        arguments.push(base.to_str().expect("a path that is text").to_string());
+        arguments.push("--result-file".to_string());
+        arguments.push(result_file.to_str().expect("text").to_string());
+        let (code, output, error_output) = run_arguments(&arguments);
+        assert_eq!(code, 1);
+        assert_eq!(output, "");
+        assert!(error_output.contains("is not empty"), "{error_output}");
+        assert!(!result_file.exists());
     }
 
     #[test]
@@ -370,7 +733,7 @@ mod tests {
 
         let (code, output, _) = run_line(&format!("{SMALL} --stores memory"));
         assert_eq!(code, 0);
-        assert_eq!(output.lines().count(), 6, "{output}");
+        assert_eq!(output.lines().count(), 10, "{output}");
         assert!(!output.contains("pli"), "{output}");
     }
 
@@ -380,6 +743,7 @@ mod tests {
             output
                 .lines()
                 .skip(7)
+                .take(3)
                 .map(|row| {
                     let cells: Vec<&str> = row.split_whitespace().collect();
                     cells[cells.len() - 5..]
@@ -447,6 +811,7 @@ mod tests {
             "--stores pli,leveldb",
             "--stores ,",
             "--check-keys few",
+            "--result-file some/file",
         ] {
             let (code, output, error_output) = run_line(line);
             assert_eq!(code, 2, "{line}");
@@ -499,7 +864,7 @@ mod tests {
         assert_eq!(error_output, format!("pli-compare: {result}\n"));
         let key = pli_bench::keys(pli_bench::Pattern::Random, 50, 1)[0];
         let lines: Vec<&str> = output.lines().collect();
-        assert_eq!(lines.len(), 16, "{output}");
+        assert_eq!(lines.len(), 20, "{output}");
         assert!(lines[3].starts_with("settings of memory: "), "{output}");
         assert_eq!(lines[4], "");
         // Which store, which operation and which key, and both answers.
@@ -527,7 +892,9 @@ mod tests {
             assert_eq!(cells[cells.len() - 5..], ["200", "10", "10", "15", "150"]);
         }
         assert_eq!(lines[14], "");
-        assert_eq!(lines[15], format!("result: {result}"));
+        assert!(lines[15].starts_with("timings, "), "{output}");
+        assert_eq!(lines[18], "");
+        assert_eq!(lines[19], format!("result: {result}"));
     }
 
     #[test]

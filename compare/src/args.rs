@@ -39,6 +39,13 @@ pub(crate) struct Config {
     /// The folder the folders of the stores are made in, and kept. Without
     /// it they are in a temporary folder that is removed after the run.
     pub(crate) folder: Option<PathBuf>,
+    /// Every store runs in this one process. Without it the program starts
+    /// itself again once for each store.
+    pub(crate) in_process: bool,
+    /// For the process of one store: the file its result is written to.
+    /// Then there is one store and a folder, nothing is printed, and the
+    /// store runs in this process.
+    pub(crate) result_file: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -56,6 +63,8 @@ impl Default for Config {
             bucket_capacity: 1000,
             open_buckets: 16,
             folder: None,
+            in_process: false,
+            result_file: None,
         }
     }
 }
@@ -77,6 +86,11 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
     while let Some(option) = arguments.next() {
         if option == "--help" {
             return Ok(Command::Help);
+        }
+        if option == "--in-process" {
+            // The one option without a value.
+            config.in_process = true;
+            continue;
         }
         let Some(value) = arguments.next() else {
             return Err(format!("the option {option} needs a value"));
@@ -103,8 +117,12 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
             "--bucket-capacity" => config.bucket_capacity = at_least_1(option, number()?)?,
             "--open-buckets" => config.open_buckets = at_least_1(option, number()?)?,
             "--folder" => config.folder = Some(PathBuf::from(value)),
+            "--result-file" => config.result_file = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option {option}")),
         }
+    }
+    if config.result_file.is_some() && (config.stores.len() != 1 || config.folder.is_none()) {
+        return Err("--result-file needs one store in --stores and a --folder".to_string());
     }
     Ok(Command::Run(config))
 }
@@ -193,6 +211,8 @@ mod tests {
         assert_eq!(config.bucket_capacity, 1000);
         assert_eq!(config.open_buckets, 16);
         assert_eq!(config.folder, None);
+        assert!(!config.in_process);
+        assert_eq!(config.result_file, None);
     }
 
     #[test]
@@ -200,7 +220,7 @@ mod tests {
         let line =
             "--stores memory,faulty,redb,pli --check-keys 77 --keys 500 --pattern drifting --seed 9 \
                     --value-size 24 --lookups 70 --scans 8 --scan-widths 3,12,5 \
-                    --bucket-capacity 32 --open-buckets 4 --folder some/where";
+                    --bucket-capacity 32 --open-buckets 4 --folder some/where --in-process";
         let expected = Config {
             stores: vec![
                 "memory".to_string(),
@@ -219,6 +239,8 @@ mod tests {
             bucket_capacity: 32,
             open_buckets: 4,
             folder: Some(PathBuf::from("some/where")),
+            in_process: true,
+            result_file: None,
         };
         assert_eq!(parse(&arguments(line)), Ok(Command::Run(expected)));
     }
@@ -308,5 +330,46 @@ mod tests {
         );
         assert!(error("--stores pli,").contains("is not a list"));
         assert!(error("--stores pli,memory,pli").contains("\"pli\" is named twice"));
+    }
+
+    #[test]
+    fn in_process_takes_no_value_and_stands_anywhere_on_the_line() {
+        for line in [
+            "--in-process --keys 5",
+            "--keys 5 --in-process",
+            "--in-process --keys 5 --in-process",
+        ] {
+            let expected = Config {
+                keys: 5,
+                in_process: true,
+                ..Config::default()
+            };
+            assert_eq!(
+                parse(&arguments(line)),
+                Ok(Command::Run(expected)),
+                "{line}"
+            );
+        }
+        // As the value of another option it is a value.
+        assert!(error("--keys --in-process").contains("is not a number"));
+    }
+
+    #[test]
+    fn the_process_of_one_store_is_given_its_store_its_folder_and_its_result_file() {
+        let line = "--stores pli,memory --keys 5 --stores memory --folder base \
+                    --result-file base/memory.result";
+        let expected = Config {
+            stores: vec!["memory".to_string()],
+            keys: 5,
+            folder: Some(PathBuf::from("base")),
+            result_file: Some(PathBuf::from("base/memory.result")),
+            ..Config::default()
+        };
+        assert_eq!(parse(&arguments(line)), Ok(Command::Run(expected)));
+
+        let message = "--result-file needs one store in --stores and a --folder";
+        assert_eq!(error("--result-file r --folder base"), message);
+        assert_eq!(error("--result-file r --stores pli"), message);
+        assert!(error("--result-file").contains("needs a value"));
     }
 }

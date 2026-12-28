@@ -469,19 +469,32 @@ behind it: the three that are compared, `PliStore`, `MemoryStore` and
 `RedbStore`, and `FaultyStore`, which answers wrongly on purpose, for
 testing the check.
 
+By default each store runs in a process of its own: `run` starts the
+program of the caller again once for each store, and that process hands its
+result back in a plain text file, written and read by `outcome.rs`. So the
+bytes written and the most memory used, which Linux counts for a whole
+process, are those of one store. With `--in-process` among the arguments
+`run` runs every store in the one process, and those two are not measured.
+
 ```
 compare/
   Cargo.toml
   src/
-    lib.rs         run, the public function: reads the command line, makes
-                   two new folders for each store, in the folder that was
-                   named or in a temporary one that is removed, runs the
-                   check and then the workload against each store, each
-                   on a new store, and prints the workload, the settings
-                   of every store, the difference of each store that was
-                   left out, the table, and the result when a store was
-                   left out, which is also the exit code 1; the usage
-                   text that --help prints; an error is one line
+    lib.rs         run, the public function: reads the command line and
+                   runs the check and then the workload against each
+                   store, each on a new store, in two new folders, in the
+                   folder that was named or in a temporary one that is
+                   removed; by default it starts the program again for
+                   each store, with the options of the one store after
+                   the command line, and reads its result file; with
+                   --in-process it runs every store itself; with
+                   --result-file it is the process of one store, and
+                   writes the result and prints nothing; prints the
+                   workload, the settings of every store, the difference
+                   of each store that was left out, the table, the kinds
+                   of its columns, and the result when a store was left
+                   out or failed, which is also the exit code 1; the
+                   usage text that --help prints; an error is one line
     main.rs        the program pli-compare: calls run with the command
                    line, the standard output and the error output, and
                    ends with the exit code it returns
@@ -489,8 +502,10 @@ compare/
                    and parse, which reads the command line by hand: the
                    options --stores, --check-keys, --keys, --pattern, --seed,
                    --value-size, --lookups, --scans, --scan-widths,
-                   --bucket-capacity, --open-buckets, --folder and
-                   --help; a wrong option, a wrong value and an unknown
+                   --bucket-capacity, --open-buckets, --folder,
+                   --in-process, which has no value, --result-file, which
+                   needs one store and a folder, and --help; a wrong
+                   option, a wrong value and an unknown
                    store name are refused with a message of one line
     store.rs       KvStore, the one public trait every store is used
                    through: name, settings, open, put, get, scan, close;
@@ -528,10 +543,35 @@ compare/
                    keys that were not, and the scans of each width; run:
                    open, put the keys, close, open again, the lookups,
                    each answer checked against its value, the scans,
-                   close, with the counts and the timings of one store
-    table.rs       Measured, the exact counts and the timings of one
-                   store, Row, which is those or a store that was left
-                   out, and the table with one row for each store
+                   close, with the counts and the timings of one store,
+                   the bytes on disk, and the bytes written during the
+                   puts and the close after them and the most memory, as
+                   the Meter it is given counts them
+    system.rs      what a run cost, asked from the system: the bytes on
+                   disk, the sizes of all files in a folder, each file
+                   asked for its own size; the bytes this process wrote,
+                   the line wchar of /proc/self/io, and the most memory
+                   it used, the line VmHWM of /proc/self/status, both
+                   read from text and both nothing on a system other than
+                   Linux or when the file cannot be read; Meter, which
+                   asks the system or measures nothing
+    outcome.rs     Outcome, what the check and the timed run of one store
+                   gave: its numbers, or that it was left out, with the
+                   message; the result file, plain text with a name and a
+                   value on each line, written and read back
+    child.rs       one store in a process of its own: starts a program,
+                   waits for its end and reads the result file, which is
+                   removed before and after; the reason when the program
+                   cannot be started, fails, ends without a result or
+                   leaves a result that cannot be read
+    table.rs       Measured, the exact counts, the timings and what was
+                   measured from the system for one store, Row, which is
+                   those, a store that was left out or a store that
+                   failed, with the reason, the table with one row for
+                   each store, where a number that was not measured says
+                   "not measured", and the lines that say which columns
+                   are timings, which are measured from the system and
+                   which are exact counts
     rng.rs         the generator of the random numbers (SplitMix64)
   tests/
     adapters.rs    the tests every adapter must pass, written once over
@@ -542,10 +582,16 @@ compare/
                    bytes and one of 100,000 bytes, and close and open
                    again with the data still there
     program.rs     the real program run as a process: a small run with
-                   the three stores, --help, an unknown store name, a
-                   wrong option and a wrong value with the exit code 2,
-                   and a run with the store faulty, which is left out,
-                   with the exit code 1
+                   the three stores, each in a process of its own, with
+                   one row for each and the bytes on disk of each equal
+                   to the sizes of the files in its folder; a run where
+                   the process of one store fails, which is reported as
+                   failed while the others are reported, with the exit
+                   code 1; a run with --in-process, where the bytes
+                   written and the memory are not measured; --help, an
+                   unknown store name, a wrong option and a wrong value
+                   with the exit code 2, and a run with the store faulty,
+                   which is left out, with the exit code 1
 ```
 
 The `e2e` crate is the exception: it holds tests only, so it has no `src/`.
@@ -665,19 +711,23 @@ e2e/
                        sound store; then one byte of a bucket file is
                        damaged, and check reports it with exit code 1
     compare.rs         the comparison program at a small size, through the
-                       library function of pli-compare: one run of each
+                       library function of pli-compare, with every store
+                       in the one process (--in-process): one run of each
                        load pattern with this project's store, the plain
                        map and redb, with a small bucket capacity, so
                        that bucket files are written; every store passes
                        the check that the stores agree; the table has
                        three rows, every exact count is equal for the
                        three stores and equals a value worked out in the
-                       test; the store the run left holds the keys of
-                       pli-bench, and redb left its one file; no timing
-                       is checked
+                       test; the bytes on disk of each store equal the
+                       sizes of the files in its folder, and the bytes
+                       written and the memory say "not measured"; the
+                       store the run left holds the keys of pli-bench,
+                       and redb left its one file; no timing is checked
     compare_agreement.rs  the stores must agree: a small run of the
-                       comparison program with this project's store, the
-                       plain map and the store named faulty; faulty is
+                       comparison program, in one process, with this
+                       project's store, the plain map and the store named
+                       faulty; faulty is
                        left out, with a message that names the operation
                        and the key and shows both answers; the other two
                        are in the table with their exact counts; the

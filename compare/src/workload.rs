@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use crate::args::Config;
 use crate::rng::Rng;
 use crate::store::KvStore;
+use crate::system::{self, Meter};
 use crate::table::Measured;
 
 /// The scans of one width.
@@ -130,11 +131,24 @@ impl Workload {
     /// A lookup that returns a value other than the one worked out from its
     /// key is an error: no numbers are reported for a store that answers
     /// wrongly.
-    pub(crate) fn run(&self, store: &mut dyn KvStore, folder: &Path) -> Result<Measured, String> {
+    ///
+    /// What the run cost is measured too. The bytes on disk are the sizes
+    /// of the files in `folder` after the last close. The bytes written are
+    /// those `meter` counts from the first put to the end of the close
+    /// after the puts, and the most memory is what `meter` gives at the
+    /// end. Both are for the whole process, so they are those of the store
+    /// only when the process runs nothing else.
+    pub(crate) fn run(
+        &self,
+        store: &mut dyn KvStore,
+        folder: &Path,
+        meter: Meter,
+    ) -> Result<Measured, String> {
         let name = store.name();
         let mut value = vec![0; self.value_size];
 
         store.open(folder)?;
+        let written_before = (meter.bytes_written)();
         let started = Instant::now();
         for &key in &self.keys {
             self.fill_value(key, &mut value);
@@ -142,6 +156,10 @@ impl Workload {
         }
         store.close()?;
         let put_time = started.elapsed();
+        let bytes_written = match (written_before, (meter.bytes_written)()) {
+            (Some(before), Some(after)) => after.checked_sub(before),
+            _ => None,
+        };
 
         store.open(folder)?;
         let (mut found, mut not_found) = (0, 0);
@@ -189,9 +207,16 @@ impl Workload {
             puts_per_second: per_second(self.keys.len(), put_time),
             lookups_per_second: per_second(self.lookups.len(), lookup_time),
             average_scan_times,
+            bytes_stored: self.keys.len() as u64 * (KEY_SIZE + self.value_size as u64),
+            bytes_on_disk: system::bytes_on_disk(folder)?,
+            bytes_written,
+            most_memory: (meter.most_memory)(),
         })
     }
 }
+
+/// The bytes of a key, as they are counted in the bytes stored.
+const KEY_SIZE: u64 = 8;
 
 /// How many of `count` operations there were in a second. 0 for none.
 fn per_second(count: usize, time: Duration) -> f64 {
@@ -346,14 +371,14 @@ mod tests {
             let workload = Workload::new(&config(pattern));
             let folder = tempfile::tempdir().expect("a temporary folder");
             let pli = workload
-                .run(&mut PliStore::new(16, 4), folder.path())
+                .run(&mut PliStore::new(16, 4), folder.path(), Meter::NOTHING)
                 .expect("run");
             let memory = workload
-                .run(&mut MemoryStore::new(), folder.path())
+                .run(&mut MemoryStore::new(), folder.path(), Meter::NOTHING)
                 .expect("run");
             assert_eq!(pli.store, "pli");
             let redb = workload
-                .run(&mut RedbStore::new(), folder.path())
+                .run(&mut RedbStore::new(), folder.path(), Meter::NOTHING)
                 .expect("run");
             assert_eq!(memory.store, "memory");
             assert_eq!(redb.store, "redb");
@@ -374,7 +399,9 @@ mod tests {
         let workload = Workload::new(&config(Pattern::Random));
         let folder = tempfile::tempdir().expect("a temporary folder");
         let mut store = PliStore::new(16, 4);
-        workload.run(&mut store, folder.path()).expect("run");
+        workload
+            .run(&mut store, folder.path(), Meter::NOTHING)
+            .expect("run");
         store.open(folder.path()).expect("the run closed the store");
         let entries = store.scan(0, u64::MAX).expect("scan");
         assert_eq!(entries.len(), 300);
@@ -393,7 +420,11 @@ mod tests {
             ..config(Pattern::Drifting)
         });
         let measured = workload
-            .run(&mut MemoryStore::new(), Path::new("no-such-folder"))
+            .run(
+                &mut MemoryStore::new(),
+                Path::new("no-such-folder"),
+                Meter::NOTHING,
+            )
             .expect("run");
         assert_eq!(measured.keys_put, 0);
         assert_eq!(measured.lookups_found, 0);
@@ -435,7 +466,11 @@ mod tests {
     fn an_answer_that_is_not_the_value_of_its_key_is_an_error() {
         let workload = Workload::new(&config(Pattern::Sequential));
         let error = workload
-            .run(&mut Wrong(MemoryStore::new()), Path::new("no-such-folder"))
+            .run(
+                &mut Wrong(MemoryStore::new()),
+                Path::new("no-such-folder"),
+                Meter::NOTHING,
+            )
             .expect_err("a wrong answer");
         assert!(error.contains("the store wrong returned a wrong value for the key"));
     }
@@ -446,8 +481,119 @@ mod tests {
         let workload = Workload::new(&config(Pattern::Sequential));
         // A bucket capacity the store refuses.
         let error = workload
-            .run(&mut PliStore::new(0, 4), folder.path())
+            .run(&mut PliStore::new(0, 4), folder.path(), Meter::NOTHING)
             .expect_err("no capacity");
         assert!(error.contains("bucket capacity"), "{error}");
+    }
+
+    /// The sizes of the files in `folder`, each asked for its own size.
+    fn sizes_of_files(folder: &Path) -> u64 {
+        std::fs::read_dir(folder)
+            .expect("read the folder")
+            .map(|entry| entry.expect("an entry").path())
+            .map(|path| std::fs::metadata(path).expect("the file").len())
+            .sum()
+    }
+
+    #[test]
+    fn the_bytes_on_disk_are_the_sizes_of_the_files_the_store_left() {
+        let workload = Workload::new(&config(Pattern::Random));
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let (of_pli, of_memory, of_redb) = (
+            folder.path().join("pli"),
+            folder.path().join("memory"),
+            folder.path().join("redb"),
+        );
+        for folder in [&of_pli, &of_memory, &of_redb] {
+            std::fs::create_dir(folder).expect("a folder");
+        }
+        let pli = workload
+            .run(&mut PliStore::new(16, 4), &of_pli, Meter::NOTHING)
+            .expect("run");
+        let memory = workload
+            .run(&mut MemoryStore::new(), &of_memory, Meter::NOTHING)
+            .expect("run");
+        let redb = workload
+            .run(&mut RedbStore::new(), &of_redb, Meter::NOTHING)
+            .expect("run");
+        assert_eq!(pli.bytes_on_disk, sizes_of_files(&of_pli));
+        assert_eq!(redb.bytes_on_disk, sizes_of_files(&of_redb));
+        // 300 keys of 8 bytes with values of 20 bytes are in the files.
+        assert!(pli.bytes_on_disk >= 300 * 28, "{}", pli.bytes_on_disk);
+        assert!(redb.bytes_on_disk >= 300 * 28, "{}", redb.bytes_on_disk);
+        // The plain map wrote nothing.
+        assert_eq!(memory.bytes_on_disk, 0);
+        for measured in [&pli, &memory, &redb] {
+            assert_eq!(measured.bytes_stored, 300 * 28);
+        }
+    }
+
+    #[test]
+    fn a_meter_that_measures_nothing_gives_no_bytes_written_and_no_memory() {
+        let workload = Workload::new(&config(Pattern::Sequential));
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let measured = workload
+            .run(&mut PliStore::new(16, 4), folder.path(), Meter::NOTHING)
+            .expect("run");
+        assert_eq!(measured.bytes_written, None);
+        assert_eq!(measured.most_memory, None);
+    }
+
+    #[test]
+    fn the_bytes_written_are_those_of_the_puts_and_the_close_after_them() {
+        use std::cell::Cell;
+        thread_local! {
+            /// How often the meter was asked for the bytes written.
+            static ASKED: Cell<u64> = const { Cell::new(0) };
+        }
+        // 1,000 bytes were written before the run, and 4,500 more by the
+        // time it asks again. The memory is asked for once.
+        let meter = Meter {
+            bytes_written: || {
+                let asked = ASKED.with(|asked| asked.replace(asked.get() + 1));
+                Some([1_000, 5_500][asked as usize])
+            },
+            most_memory: || Some(77 * 1024),
+        };
+        let workload = Workload::new(&config(Pattern::Sequential));
+        let measured = workload
+            .run(&mut MemoryStore::new(), Path::new("no-such-folder"), meter)
+            .expect("run");
+        assert_eq!(measured.bytes_written, Some(4_500));
+        assert_eq!(measured.most_memory, Some(77 * 1024));
+        assert_eq!(ASKED.with(Cell::get), 2);
+
+        // A count that cannot be read at the end is no number, not a guess.
+        let meter = Meter {
+            bytes_written: || match ASKED.with(|asked| asked.replace(asked.get() + 1)) {
+                2 => Some(9_000),
+                _ => None,
+            },
+            most_memory: || None,
+        };
+        let measured = workload
+            .run(&mut MemoryStore::new(), Path::new("no-such-folder"), meter)
+            .expect("run");
+        assert_eq!(measured.bytes_written, None);
+    }
+
+    #[test]
+    fn on_linux_the_system_counts_at_least_the_bytes_that_were_stored() {
+        // The count is of the whole process, and other tests write too: it
+        // can be more than the store wrote, and never less.
+        let workload = Workload::new(&config(Pattern::Random));
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let measured = workload
+            .run(&mut PliStore::new(16, 4), folder.path(), Meter::SYSTEM)
+            .expect("run");
+        let readable = |name: &str| std::fs::read_to_string(format!("/proc/self/{name}")).is_ok();
+        if cfg!(target_os = "linux") && readable("io") && readable("status") {
+            let written = measured.bytes_written.expect("measured on Linux");
+            assert!(written >= measured.bytes_stored, "{written}");
+            assert!(measured.most_memory.expect("measured on Linux") > 0);
+        } else if !cfg!(target_os = "linux") {
+            assert_eq!(measured.bytes_written, None);
+            assert_eq!(measured.most_memory, None);
+        }
     }
 }
