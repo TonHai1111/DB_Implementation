@@ -128,6 +128,9 @@ milestones 1 and 2 (Claude's list):
 - **Read the log of a factory run** and say where it stopped and why.
 - **Read a failed CI job**, and tell a real failure from a job that GitHub
   cancelled because no machine was free, which is run again.
+- **Sort the reviewer's findings** into small ones, which go back to the
+  factory, and decisions, which go to Hai.
+- **Report where the work stands**, in a few lines.
 
 This repository is public, so a skill holds no password, key or private path.
 
