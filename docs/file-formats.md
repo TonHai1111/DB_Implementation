@@ -1,0 +1,70 @@
+# File formats: the files of a store folder
+
+The portable store, `pli-local`, keeps a store in one folder. This page lists
+every file of that folder. The bytes of each format are described in the
+documentation at the top of the module named in the last column, and not a
+second time here.
+
+| File | What it holds | Format version | Described in |
+| ---- | ------------- | -------------- | ------------ |
+| `bucket-000001`, `bucket-000002`, ... | A bucket file: the entries of one full bucket, puts and deletes, in arrival order. The number in the name is the bucket id in decimal digits, at least six of them. It is written once and never changed. | 2 is written. 1, in which every entry is a put, is still read. | `engine/src/bucket_file.rs` (`pli_engine::bucket_file`) |
+| `store-list` | The store list, the state of the store at its last save point: every bucket file with its id and key range, the owned range of every open bucket, the next bucket id and the next sequence number. | 2 is written. 1, with no owned ranges, is still read. | `local/src/store_list.rs` (`pli_local::store_list`) |
+| `store-log` | The log: one record for every put and delete since the last save point, added to its end before the write is confirmed. A store that was closed has a log with no record. | 1 is written and read. | `engine/src/log.rs` (`pli_engine::log`) |
+| `lock` | Nothing. The file is empty: the store holds a lock of the operating system on it while it is open, so that one program at a time uses the folder. | None: it has no bytes. | `local/src/store.rs` (`pli_local::store`) |
+| `bucket-000001.tmp`, `store-list.tmp` | A bucket file or a store list that is being written. It gets its real name when it is complete. One that a crash left is removed when the store is opened, and is never read. | That of the file it becomes. | `engine/src/bucket_file.rs` and `local/src/store_list.rs` |
+
+`local/src/store.rs` describes the folder as a whole: which file is written
+when, and what `Store::open` does with each.
+
+## On every machine
+
+A store folder written on one machine is read on every other. Every number
+in a file has a fixed size, a `u8`, a `u32` or a `u64`, and is in
+little-endian byte order, whatever the machine. No code that writes or reads
+a store file uses the byte order of the machine (`to_ne_bytes`,
+`from_ne_bytes`) or a number whose size is that of the machine (a `usize`
+written as it is): a length is written as a `u64`, or as a `u32` in the log.
+`e2e/tests/portable_bytes.rs` checks the source of `pli-engine` and
+`pli-local` for this.
+
+## The rule for a change of a format
+
+1. A change of a format gets a new version number. The bytes of a version
+   that was once on `main` never get a second meaning.
+2. Every older version is still read. The store may write only the newest.
+3. A new kept store folder is added next to the old ones, which stay. No
+   kept store is ever written again or removed.
+
+The module that holds the format describes every version it reads, and the
+table above is updated in the same pull request.
+
+## The kept stores
+
+`e2e/tests/data/` holds small store folders that were written once and
+committed. `e2e/tests/kept_store.rs` copies each to a temporary folder,
+opens the copy and compares every key and a scan of the whole key range
+with the content written out in the test. It runs on Linux, macOS and
+Windows, so every build on every system must read them.
+
+| Folder | Formats | What it is |
+| ------ | ------- | ---------- |
+| `store-bucket-2-list-2-log-1/` | bucket files of version 2, a list of version 2, a log of version 1 | Written by the store itself as it was at the end of issue 47. Four bucket files with puts and deletes, the list, the file `lock`, and a log with five writes that are in no bucket file, as a store has after a crash. |
+| `store-bucket-1-list-2/` | bucket files of version 1, a list of version 2, no log | The formats of milestone 1. Three bucket files and the list, with no log and no file `lock`. The code no longer writes bucket files of version 1, so the bytes were laid out by hand, following the descriptions of the formats. |
+
+A folder is named after the versions of the formats in it.
+
+The test `write_the_kept_stores` in `e2e/tests/kept_store_write.rs` wrote
+these folders. It is ignored in normal runs, writes only a folder that is
+missing, and is run by name:
+
+```
+cargo test -p pli-e2e --test kept_store_write -- --ignored
+```
+
+To add a kept store after a change of a format: add a function that writes
+the new folder to that file, run the test, write the content of the folder
+out in a new test in `kept_store.rs`, and commit the folder.
+
+The file `.gitattributes` at the root marks everything under
+`e2e/tests/data/` as binary, so git changes no byte of a kept store on any
+system: it converts no line ending, on Windows either.

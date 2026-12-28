@@ -1,0 +1,16 @@
+[package]
+name = "pli-cli"
+version = "0.1.0"
+edition = "2021"
+description = "The command-line program pli of the portable PLI key-value store"
+publish = false
+
+[[bin]]
+name = "pli"
+path = "src/main.rs"
+
+[dependencies]
+pli-local = { path = "../local" }
+
+[dev-dependencies]
+tempfile = "3"
