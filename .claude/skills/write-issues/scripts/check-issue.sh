@@ -6,12 +6,15 @@
 #   check-issue.sh --issue 66           an issue that is already on GitHub
 #
 # It prints one line for each problem. A line that begins with "must" is a
-# rule; one that begins with "look" is a question to look at. Exit code:
-# 0 no "must" line, 1 at least one, 2 it could not read the text.
+# broken rule. A line that begins with "look" is something the script
+# cannot judge: read the line it names and decide. Exit code: 0 no "must"
+# line, 1 at least one, 2 it could not read the text.
 set -eu
 
+here=$(cd "$(dirname "$0")" && pwd)
+
 if [ "$#" -eq 2 ] && [ "$1" = "--issue" ]; then
-  text=$(gh issue view "$2" --json body --jq .body) || exit 2
+  text=$(cd "$here" && gh issue view "$2" --json body --jq .body) || exit 2
 elif [ "$#" -eq 1 ] && [ -f "$1" ]; then
   text=$(cat "$1")
 else
@@ -37,6 +40,9 @@ in_list && /^- / {
   if (line ~ /[Uu]nit test/) unit = 1
   if (line ~ /CI/ && line ~ /(pass|green|succeed)/) rule("a \"Done when\" line waits for CI, which the reviewer cannot see before the pull request exists: " line)
   if (line ~ /(is|are|gets|was) merged/) rule("a \"Done when\" line waits for a merge: " line)
+  if (line ~ /[Pp]ull request/ && line !~ /person merges/) rule("a \"Done when\" line is about the pull request, which does not exist when the reviewer reads the change: " line)
+  if (line ~ /(than|as) before/ && line ~ /(long|fast|slow|quick|time)/) look("this line compares a time with before, and nothing says what before was: " line)
+  if (line ~ /only required|is not required/) look("is this a line to tick, or a note for under the list? " line)
   if (line ~ /(works|is correct|is fast|as expected|properly)\.?$/) look("can a reviewer check this line? " line)
 }
 END {
@@ -49,7 +55,8 @@ END {
     if (!unit && !no_e2e) look("no line names unit tests")
   }
   if (placeholder) rule("a placeholder of the template is still in the text")
-  if (counted) look("the text counts the issue, as in \"issue N of M\"; issues are named by their GitHub number only")
-  if (!must) print "No rule is broken."
+  if (counted) rule("the text counts the issue, as in \"issue N of M\"; issues are named by their GitHub number only")
+  if (items > 14) look("the \"Done when\" list has " items " lines; is this two issues?")
+  if (!must) print "No rule is broken. Read every \"look\" line all the same."
   exit must
 }'
