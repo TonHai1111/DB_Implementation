@@ -110,10 +110,11 @@ the engine is not forked.
 ## Milestones
 
 The order in which the stores are built is in [`milestones.md`](milestones.md):
-foundations (done), the portable key-value store in three milestones with a
-comparison against other databases between them, the portable columnar
-database, then the cloud versions. The first one is planned in detail in
-[`milestone-1.md`](milestone-1.md).
+foundations (done), the portable key-value store in two milestones, a first
+comparison against other databases, the portable columnar database, the
+comparison for both stores, the tuning of both, then the cloud versions. The
+first two are planned in detail in [`milestone-1.md`](milestone-1.md) and
+[`milestone-2.md`](milestone-2.md).
 
 ## Open questions
 
@@ -123,9 +124,11 @@ Each is placed in a milestone, where it gets answered before the code.
   (milestone 2).
 - Delete, crash recovery, and several threads reading and writing
   (milestone 2). Updates are in milestone 1.
-- Which databases the store is compared with (milestone 3).
-- How LDI's interval tuning is ported into the engine (milestone 4).
+- Which databases the stores are compared with (milestones 3 and 5).
+- How LDI's interval tuning is ported into the engine (milestone 6).
 - What the columnar database covers: which column types and which queries,
-  and where it comes in the order (milestone 5 as proposed).
+  and how a bucket file lays out columns (milestone 4).
+- Which skills the agent gets for this repository (the step between
+  milestones 2 and 3).
 - Design of the distributed version: partitioning, replication, consistency
-  (milestone 6).
+  (milestone 7).

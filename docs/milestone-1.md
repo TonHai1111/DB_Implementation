@@ -34,10 +34,10 @@ Claude recommended these and Hai accepted the plan with them on 2026-12-27.
 
 | Choice | Decision | Later |
 | ------ | -------- | ----- |
-| Key and value types | Keys are `u64`. Values are byte strings. | More key types in milestone 4. |
-| How bucket ranges start, with no history | One open bucket covers all keys. Each time an open bucket is flushed, its range is split at the median of the keys it held, until a fixed number of open buckets is reached. | The research code seeds ranges from a history file. Tuning as the data drifts (LDI) is milestone 4. |
+| Key and value types | Keys are `u64`. Values are byte strings. | More key types come with the columnar database, in milestone 4. |
+| How bucket ranges start, with no history | One open bucket covers all keys. Each time an open bucket is flushed, its range is split at the median of the keys it held, until a fixed number of open buckets is reached. | The research code seeds ranges from a history file. Tuning as the data drifts (LDI) is milestone 6. |
 | Crash safety | None yet. Data is safe after a clean `close`. A crash loses what was still in memory. | Crash recovery in milestone 2. |
-| What can fail a change in the performance test | Exact counts only: files read per query, files on disk, bytes on disk. Timings are reported, never a reason to fail. | The comparison with other databases is milestone 3. |
+| What can fail a change in the performance test | Exact counts only: files read per query, files on disk, bytes on disk. Timings are reported, never a reason to fail. | The comparison with other databases starts in milestone 3. |
 
 Also for this milestone: one thread, no delete.
 
@@ -107,7 +107,7 @@ What the numbers say for later milestones:
 
 - Random keys still cost 16 files per lookup, because the 16 key ranges stop
   splitting once the limit of open buckets is reached. Narrower files need the
-  tuning of milestone 4.
+  tuning of milestone 6.
 - A lookup reads a whole bucket file to find one key. Nothing inside a file
   helps to find it.
 - Every lookup opens and reads its files again. Nothing is kept in memory
