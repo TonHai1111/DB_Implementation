@@ -791,7 +791,10 @@ impl Store {
     pub fn stats(&self) -> Result<Stats, Error> {
         let mut bytes_on_disk = 0;
         for entry in fs::read_dir(&self.folder)? {
-            let metadata = entry?.metadata()?;
+            // The size is asked of the file itself. On Windows the size a
+            // folder's listing gives for a file that is open and was written
+            // to, as the log is, can be an old one.
+            let metadata = fs::metadata(entry?.path())?;
             if metadata.is_file() {
                 bytes_on_disk += metadata.len();
             }
