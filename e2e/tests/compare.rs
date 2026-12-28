@@ -1,12 +1,13 @@
 //! The comparison program at a small size: one run of each load pattern
-//! with this project's store and the plain map, through the library
+//! with this project's store, the plain map and redb, through the library
 //! function of `pli-compare`, on a temporary folder.
 //!
 //! The bucket capacity is small, so the store writes bucket files. The
 //! table must have a row for each store, every exact count must be equal
-//! for the two, and it must equal a value worked out here from the
-//! configuration. No timing is checked: timings are reported and never
-//! fail anything.
+//! for the three, and it must equal a value worked out here from the
+//! configuration. Every store must pass the check that the stores agree,
+//! which runs before a store is timed. No timing is checked: timings are
+//! reported and never fail anything.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -27,6 +28,8 @@ const LOOKUPS: u64 = 201;
 const SCANS: u64 = 20;
 /// The last width is above the number of keys: such a scan covers them all.
 const SCAN_WIDTHS: [u64; 3] = [10, 150, 5_000];
+/// The keys of the check that every store must pass before it is timed.
+const CHECK_KEYS: u64 = 300;
 
 /// The columns with the exact counts, and the value each must have.
 fn expected_counts() -> Vec<(String, u64)> {
@@ -84,7 +87,9 @@ fn small_run(pattern: Pattern) {
     let widths: Vec<String> = SCAN_WIDTHS.iter().map(u64::to_string).collect();
     let arguments: Vec<String> = [
         "--stores",
-        "pli,memory",
+        "pli,memory,redb",
+        "--check-keys",
+        &CHECK_KEYS.to_string(),
         "--keys",
         &KEYS.to_string(),
         "--pattern",
@@ -115,24 +120,43 @@ fn small_run(pattern: Pattern) {
     assert_eq!(String::from_utf8(error_output).expect("text"), "");
     assert_eq!(code, 0, "{pattern}");
 
-    // The settings of both stores come before the table.
+    // The settings of the three stores come before the table.
     let pli_settings =
         format!("settings of pli: bucket capacity {BUCKET_CAPACITY}, open buckets {OPEN_BUCKETS},");
     assert!(output.contains(&pli_settings), "{output}");
     assert!(output.contains("settings of memory: "), "{output}");
+    // redb says which version it is and how safe a write is.
+    let redb_settings = output
+        .lines()
+        .find(|line| line.starts_with("settings of redb: redb "))
+        .expect("the settings of redb");
+    assert!(
+        redb_settings.contains("does not force it to disk; close makes everything durable"),
+        "{output}"
+    );
 
-    // Both rows, in the order of --stores.
+    // Every store passed the check that the stores agree: none was left
+    // out, so each has a row of numbers. The check of each store had a
+    // folder of its own, and redb wrote its file there.
+    assert!(!output.contains("differs"), "{output}");
+    assert!(!output.contains("left out"), "{output}");
+    assert!(!output.contains("result:"), "{output}");
+    assert!(base.join("redb-check").join("store.redb").is_file());
+
+    // The three rows, in the order of --stores.
     let rows = rows(&output);
     let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["pli", "memory"], "{output}");
-    let (pli, memory) = (&rows[0].1, &rows[1].1);
+    assert_eq!(names, ["pli", "memory", "redb"], "{output}");
+    let (pli, memory, redb) = (&rows[0].1, &rows[1].1, &rows[2].1);
 
-    // Every exact count is equal for the two stores, and is the value
+    // Every exact count is equal for the three stores, and is the value
     // worked out here.
     for (heading, expected) in expected_counts() {
         let of_pli = pli.get(&heading).expect("the column");
         let of_memory = memory.get(&heading).expect("the column");
+        let of_redb = redb.get(&heading).expect("the column");
         assert_eq!(of_pli, of_memory, "{pattern}, {heading}");
+        assert_eq!(of_pli, of_redb, "{pattern}, {heading}");
         assert_eq!(of_pli, &expected.to_string(), "{pattern}, {heading}");
     }
     // The timings are there and are numbers. Their values are not checked.
@@ -140,7 +164,7 @@ fn small_run(pattern: Pattern) {
     timings.extend(SCAN_WIDTHS.map(|width| format!("scan {width} (us)")));
     assert_eq!(pli.len(), 1 + timings.len() + expected_counts().len());
     for heading in timings {
-        for row in [pli, memory] {
+        for row in [pli, memory, redb] {
             let timing = row.get(&heading).expect("the column");
             assert!(timing.parse::<f64>().is_ok(), "{heading}: {timing}");
         }
@@ -148,10 +172,15 @@ fn small_run(pattern: Pattern) {
 
     // The store of this project wrote bucket files: every key is in one,
     // so there are at least as many as full buckets. The plain map wrote
-    // nothing.
+    // nothing, and redb wrote its one file.
     let of_pli = base.join("pli");
     assert!(bucket_files(&of_pli) as u64 >= KEYS.div_ceil(BUCKET_CAPACITY));
     assert_eq!(fs::read_dir(base.join("memory")).expect("read").count(), 0);
+    let of_redb: Vec<_> = fs::read_dir(base.join("redb"))
+        .expect("read")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(of_redb, ["store.redb"]);
 
     // The store the run left holds the keys of pli-bench for this pattern
     // and seed, each with a value of the size asked for.

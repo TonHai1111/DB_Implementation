@@ -44,7 +44,7 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            stores: vec!["pli".to_string(), "memory".to_string()],
+            stores: vec!["pli".to_string(), "memory".to_string(), "redb".to_string()],
             check_keys: 1000,
             keys: 100_000,
             pattern: Pattern::Sequential,
@@ -181,7 +181,7 @@ mod tests {
             panic!("a run");
         };
         assert_eq!(config, Config::default());
-        assert_eq!(config.stores, ["pli", "memory"]);
+        assert_eq!(config.stores, ["pli", "memory", "redb"]);
         assert_eq!(config.check_keys, 1000);
         assert_eq!(config.keys, 100_000);
         assert_eq!(config.pattern, Pattern::Sequential);
@@ -198,13 +198,14 @@ mod tests {
     #[test]
     fn every_option_is_read() {
         let line =
-            "--stores memory,faulty,pli --check-keys 77 --keys 500 --pattern drifting --seed 9 \
+            "--stores memory,faulty,redb,pli --check-keys 77 --keys 500 --pattern drifting --seed 9 \
                     --value-size 24 --lookups 70 --scans 8 --scan-widths 3,12,5 \
                     --bucket-capacity 32 --open-buckets 4 --folder some/where";
         let expected = Config {
             stores: vec![
                 "memory".to_string(),
                 "faulty".to_string(),
+                "redb".to_string(),
                 "pli".to_string(),
             ],
             check_keys: 77,
@@ -301,7 +302,10 @@ mod tests {
     fn an_unknown_store_name_is_refused_with_the_names_that_exist() {
         let message = error("--stores pli,leveldb");
         assert!(message.contains("unknown store \"leveldb\""), "{message}");
-        assert!(message.contains("pli or memory or faulty"), "{message}");
+        assert!(
+            message.contains("pli or memory or redb or faulty"),
+            "{message}"
+        );
         assert!(error("--stores pli,").contains("is not a list"));
         assert!(error("--stores pli,memory,pli").contains("\"pli\" is named twice"));
     }

@@ -282,6 +282,7 @@ mod tests {
     use crate::faulty::FaultyStore;
     use crate::memory::MemoryStore;
     use crate::pli::PliStore;
+    use crate::redb::RedbStore;
 
     const KEYS: usize = 200;
     const SEED: u64 = 5;
@@ -396,6 +397,16 @@ mod tests {
         assert!(folder.path().join("bucket-000001").is_file());
         pli.open(folder.path()).expect("the check closed the store");
         pli.close().expect("close");
+
+        // redb, in a folder of its own.
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let mut redb = RedbStore::new();
+        assert_eq!(check.run(&mut redb, folder.path()), Ok(None));
+        redb.open(folder.path())
+            .expect("the check closed the store");
+        let entries: Vec<(u64, Vec<u8>)> = map_of(&check).into_iter().collect();
+        assert_eq!(redb.scan(0, u64::MAX), Ok(entries));
+        redb.close().expect("close");
     }
 
     /// How a store of the tests is wrong.

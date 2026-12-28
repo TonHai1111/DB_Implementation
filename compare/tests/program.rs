@@ -17,12 +17,12 @@ fn text(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn a_small_run_with_both_stores_prints_their_settings_and_one_row_for_each() {
+fn a_small_run_with_the_three_stores_prints_their_settings_and_one_row_for_each() {
     let folder = tempfile::tempdir().expect("a temporary folder");
     let base = folder.path().join("run");
     let run = pli_compare(&[
         "--stores",
-        "pli,memory",
+        "pli,memory,redb",
         "--keys",
         "300",
         "--pattern",
@@ -48,7 +48,7 @@ fn a_small_run_with_both_stores_prints_their_settings_and_one_row_for_each() {
     assert_eq!(run.status.code(), Some(0));
     let output = text(&run.stdout);
     let lines: Vec<&str> = output.lines().collect();
-    assert_eq!(lines.len(), 8, "{output}");
+    assert_eq!(lines.len(), 10, "{output}");
     assert_eq!(
         lines[0],
         "workload: pattern drifting, keys 300, seed 3, value size 32, lookups 40, \
@@ -59,7 +59,8 @@ fn a_small_run_with_both_stores_prints_their_settings_and_one_row_for_each() {
         "{output}"
     );
     assert!(lines[2].starts_with("settings of memory: "), "{output}");
-    assert_eq!(lines[3], "");
+    assert!(lines[3].starts_with("settings of redb: redb "), "{output}");
+    assert_eq!(lines[4], "");
     for heading in [
         "store",
         "puts/s",
@@ -72,11 +73,11 @@ fn a_small_run_with_both_stores_prints_their_settings_and_one_row_for_each() {
         "scan 4 entries",
         "scan 25 entries",
     ] {
-        assert!(lines[4].contains(heading), "{heading}: {output}");
+        assert!(lines[5].contains(heading), "{heading}: {output}");
     }
     // Each row: the name, four timings, and the exact counts: 300 keys, 20
     // lookups of each kind, and 5 scans of 4 and of 25 entries.
-    for (row, name) in lines[6..].iter().zip(["pli", "memory"]) {
+    for (row, name) in lines[7..].iter().zip(["pli", "memory", "redb"]) {
         let cells: Vec<&str> = row.split_whitespace().collect();
         assert_eq!(cells.len(), 10, "{output}");
         assert_eq!(cells[0], name);
@@ -84,6 +85,8 @@ fn a_small_run_with_both_stores_prints_their_settings_and_one_row_for_each() {
     }
     // The folder that was named is kept, with the store of this project.
     assert!(base.join("pli").join("store-list").is_file());
+    // So is the folder of redb, with its one file.
+    assert!(base.join("redb").join("store.redb").is_file());
 }
 
 #[test]
@@ -110,7 +113,7 @@ fn help_prints_the_usage_text_with_every_option() {
     ] {
         assert!(usage.contains(option), "{option}");
     }
-    assert!(usage.contains("[pli,memory]"), "{usage}");
+    assert!(usage.contains("[pli,memory,redb]"), "{usage}");
 }
 
 #[test]
@@ -120,7 +123,7 @@ fn an_unknown_store_name_is_one_line_on_the_error_output_and_the_exit_code_is_2(
     assert_eq!(text(&run.stdout), "");
     assert_eq!(
         text(&run.stderr),
-        "pli-compare: unknown store \"leveldb\": use pli or memory or faulty\n"
+        "pli-compare: unknown store \"leveldb\": use pli or memory or redb or faulty\n"
     );
 }
 
