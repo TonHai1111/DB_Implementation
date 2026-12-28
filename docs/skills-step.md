@@ -38,12 +38,14 @@ several times:
 
 ## Choices
 
-Claude recommends these. Hai has not agreed to them yet.
+Claude recommends these. Hai read this page on 2026-12-27 and decided the
+row "Who merges" the same day.
 
 | Question | Choice | Why |
 | -------- | ------ | --- |
 | Where the skills live | In this repository, under `.claude/skills/`, one folder per skill: a page `SKILL.md` and a folder `scripts/`. | Claude Code loads skills from that folder in the project it is opened in. They are versioned with the code they describe. |
-| Who writes them | Claude, in ordinary pull requests that Hai merges. Not the factory. | A skill must be tried on the work machine, with its container, `gh` and the factory. The factory's own container has none of these. |
+| Who writes them | Claude, in ordinary pull requests. Not the factory. | A skill must be tried on the work machine, with its container, `gh` and the factory. The factory's own container has none of these. |
+| Who merges | Claude merges the pull request of a skill once its CI has passed and its test by a fresh agent worked (Hai, 2026-12-27). | Hai has little time on the days this step is built, and a skill changes no code of the stores. |
 | How a skill is tested | It is used for a real task by a fresh agent that has only the skill and one line of request. What the agent did goes into the pull request. | A skill that only its author can follow is not a skill. The end-to-end rule of this project, applied to instructions. |
 | Where the commands come from | A script reads the check and test commands from `.sandcastle/factory.json`. It does not repeat them. | One place for the commands, so the skill cannot drift from what the factory and CI run. |
 | With or without a container | A script uses `cargo` directly when it is installed, and the factory's container when it is not. | The same script then works on the work machine, in the factory's container and in CI. |
