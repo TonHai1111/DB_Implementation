@@ -97,6 +97,7 @@ fn load_and_scan(max_open_buckets: usize) -> (f64, f64) {
     let options = Options {
         bucket_capacity: BUCKET_CAPACITY,
         max_open_buckets,
+        ..Options::default()
     };
 
     let mut store = Store::open_with(&path, options).expect("open the store");

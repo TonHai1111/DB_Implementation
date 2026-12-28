@@ -9,11 +9,17 @@ fn one_open_bucket(bucket_capacity: usize) -> Options {
     Options {
         bucket_capacity,
         max_open_buckets: 1,
+        ..Options::default()
     }
 }
 
+/// The number of files in the folder beside the log, `store-log`, which is
+/// there from the first open on.
 fn files_in(folder: &std::path::Path) -> usize {
-    std::fs::read_dir(folder).expect("read the folder").count()
+    std::fs::read_dir(folder)
+        .expect("read the folder")
+        .filter(|entry| entry.as_ref().expect("a folder entry").file_name() != "store-log")
+        .count()
 }
 
 fn range(low: u64, high: u64) -> Interval {

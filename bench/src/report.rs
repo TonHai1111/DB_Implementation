@@ -23,8 +23,8 @@ pub struct Report {
     pub scan_entries: u64,
     /// Count: the bucket files in the folder after the run.
     pub bucket_files: u64,
-    /// Count: the bytes of all files in the folder after the run, the bucket
-    /// files and the store list.
+    /// Count: the bytes of all files in the folder after the run: the bucket
+    /// files, the store list and the log, which is empty after the close.
     pub bytes_on_disk: u64,
     /// Count: the bucket files one lookup read, on average: the files all
     /// lookups read, as the store counted them, divided by the lookups.

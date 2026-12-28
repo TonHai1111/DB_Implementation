@@ -38,6 +38,7 @@ fn ten_thousand_keys_are_flushed_to_bucket_files_and_all_come_back() {
         bucket_capacity: BUCKET_CAPACITY,
         // One open bucket: the buckets fill one after the other.
         max_open_buckets: 1,
+        ..Options::default()
     };
     let mut store = Store::open_with(&path, options).expect("open the store");
 
@@ -53,12 +54,14 @@ fn ten_thousand_keys_are_flushed_to_bucket_files_and_all_come_back() {
         store.put(key, &value_of(key)).expect("put");
     }
 
-    // Every full bucket is one file in the folder.
-    let files: Vec<String> = fs::read_dir(&path)
+    // Every full bucket is one file in the folder, beside the log.
+    let mut files: Vec<String> = fs::read_dir(&path)
         .expect("the folder is there")
         .map(|entry| entry.expect("a folder entry").file_name())
         .map(|name| name.to_string_lossy().into_owned())
         .collect();
+    files.sort();
+    assert_eq!(files.pop().as_deref(), Some("store-log"));
     assert_eq!(files.len(), KEYS as usize / BUCKET_CAPACITY);
     assert!(files.iter().all(|name| name.starts_with("bucket-")));
 

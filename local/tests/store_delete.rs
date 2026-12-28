@@ -9,6 +9,7 @@ fn one_open_bucket(bucket_capacity: usize) -> Options {
     Options {
         bucket_capacity,
         max_open_buckets: 1,
+        ..Options::default()
     }
 }
 
@@ -198,6 +199,7 @@ fn deletes_work_with_several_open_buckets() -> Result<(), Error> {
     let options = Options {
         bucket_capacity: 4,
         max_open_buckets: 4,
+        ..Options::default()
     };
     let mut store = Store::open_with(folder.path(), options)?;
     for key in 0..40u64 {

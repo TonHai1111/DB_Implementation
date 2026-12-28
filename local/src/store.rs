@@ -16,11 +16,31 @@
 //! and the bucket files the index names for the key, and a scan reads the
 //! open buckets and the bucket files the index names for the range.
 //!
-//! On close every open bucket that holds entries is written as a bucket file
-//! too, and the state of the store is written into the folder as the store
-//! list: every bucket file with its key range, the owned ranges of the open
-//! buckets, the next bucket id and the next sequence number. Opening the
-//! folder again loads that list. Its format is described in `store_list.rs`.
+//! # The log and the save points
+//!
+//! The folder holds one more file, the log, written with the log of
+//! `pli-engine`. A put or a delete first adds its record to the log, with
+//! one write to the file, and only then changes the store in memory. So a
+//! store whose program ends without a close has lost nothing that a put or
+//! a delete had confirmed: [`Store::open`] reads the log and applies its
+//! records again.
+//!
+//! A save point makes the folder complete without the log: every open
+//! bucket that holds entries is written as a bucket file, the bucket files
+//! written since the last save point are forced to disk, the state of the
+//! store is written into the folder as the store list and forced to disk,
+//! and then the log is started again, empty. The list holds every bucket
+//! file with its key range, the owned ranges of the open buckets, the next
+//! bucket id and the next sequence number. Its format is described in
+//! `store_list.rs`. [`Store::close`] is a save point, and the store makes
+//! one by itself when the log has grown past [`Options::max_log_bytes`].
+//!
+//! The list is written only at a save point. When a full bucket is flushed,
+//! the entries of the other open buckets are still in memory only, so the
+//! log cannot be cut at a flush. Between two save points the folder
+//! therefore holds bucket files that the list does not name. Their entries
+//! are all in the log. `open` removes those files and writes them again
+//! from the log.
 //!
 //! # The files in the folder, and their temporary names
 //!
@@ -28,7 +48,11 @@
 //! real name        temporary name       what
 //! bucket-000001    bucket-000001.tmp    the bucket file of the bucket 1
 //! store-list       store-list.tmp       the list of the store's state
+//! store-log        none                 the log
 //! ```
+//!
+//! The log is not written under a temporary name: records are added to its
+//! end, and a record that is cut short is found by its checksum.
 //!
 //! The name of a bucket file is `bucket-` and the bucket id in decimal
 //! digits, at least six of them. Its temporary name is that name with
@@ -46,8 +70,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pli_engine::{
-    read_bucket_file, write_bucket_file, Bucket, BucketId, Interval, IntervalIndex,
-    BUCKET_FILE_TEMPORARY_SUFFIX,
+    read_bucket_file, read_log, write_bucket_file, Bucket, BucketId, Interval, IntervalIndex,
+    LogError, LogRecord, LogWriter, BUCKET_FILE_TEMPORARY_SUFFIX,
 };
 
 use crate::store_list::{self, read_store_list, write_store_list, StoreList};
@@ -55,6 +79,9 @@ use crate::{Error, Options};
 
 /// What the name of every bucket file starts with. The bucket id follows.
 const BUCKET_FILE_PREFIX: &str = "bucket-";
+
+/// The name of the log in the store's folder.
+const LOG_FILE_NAME: &str = "store-log";
 
 /// Counts of a store since it was opened, from [`Store::counts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +94,10 @@ pub struct Counts {
     pub files_read_by_scan: u64,
     /// The bucket files of the store on disk now.
     pub bucket_files: u64,
+    /// The records of the log that [`Store::open`] applied: the puts and
+    /// deletes that were in the log and not yet in the list of the store's
+    /// state. It is 0 for a new store and for one that was closed.
+    pub log_records_applied: u64,
 }
 
 /// A bucket in memory that new entries go into, and the part of the key
@@ -89,20 +120,30 @@ struct OpenBucket {
 ///
 /// # What is safe
 ///
-/// Data is safe after [`Store::close`] has returned: `close` writes the open
-/// buckets and the list of the store's state into the folder and forces
-/// them to disk, and [`Store::open`] on that folder gives the same data
-/// back.
+/// A put or a delete that returned without an error is in the log of the
+/// store, and it survives the program ending in any way: a crash, a kill, or
+/// a store that is dropped without [`Store::close`]. [`Store::open`] on the
+/// folder applies the records of the log again and gives the data back.
 ///
-/// No file of the store is ever half-written under its real name: every file
-/// is written under a temporary name and renamed when it is complete.
+/// The record has been handed to the operating system, but it has not been
+/// forced to disk. So a power cut, or a crash of the operating system, can
+/// still lose the last writes. An option to force every write to disk comes
+/// with a later change.
 ///
-/// Nothing else is safe yet. A store that is dropped, or whose program ends,
-/// without `close` loses everything that was written since it was opened,
-/// the entries that are already in bucket files included: the list in the
-/// folder is still the one of the close before, and those files are not in
-/// it. A store that was never closed has no list at all, and its folder
-/// cannot be opened again. Crash recovery is a later milestone.
+/// Data is safe from a power cut too after a save point: [`Store::close`],
+/// or the save point the store makes by itself when the log has grown past
+/// [`Options::max_log_bytes`]. A save point writes the open buckets and the
+/// list of the store's state into the folder and forces them to disk.
+///
+/// When a put or a delete returns an error from the log, nothing was
+/// written and the store is unchanged. When it returns an error after that,
+/// because a full bucket or a save point could not be written, its record
+/// is in the log and the entry is in the store.
+///
+/// No bucket file and no list is ever half-written under its real name:
+/// each is written under a temporary name and renamed when it is complete.
+/// The log is added to at its end, and a record that a crash cut short is
+/// found by its checksum and left out. It was never confirmed.
 #[derive(Debug)]
 pub struct Store {
     folder: PathBuf,
@@ -119,13 +160,24 @@ pub struct Store {
     /// Every bucket file with its key range, in ascending order of id. This
     /// is what the store list is written from.
     buckets: Vec<(BucketId, Interval)>,
-    /// The number of bucket files the store had when it was opened. The
-    /// files in `buckets` after them were written since then, and `close`
-    /// forces those to disk.
-    buckets_at_open: usize,
+    /// The number of bucket files the store had at its last save point, or
+    /// when it was opened. The files in `buckets` after them were written
+    /// since then, and the next save point forces those to disk.
+    buckets_at_save_point: usize,
     /// The sequence number of the last entry, a put or a delete. The first
     /// entry gets 1.
     last_sequence: u64,
+    /// The log. Every put and delete is added to it before it changes the
+    /// store in memory.
+    log: LogWriter,
+    /// The size of the log, in bytes, past which the store makes a save
+    /// point.
+    max_log_bytes: u64,
+    /// The records of the log that `open` applied.
+    log_records_applied: u64,
+    /// Makes the next write to the log fail, like a disk that is full.
+    #[cfg(test)]
+    fail_next_log_write: bool,
     /// The bucket files `get` has read since the store was opened.
     files_read_by_get: AtomicU64,
     /// The bucket files `scan` has read since the store was opened.
@@ -136,36 +188,58 @@ impl Store {
     /// Opens the store on `folder` with the default options.
     ///
     /// A missing folder is created, and a folder with no store in it gets a
-    /// new, empty store. A folder with the list that [`Store::close`] wrote
-    /// gives the closed store back: its bucket files go into the index with
-    /// the key ranges in the list, its open buckets own the ranges in the
-    /// list, so keys are routed as before, and bucket ids and sequence
-    /// numbers go on where the store stopped. No bucket file is read for
-    /// this. A list written before the store had several open buckets gives
-    /// one open bucket that owns every key.
+    /// new, empty store. A folder with a store gives that store back, with
+    /// everything a put or a delete had confirmed, whether the store was
+    /// closed or not:
     ///
-    /// Temporary files left in the folder by a write that did not finish are
-    /// removed: the file `store-list.tmp`, and every file named as a bucket
-    /// file with `.tmp` at the end, `bucket-000001.tmp` for example. No
-    /// other file is removed or changed. A temporary file is not a bucket
-    /// file, so a folder that holds nothing else of a store gets a new,
-    /// empty store.
+    /// 1. The list of the store's state, which the last save point wrote,
+    ///    is loaded: its bucket files go into the index with the key ranges
+    ///    in the list, and the open buckets own the ranges in the list. No
+    ///    bucket file is read for this. A list written before the store had
+    ///    several open buckets gives one open bucket that owns every key. A
+    ///    folder with a log and no list is a store that stopped before its
+    ///    first save point: it starts as a new store does.
+    /// 2. The log is read.
+    /// 3. The bucket files that the list does not name are removed: the
+    ///    store wrote them after its last save point, and their entries are
+    ///    all in the log. Only the names the store gives a bucket file are
+    ///    removed. The temporary files a write that did not finish left are
+    ///    removed too: the file `store-list.tmp`, and every file named as a
+    ///    bucket file with `.tmp` at the end, `bucket-000001.tmp` for
+    ///    example. No other file is removed or changed.
+    /// 4. Every complete record of the log whose sequence number is not
+    ///    below the next sequence number in the list is applied, in order,
+    ///    exactly as [`Store::put`] and [`Store::delete`] would, without
+    ///    adding it to the log again. A full bucket is written to disk as
+    ///    it was before. [`Counts::log_records_applied`] is their number.
     ///
-    /// It is an error, and nothing in the folder is changed, when the folder
-    /// holds bucket files but no list, when the list is damaged, cut short
-    /// or of an unknown version, and when the list names a bucket file that
-    /// is missing.
+    /// The log is kept, and new records follow it. A damaged or half-written
+    /// end, which a crash in the middle of a write leaves, is cut off first:
+    /// that write was never confirmed. Bucket ids and sequence numbers go on
+    /// where the store stopped.
+    ///
+    /// A folder with a list and no log is a store that was closed before the
+    /// store had a log. It opens as a closed store, and gets a log.
+    ///
+    /// These are errors, and nothing in the folder is changed: the folder
+    /// holds bucket files but neither a list nor a log, which is a store of
+    /// the format before the log that was not closed
+    /// ([`Error::MissingList`]); the list is damaged, cut short or of an
+    /// unknown version ([`Error::StoreList`]); the list names a bucket file
+    /// that is missing ([`Error::MissingBucketFile`]); the log has a wrong
+    /// marker or an unknown version ([`Error::Log`]). Files are removed only
+    /// after the list and the log have been read without an error.
     pub fn open(folder: impl AsRef<Path>) -> Result<Store, Error> {
         Store::open_with(folder, Options::default())
     }
 
     /// Opens the store on `folder` as [`Store::open`] does, with these
-    /// options. A bucket capacity of 0 is an error, and so is a limit of 0
-    /// open buckets.
+    /// options. A bucket capacity of 0 is an error, and so are a limit of 0
+    /// open buckets and a log size of 0 bytes.
     ///
-    /// The owned ranges of a closed store are kept as they are, also when
-    /// there are more of them than `max_open_buckets` now allows. Then no
-    /// range is split any further.
+    /// The owned ranges of a store are kept as they are, also when there
+    /// are more of them than `max_open_buckets` now allows. Then no range
+    /// is split any further.
     pub fn open_with(folder: impl AsRef<Path>, options: Options) -> Result<Store, Error> {
         if options.bucket_capacity == 0 {
             return Err(Error::ZeroBucketCapacity);
@@ -173,16 +247,29 @@ impl Store {
         if options.max_open_buckets == 0 {
             return Err(Error::ZeroMaxOpenBuckets);
         }
+        if options.max_log_bytes == 0 {
+            return Err(Error::ZeroMaxLogBytes);
+        }
         let folder = folder.as_ref();
         fs::create_dir_all(folder)?;
-        let list = match read_store_list(folder)? {
+        let list = read_store_list(folder)?;
+        let log_path = folder.join(LOG_FILE_NAME);
+        // The records of the log, or `None` when the folder has no log.
+        let logged = match read_log(&log_path) {
+            Ok(contents) => Some(contents.records),
+            Err(LogError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let list = match list {
             Some(list) => list,
             None => {
-                for entry in fs::read_dir(folder)? {
-                    let name = entry?.file_name();
-                    let name = name.to_string_lossy();
-                    if name.starts_with(BUCKET_FILE_PREFIX) && !is_temporary_name(&name) {
-                        return Err(Error::MissingList);
+                if logged.is_none() {
+                    for entry in fs::read_dir(folder)? {
+                        let name = entry?.file_name();
+                        let name = name.to_string_lossy();
+                        if name.starts_with(BUCKET_FILE_PREFIX) && !is_temporary_name(&name) {
+                            return Err(Error::MissingList);
+                        }
                     }
                 }
                 StoreList {
@@ -201,8 +288,11 @@ impl Store {
             }
             index.insert(interval, id);
         }
-        remove_temporary_files(folder)?;
-        Ok(Store {
+        // The list and the log have been read: from here the folder changes.
+        remove_leftover_files(folder, &list.buckets)?;
+        let log = LogWriter::open(&log_path)?;
+        let first_sequence = list.next_sequence;
+        let mut store = Store {
             folder: folder.to_path_buf(),
             bucket_capacity: options.bucket_capacity,
             max_open_buckets: options.max_open_buckets,
@@ -216,21 +306,48 @@ impl Store {
                 .collect(),
             next_bucket_id: list.next_bucket_id,
             index,
-            buckets_at_open: list.buckets.len(),
+            buckets_at_save_point: list.buckets.len(),
             buckets: list.buckets,
-            last_sequence: list.next_sequence - 1,
+            last_sequence: first_sequence - 1,
+            log,
+            max_log_bytes: options.max_log_bytes,
+            log_records_applied: 0,
+            #[cfg(test)]
+            fail_next_log_write: false,
             files_read_by_get: AtomicU64::new(0),
             files_read_by_scan: AtomicU64::new(0),
-        })
+        };
+        for record in logged.unwrap_or_default() {
+            let (key, sequence, value) = match &record {
+                LogRecord::Put {
+                    key,
+                    sequence,
+                    value,
+                } => (*key, *sequence, Some(value.as_slice())),
+                LogRecord::Delete { key, sequence } => (*key, *sequence, None),
+            };
+            // A record below the list's next sequence number is in a bucket
+            // file the list names: the store stopped between writing the
+            // list and starting the log again.
+            if sequence >= first_sequence {
+                store.apply(key, sequence, value)?;
+                store.log_records_applied += 1;
+            }
+        }
+        Ok(store)
     }
 
     /// Stores `value` under `key`. A key can be put again with a new value:
     /// from then on [`Store::get`] returns only the newest one.
     ///
-    /// The entry gets the next sequence number and goes into the open bucket
-    /// that owns the key. When that fills the bucket, the bucket is written
-    /// to disk, and its range is split in two while the store has fewer open
-    /// buckets than [`Options::max_open_buckets`].
+    /// The entry gets the next sequence number. Its record is first added
+    /// to the log, with one write to the file, and only then the entry goes
+    /// into the open bucket that owns the key. When the log cannot be
+    /// written, the error is returned and the store is unchanged. When the
+    /// entry fills the bucket, the bucket is written to disk, and its range
+    /// is split in two while the store has fewer open buckets than
+    /// [`Options::max_open_buckets`]. When the log has grown past
+    /// [`Options::max_log_bytes`], the store then makes a save point.
     ///
     /// An old value is not removed. It stays where it is, in an open bucket
     /// or in its bucket file on disk, until buckets are merged in a later
@@ -244,9 +361,10 @@ impl Store {
     /// key that was never put, or that is deleted already, is not an error.
     ///
     /// A delete is written like a put, as an entry that says "this key is
-    /// gone". The entry gets the next sequence number and goes into the open
-    /// bucket that owns the key, and it can fill that bucket, which is then
-    /// written to disk as after a put. No bucket file is changed.
+    /// gone". The entry gets the next sequence number, its record is added
+    /// to the log first, and it goes into the open bucket that owns the key.
+    /// It can fill that bucket, which is then written to disk as after a
+    /// put. No bucket file is changed.
     ///
     /// So a delete does not give space back. The delete entry takes a place
     /// itself, and the values of the key stay where they are, in an open
@@ -256,17 +374,52 @@ impl Store {
         self.add(key, None)
     }
 
-    /// Adds an entry for `key` with the next sequence number to the open
-    /// bucket that owns the key: a put with `Some` value, or a delete with
-    /// `None`. Writes the bucket to disk when that fills it.
+    /// Adds an entry for `key` with the next sequence number: a put with
+    /// `Some` value, or a delete with `None`. The record goes into the log
+    /// first, and then the entry into the store, as [`Store::apply`] does
+    /// it. Makes a save point when the log has grown past its limit.
     fn add(&mut self, key: u64, value: Option<&[u8]>) -> Result<(), Error> {
-        let mut at = self.owner(key);
-        // Only after an earlier write of the full bucket failed.
+        // Only after an earlier write of the full bucket failed. It is done
+        // before the record is logged, so that an error here leaves the
+        // store unchanged.
+        let at = self.owner(key);
         if self.open[at].bucket.is_full() {
             self.flush_full(at)?;
-            at = self.owner(key);
         }
         let sequence = self.last_sequence + 1;
+        let record = match value {
+            Some(value) => LogRecord::Put {
+                key,
+                sequence,
+                value: value.to_vec(),
+            },
+            None => LogRecord::Delete { key, sequence },
+        };
+        self.append_to_log(&record)?;
+        self.apply(key, sequence, value)?;
+        if self.log.file_len() > self.max_log_bytes {
+            self.save_point()?;
+        }
+        Ok(())
+    }
+
+    /// Adds one record to the log, with one write to the file.
+    fn append_to_log(&mut self, record: &LogRecord) -> Result<(), Error> {
+        #[cfg(test)]
+        if mem::take(&mut self.fail_next_log_write) {
+            return Err(io::Error::other("the test made the write to the log fail").into());
+        }
+        self.log.append(std::slice::from_ref(record))?;
+        Ok(())
+    }
+
+    /// Puts an entry for `key` with this sequence number into the open
+    /// bucket that owns the key: a put with `Some` value, or a delete with
+    /// `None`. Writes the bucket to disk when that fills it. Nothing is
+    /// added to the log: the record is there already, from [`Store::add`]
+    /// or from before the store was opened.
+    fn apply(&mut self, key: u64, sequence: u64, value: Option<&[u8]>) -> Result<(), Error> {
+        let at = self.owner(key);
         let bucket = &mut self.open[at].bucket;
         match value {
             Some(value) => bucket.insert(key, sequence, value),
@@ -337,20 +490,24 @@ impl Store {
             .collect())
     }
 
-    /// Closes the store, and makes its data safe.
+    /// Closes the store with a save point.
     ///
     /// Every open bucket that holds entries is written as a bucket file, in
     /// ascending order of the owned ranges. No range is split for this.
     /// Then the list of the store's state is written into the folder, with
-    /// the owned ranges, in place of the list of an earlier close. When
-    /// `close` has returned without an error, [`Store::open`] on the folder
-    /// gives the data back, and routes keys as this store did.
+    /// the owned ranges, in place of the list of the save point before, and
+    /// the log is started again, empty. When `close` has returned without
+    /// an error, [`Store::open`] on the folder gives the data back without
+    /// a record of the log, and routes keys as this store did.
+    ///
+    /// A store that is dropped without `close` makes no save point. That is
+    /// the same as a crash: `open` gives the data back from the log.
     ///
     /// # What is forced to disk
     ///
     /// Before `close` returns it forces to disk, in this order:
     ///
-    /// 1. every bucket file written since the store was opened, the ones
+    /// 1. every bucket file written since the last save point, the ones
     ///    written when a bucket was full and the ones `close` wrote itself;
     /// 2. the list of the store's state, before it gets its real name;
     /// 3. the folder itself, which is what makes the new names of the files
@@ -359,13 +516,26 @@ impl Store {
     /// The third step is left out on Windows: a folder cannot be forced to
     /// disk there. On Linux and macOS it is done.
     ///
-    /// When forcing fails, `close` returns the error, and the data is not
-    /// safe.
+    /// When forcing fails, `close` returns the error, and the data is as
+    /// safe as it was before: it is in the log.
     pub fn close(mut self) -> Result<(), Error> {
+        self.save_point()
+    }
+
+    /// Makes the folder complete without the log: writes every open bucket
+    /// that holds entries as a bucket file, forces the bucket files written
+    /// since the last save point to disk, writes the list of the store's
+    /// state and forces it and the folder to disk, and then starts the log
+    /// again, empty.
+    ///
+    /// The log is cut last. A store that stops before that has the new list
+    /// and the old log, whose records are all below the list's next
+    /// sequence number, and `open` leaves them out.
+    fn save_point(&mut self) -> Result<(), Error> {
         for at in 0..self.open.len() {
             self.write(at)?;
         }
-        for path in self.written_since_open() {
+        for path in self.written_since_save_point() {
             // Opened for writing: Windows forces a file to disk only then.
             OpenOptions::new().write(true).open(path)?.sync_all()?;
         }
@@ -373,29 +543,33 @@ impl Store {
             open_ranges: self.open.iter().map(|open| open.range).collect(),
             next_bucket_id: self.next_bucket_id,
             next_sequence: self.last_sequence + 1,
-            buckets: self.buckets,
+            buckets: self.buckets.clone(),
         };
         write_store_list(&self.folder, &list)?;
         sync_folder(&self.folder)?;
+        self.buckets_at_save_point = self.buckets.len();
+        self.log.clear()?;
         Ok(())
     }
 
-    /// The paths of the bucket files written since the store was opened.
-    fn written_since_open(&self) -> Vec<PathBuf> {
-        self.buckets[self.buckets_at_open..]
+    /// The paths of the bucket files written since the last save point, or
+    /// since the store was opened.
+    fn written_since_save_point(&self) -> Vec<PathBuf> {
+        self.buckets[self.buckets_at_save_point..]
             .iter()
             .map(|&(id, _)| self.bucket_path(id))
             .collect()
     }
 
     /// Returns the counts of this store since it was opened: the bucket
-    /// files read by [`Store::get`] and by [`Store::scan`], and the bucket
-    /// files on disk.
+    /// files read by [`Store::get`] and by [`Store::scan`], the bucket files
+    /// on disk, and the records of the log that [`Store::open`] applied.
     pub fn counts(&self) -> Counts {
         Counts {
             files_read_by_get: self.files_read_by_get.load(Ordering::Relaxed),
             files_read_by_scan: self.files_read_by_scan.load(Ordering::Relaxed),
             bucket_files: self.buckets.len() as u64,
+            log_records_applied: self.log_records_applied,
         }
     }
 
@@ -440,13 +614,8 @@ impl Store {
         };
         let id = BucketId(self.next_bucket_id);
         let path = self.bucket_path(id);
-        // A file can be there under this id: a store that was opened on this
-        // folder and not closed wrote it, and the store list does not name
-        // it. Its entries are lost already, so this bucket takes its place.
-        match fs::remove_file(&path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
+        // No file is there under this id: `open` removed the bucket files
+        // that the list did not name.
         write_bucket_file(path, &self.open[at].bucket)?;
         self.index.insert(interval, id);
         self.buckets.push((id, interval));
@@ -499,34 +668,40 @@ fn bucket_file_name(id: BucketId) -> String {
     format!("{BUCKET_FILE_PREFIX}{:06}", id.0)
 }
 
-/// Whether `name` is a temporary name this store uses: the temporary name
-/// of the store list, or a name [`bucket_file_name`] gives, with the
-/// temporary suffix at its end. A name with too few digits, with a zero
-/// more than the padding needs, or with a number too large for an
-/// identifier is not one: this store never writes it.
-fn is_temporary_name(name: &str) -> bool {
-    if name == store_list::TEMPORARY_FILE_NAME {
-        return true;
-    }
-    name.strip_prefix(BUCKET_FILE_PREFIX)
-        .and_then(|rest| rest.strip_suffix(BUCKET_FILE_TEMPORARY_SUFFIX))
-        .and_then(|digits| digits.parse::<u64>().ok())
-        .is_some_and(|id| {
-            name == format!(
-                "{}{BUCKET_FILE_TEMPORARY_SUFFIX}",
-                bucket_file_name(BucketId(id))
-            )
-        })
+/// The bucket id in `name`, when it is the name [`bucket_file_name`] gives
+/// a bucket. A name with too few digits, with a zero more than the padding
+/// needs, or with a number too large for an identifier is not one: this
+/// store never writes it.
+fn bucket_id_of(name: &str) -> Option<BucketId> {
+    let id = BucketId(name.strip_prefix(BUCKET_FILE_PREFIX)?.parse().ok()?);
+    (name == bucket_file_name(id)).then_some(id)
 }
 
-/// Removes the temporary files a write that did not finish left in
-/// `folder`: the files with a temporary name this store uses. Nothing else
-/// is removed, and a folder with such a name is left alone.
-fn remove_temporary_files(folder: &Path) -> io::Result<()> {
+/// Whether `name` is a temporary name this store uses: the temporary name
+/// of the store list, or a name [`bucket_file_name`] gives, with the
+/// temporary suffix at its end.
+fn is_temporary_name(name: &str) -> bool {
+    name == store_list::TEMPORARY_FILE_NAME
+        || name
+            .strip_suffix(BUCKET_FILE_TEMPORARY_SUFFIX)
+            .is_some_and(|real| bucket_id_of(real).is_some())
+}
+
+/// Removes from `folder` what a store that stopped without a save point
+/// left there: the temporary files of a write that did not finish, and the
+/// bucket files that are not in `named`, the bucket files of the list, in
+/// ascending order of id. Only files with a name this store uses are
+/// removed, and a folder with such a name is left alone.
+fn remove_leftover_files(folder: &Path, named: &[(BucketId, Interval)]) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
-        let is_temporary = entry.file_name().to_str().is_some_and(is_temporary_name);
-        if is_temporary && entry.file_type()?.is_file() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_unnamed_bucket_file = bucket_id_of(name)
+            .is_some_and(|id| named.binary_search_by_key(&id.0, |&(id, _)| id.0).is_err());
+        if (is_temporary_name(name) || is_unnamed_bucket_file) && entry.file_type()?.is_file() {
             fs::remove_file(entry.path())?;
         }
     }
@@ -593,18 +768,27 @@ mod tests {
         let options = Options {
             bucket_capacity,
             max_open_buckets,
+            ..Options::default()
         };
         Store::open_with(folder.path(), options).expect("open the store")
     }
 
-    /// The names of the files in the folder, sorted.
-    fn files(folder: &tempfile::TempDir) -> Vec<String> {
+    /// The names of all files in the folder, the log too, sorted.
+    fn all_files(folder: &tempfile::TempDir) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(folder.path())
             .expect("read the folder")
             .map(|entry| entry.expect("a folder entry").file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .collect();
         names.sort();
+        names
+    }
+
+    /// The names of the files in the folder beside the log, sorted. The log
+    /// is there from the first open on, and has its own tests.
+    fn files(folder: &tempfile::TempDir) -> Vec<String> {
+        let mut names = all_files(folder);
+        names.retain(|name| name != LOG_FILE_NAME);
         names
     }
 
@@ -682,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_written_while_the_bucket_is_not_full_and_the_store_is_open() {
+    fn no_bucket_file_is_written_while_the_bucket_is_not_full_and_the_store_is_open() {
         let folder = folder();
         let mut store = open(&folder);
         store.put(5, b"five").expect("put");
@@ -761,7 +945,7 @@ mod tests {
 
     /// The name and the bytes of every file in the folder.
     fn contents(folder: &tempfile::TempDir) -> Vec<(String, Vec<u8>)> {
-        files(folder)
+        all_files(folder)
             .into_iter()
             .map(|name| {
                 let bytes = fs::read(folder.path().join(&name)).expect("read the file");
@@ -832,21 +1016,31 @@ mod tests {
         assert_eq!(store.get(99).expect("get"), None);
     }
 
+    /// Removes the log from the folder: what is left is a folder as the
+    /// code before the log wrote it.
+    fn remove_log(folder: &tempfile::TempDir) {
+        fs::remove_file(folder.path().join(LOG_FILE_NAME)).expect("remove the log");
+    }
+
     #[test]
-    fn open_refuses_bucket_files_without_a_list() {
+    fn open_refuses_bucket_files_with_neither_a_list_nor_a_log() {
         let folder = folder();
         closed_store(&folder);
         fs::remove_file(folder.path().join(store_list::FILE_NAME)).expect("remove the list");
+        remove_log(&folder);
         assert!(matches!(refused(&folder), Error::MissingList));
     }
 
     #[test]
-    fn open_refuses_the_bucket_files_of_a_store_that_was_never_closed() {
+    fn open_refuses_the_bucket_files_of_an_earlier_store_that_was_never_closed() {
+        // The code before the log left bucket files and nothing else when a
+        // store was dropped.
         let folder = folder();
         let mut store = open_with_capacity(&folder, 1);
         store.put(7, b"seven").expect("put");
         drop(store);
-        assert_eq!(files(&folder), ["bucket-000001"]);
+        remove_log(&folder);
+        assert_eq!(all_files(&folder), ["bucket-000001"]);
         assert!(matches!(refused(&folder), Error::MissingList));
         let with_options = Store::open_with(folder.path(), Options::default());
         assert!(matches!(with_options, Err(Error::MissingList)));
@@ -904,35 +1098,569 @@ mod tests {
         assert!(matches!(&error, Error::MissingBucketFile(name) if name == "bucket-000001"));
     }
 
+    /// The records of the log in the folder.
+    fn logged(folder: &tempfile::TempDir) -> Vec<LogRecord> {
+        let contents = read_log(folder.path().join(LOG_FILE_NAME)).expect("read the log");
+        assert!(!contents.damaged_end);
+        contents.records
+    }
+
+    fn put_record(key: u64, sequence: u64, value: &[u8]) -> LogRecord {
+        LogRecord::Put {
+            key,
+            sequence,
+            value: value.to_vec(),
+        }
+    }
+
+    /// The bytes of the log file of a store.
+    fn log_bytes(folder: &tempfile::TempDir) -> Vec<u8> {
+        fs::read(folder.path().join(LOG_FILE_NAME)).expect("read the log")
+    }
+
+    /// The length of a log with no record: its header.
+    const EMPTY_LOG_LEN: usize = 12;
+
     #[test]
-    fn a_store_dropped_without_close_loses_what_was_written_since_it_was_opened() {
+    fn a_store_dropped_without_close_has_what_was_written_since_it_was_opened() {
         let folder = folder();
         closed_store(&folder);
         let mut store = open_with_capacity(&folder, 2);
-        store.put(10, b"lost").expect("put");
-        store.put(70, b"lost").expect("put");
-        store.put(80, b"lost").expect("put");
+        store.put(10, b"kept").expect("put");
+        store.put(70, b"v70").expect("put");
+        store.put(80, b"v80").expect("put");
         drop(store);
-        // The bucket file of the lost entries is there. The list is the old
-        // one and does not name it.
+        // The bucket file of the first two entries is there. The list is
+        // the old one and does not name it.
         assert_eq!(entries_of(&folder, "bucket-000003"), [(10, 4), (70, 5)]);
+        let list = read_store_list(folder.path()).expect("read the list");
+        assert_eq!(list.expect("a list").next_bucket_id, 3);
 
         let mut store = open_with_capacity(&folder, 2);
+        assert_eq!(store.counts().log_records_applied, 3);
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[
+                (10, "kept"),
+                (20, "v20"),
+                (30, "v30"),
+                (70, "v70"),
+                (80, "v80")
+            ])
+        );
+        // The file was written again from the log, as it was, and the store
+        // goes on where it stopped: the entry of key 80 is in memory, and
+        // the next ids and sequence numbers follow.
+        assert_eq!(entries_of(&folder, "bucket-000003"), [(10, 4), (70, 5)]);
+        assert_eq!(store.next_bucket_id, 4);
+        assert_eq!(store.last_sequence, 6);
+        assert_eq!(store.open[0].bucket.len(), 1);
+        store.put(40, b"v40").expect("put");
+        assert_eq!(entries_of(&folder, "bucket-000004"), [(80, 6), (40, 7)]);
+        store.close().expect("close");
+        let store = open(&folder);
+        assert_eq!(store.counts().log_records_applied, 0);
+        assert_eq!(store.scan(range(0, u64::MAX)).expect("scan").len(), 6);
+    }
+
+    #[test]
+    fn a_put_and_a_delete_are_in_the_log_before_they_return() {
+        let folder = folder();
+        let mut store = open(&folder);
+        assert_eq!(all_files(&folder), [LOG_FILE_NAME]);
+        assert_eq!(logged(&folder), []);
+        store.put(5, b"five").expect("put");
+        assert_eq!(logged(&folder), [put_record(5, 1, b"five")]);
+        store.delete(5).expect("delete");
+        store.put(6, b"").expect("put");
+        let delete = LogRecord::Delete {
+            key: 5,
+            sequence: 2,
+        };
+        assert_eq!(
+            logged(&folder),
+            [put_record(5, 1, b"five"), delete, put_record(6, 3, b"")]
+        );
+    }
+
+    #[test]
+    fn a_write_adds_exactly_its_record_to_the_end_of_the_log() {
+        // The bytes of one record: 8 of length and checksum, 17 of kind, key
+        // and sequence number, and the value.
+        let folder = folder();
+        let mut store = open(&folder);
+        store.put(5, b"five").expect("put");
+        let one = log_bytes(&folder);
+        assert_eq!(one.len(), EMPTY_LOG_LEN + 8 + 17 + 4);
+        store.delete(5).expect("delete");
+        let two = log_bytes(&folder);
+        assert_eq!(two.len(), one.len() + 8 + 17);
+        assert_eq!(two[..one.len()], one[..]);
+    }
+
+    #[test]
+    fn a_write_that_cannot_be_logged_returns_the_error_and_changes_nothing() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        store.put(1, b"one").expect("put");
+        let log_before = log_bytes(&folder);
+
+        store.fail_next_log_write = true;
+        assert!(matches!(store.put(2, b"two"), Err(Error::Io(_))));
+        store.fail_next_log_write = true;
+        assert!(matches!(store.delete(1), Err(Error::Io(_))));
+        // Nothing is in the log, in memory or on disk, and no sequence
+        // number was used.
+        assert_eq!(log_bytes(&folder), log_before);
+        assert_eq!(store.last_sequence, 1);
+        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(files(&folder), [] as [&str; 0]);
+        assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
+        assert_eq!(store.get(2).expect("get"), None);
+
+        // The next write gets the sequence number the failed one had.
+        store.put(3, b"three").expect("put");
+        assert_eq!(entries_of(&folder, "bucket-000001"), [(1, 1), (3, 2)]);
+        drop(store);
+        let store = open(&folder);
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[(1, "one"), (3, "three")])
+        );
+    }
+
+    #[test]
+    fn dropping_a_store_makes_no_save_point() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        for key in [10u64, 20, 30] {
+            store.put(key, b"value").expect("put");
+        }
+        drop(store);
+        // No list, no file of the open bucket, and the log holds all three.
+        assert_eq!(all_files(&folder), ["bucket-000001", LOG_FILE_NAME]);
+        assert_eq!(logged(&folder).len(), 3);
+    }
+
+    #[test]
+    fn close_is_a_save_point_and_leaves_an_empty_log() {
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        for key in [10u64, 20, 30] {
+            store.put(key, b"value").expect("put");
+        }
+        assert_eq!(logged(&folder).len(), 3);
+        store.close().expect("close");
+        assert_eq!(
+            all_files(&folder),
+            [
+                "bucket-000001",
+                "bucket-000002",
+                store_list::FILE_NAME,
+                LOG_FILE_NAME
+            ]
+        );
+        assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
+        assert_eq!(logged(&folder), []);
+        assert_eq!(open(&folder).counts().log_records_applied, 0);
+    }
+
+    /// A store with a capacity of 4, up to 2 open buckets and this limit of
+    /// the log.
+    fn open_with_log_limit(folder: &tempfile::TempDir, max_log_bytes: u64) -> Store {
+        let options = Options {
+            bucket_capacity: 4,
+            max_open_buckets: 2,
+            max_log_bytes,
+        };
+        Store::open_with(folder.path(), options).expect("open the store")
+    }
+
+    #[test]
+    fn the_store_makes_a_save_point_when_the_log_has_grown_past_the_limit() {
+        // A put with a value of 5 bytes is a record of 30 bytes. With the
+        // header of 12 bytes, the log is 102 bytes after three of them, and
+        // 132 after four.
+        let folder = folder();
+        let mut store = open_with_log_limit(&folder, 102);
+        for key in [10u64, 20, 30] {
+            store.put(key, b"value").expect("put");
+        }
+        // At the limit, not past it: no save point.
+        assert_eq!(log_bytes(&folder).len(), 102);
+        assert_eq!(all_files(&folder), [LOG_FILE_NAME]);
+        assert_eq!(store.buckets_at_save_point, 0);
+
+        // The fourth put fills the bucket, which is flushed and split, and
+        // leaves the log past the limit: the save point writes the list and
+        // starts the log again.
+        store.put(40, b"value").expect("put");
+        assert_eq!(
+            all_files(&folder),
+            ["bucket-000001", store_list::FILE_NAME, LOG_FILE_NAME]
+        );
+        assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
+        assert_eq!(store.buckets_at_save_point, 1);
+        let expected = StoreList {
+            buckets: vec![(BucketId(1), range(10, 40))],
+            open_ranges: vec![range(0, 29), range(30, u64::MAX)],
+            next_bucket_id: 2,
+            next_sequence: 5,
+        };
+        let list = read_store_list(folder.path()).expect("read the list");
+        assert_eq!(list, Some(expected));
+
+        // Four more puts, two for each open bucket: the save point writes
+        // both open buckets, though neither is full, and they stay open
+        // with their ranges.
+        for key in [1u64, 50, 2, 60] {
+            store.put(key, b"value").expect("put");
+        }
+        assert_eq!(entries_of(&folder, "bucket-000002"), [(1, 5), (2, 7)]);
+        assert_eq!(entries_of(&folder, "bucket-000003"), [(50, 6), (60, 8)]);
+        assert_eq!(owned(&store), [range(0, 29), range(30, u64::MAX)]);
+        assert!(store.open.iter().all(|open| open.bucket.is_empty()));
+        assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
+        assert!(store.written_since_save_point().is_empty());
+        let list = read_store_list(folder.path()).expect("read the list");
+        let list = list.expect("a list");
+        assert_eq!((list.next_bucket_id, list.next_sequence), (4, 9));
+        assert_eq!(list.buckets.len(), 3);
+
+        // The store works on after its save points, and a drop loses
+        // nothing: one record is in the log, the rest in the list.
+        store.put(3, b"three").expect("put");
+        drop(store);
+        let store = open_with_log_limit(&folder, 102);
+        assert_eq!(store.counts().log_records_applied, 1);
+        assert_eq!(store.scan(range(0, u64::MAX)).expect("scan").len(), 9);
+        assert_eq!(store.get(3).expect("get"), Some(b"three".to_vec()));
+    }
+
+    #[test]
+    fn a_log_size_of_zero_is_refused() {
+        let folder = folder();
+        let options = Options {
+            max_log_bytes: 0,
+            ..Options::default()
+        };
+        let result = Store::open_with(folder.path(), options);
+        assert!(matches!(result, Err(Error::ZeroMaxLogBytes)));
+        assert_eq!(all_files(&folder), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn open_applies_the_log_of_a_store_that_never_made_a_save_point() {
+        let folder = folder();
+        let mut store = open_with_buckets(&folder, 2, 2);
+        // The first two fill a bucket, whose range is split at 20.
+        for key in [10u64, 20, 5, 30] {
+            store.put(key, format!("v{key}").as_bytes()).expect("put");
+        }
+        store.delete(10).expect("delete");
+        let ranges = owned(&store);
+        drop(store);
+        assert_eq!(
+            all_files(&folder),
+            ["bucket-000001", "bucket-000002", LOG_FILE_NAME]
+        );
+        let log_before = log_bytes(&folder);
+
+        let mut store = open_with_buckets(&folder, 2, 2);
+        assert_eq!(store.counts().log_records_applied, 5);
+        // Everything is as it was when the store was dropped: the files,
+        // the ranges, the entry in memory, the ids and sequence numbers.
+        assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
+        assert_eq!(entries_of(&folder, "bucket-000001"), [(10, 1), (20, 2)]);
+        assert_eq!(entries_of(&folder, "bucket-000002"), [(5, 3), (10, 5)]);
+        assert_eq!(owned(&store), ranges);
+        assert_eq!(store.open[1].bucket.len(), 1);
+        assert_eq!(store.next_bucket_id, 3);
+        assert_eq!(store.last_sequence, 5);
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[(5, "v5"), (20, "v20"), (30, "v30")])
+        );
+        // The log is kept, and no record was added to it again. New records
+        // follow it.
+        assert_eq!(log_bytes(&folder), log_before);
+        store.put(40, b"v40").expect("put");
+        assert_eq!(logged(&folder).len(), 6);
+        assert_eq!(logged(&folder)[5], put_record(40, 6, b"v40"));
+        assert_eq!(entries_of(&folder, "bucket-000003"), [(30, 4), (40, 6)]);
+    }
+
+    #[test]
+    fn open_leaves_out_the_records_below_the_next_sequence_number_of_the_list() {
+        // A store that stopped inside a save point, after the list was
+        // written and before the log was started again: the new list, and
+        // the log as it was before the close.
+        let folder = folder();
+        let mut store = open_with_capacity(&folder, 2);
+        for key in [10u64, 30, 20] {
+            store.put(key, format!("v{key}").as_bytes()).expect("put");
+        }
+        let log_before = log_bytes(&folder);
+        store.close().expect("close");
+        fs::write(folder.path().join(LOG_FILE_NAME), &log_before).expect("put the log back");
+        let before = contents(&folder);
+
+        let mut store = open_with_capacity(&folder, 2);
+        assert_eq!(store.counts().log_records_applied, 0);
+        assert_eq!(contents(&folder), before);
+        assert!(store.open[0].bucket.is_empty());
+        assert_eq!(store.next_bucket_id, 3);
+        assert_eq!(store.last_sequence, 3);
+
+        // New records follow the old ones, and only they are applied.
+        store.put(40, b"v40").expect("put");
+        drop(store);
+        assert_eq!(logged(&folder).len(), 4);
+        let store = open_with_capacity(&folder, 2);
+        assert_eq!(store.counts().log_records_applied, 1);
+        assert_eq!(store.open[0].bucket.len(), 1);
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[(10, "v10"), (20, "v20"), (30, "v30"), (40, "v40")])
+        );
+    }
+
+    #[test]
+    fn open_removes_the_bucket_files_the_list_does_not_name_and_no_other_file() {
+        let folder = folder();
+        closed_store(&folder);
+        let mut store = open_with_capacity(&folder, 1);
+        store.put(40, b"v40").expect("put");
+        store.put(50, b"v50").expect("put");
+        drop(store);
+        assert_eq!(
+            files(&folder),
+            [
+                "bucket-000001",
+                "bucket-000002",
+                "bucket-000003",
+                "bucket-000004",
+                store_list::FILE_NAME
+            ]
+        );
+        // Names close to the names of bucket files, which the store never
+        // gives one, and a folder with the name of a bucket file.
+        let not_ours = [
+            "bucket-7",
+            "bucket-0000007",
+            "bucket-000007.bak",
+            "bucket-99999999999999999999999",
+        ];
+        for name in not_ours {
+            fs::write(folder.path().join(name), b"mine").expect("write a file");
+        }
+        fs::create_dir(folder.path().join("bucket-000009")).expect("create a folder");
+
+        // Opened with a larger capacity, the store does not write the two
+        // files again: its two entries wait in the open bucket.
+        let store = open_with_capacity(&folder, 4);
+        assert_eq!(store.counts().log_records_applied, 2);
+        let mut expected = vec![
+            "bucket-000001",
+            "bucket-000002",
+            "bucket-000009",
+            store_list::FILE_NAME,
+            LOG_FILE_NAME,
+        ];
+        expected.extend(not_ours);
+        expected.sort_unstable();
+        assert_eq!(all_files(&folder), expected);
+        for name in not_ours {
+            assert_eq!(fs::read(folder.path().join(name)).expect("read"), b"mine");
+        }
+        assert_eq!(store.open[0].bucket.len(), 2);
+        assert_eq!(store.next_bucket_id, 3);
+        assert_eq!(store.scan(range(0, u64::MAX)).expect("scan").len(), 5);
+    }
+
+    #[test]
+    fn no_bucket_id_is_used_twice_after_a_recovery() {
+        let folder = folder();
+        closed_store(&folder);
+        let mut store = open_with_capacity(&folder, 2);
+        for key in [40u64, 50, 60, 70, 80] {
+            store.put(key, b"value").expect("put");
+        }
+        drop(store);
+        let mut store = open_with_capacity(&folder, 2);
+        for key in [90u64, 100, 110] {
+            store.put(key, b"value").expect("put");
+        }
+        // Six files, each with its own entries, and the ids in a row.
+        let ids: Vec<u64> = store.buckets.iter().map(|&(id, _)| id.0).collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(store.next_bucket_id, 7);
+        assert_eq!(entries_of(&folder, "bucket-000003"), [(40, 4), (50, 5)]);
+        assert_eq!(entries_of(&folder, "bucket-000004"), [(60, 6), (70, 7)]);
+        assert_eq!(entries_of(&folder, "bucket-000005"), [(80, 8), (90, 9)]);
+        assert_eq!(entries_of(&folder, "bucket-000006"), [(100, 10), (110, 11)]);
+        store.close().expect("close");
+        let list = read_store_list(folder.path()).expect("read the list");
+        let list = list.expect("a list");
+        assert_eq!((list.next_bucket_id, list.next_sequence), (7, 12));
+    }
+
+    #[test]
+    fn open_cuts_a_damaged_end_off_the_log_and_new_records_follow_it() {
+        let folder = folder();
+        let mut store = open(&folder);
+        store.put(1, b"one").expect("put");
+        store.put(2, b"two").expect("put");
+        let whole = log_bytes(&folder);
+        store.put(3, b"three").expect("put");
+        drop(store);
+        // The last record is cut short: a crash in the middle of its write.
+        let cut = log_bytes(&folder);
+        let log = folder.path().join(LOG_FILE_NAME);
+        fs::write(&log, &cut[..cut.len() - 3]).expect("cut the log");
+
+        let mut store = open(&folder);
+        assert_eq!(store.counts().log_records_applied, 2);
+        assert_eq!(log_bytes(&folder), whole);
+        assert_eq!(store.get(3).expect("get"), None);
+        assert_eq!(store.last_sequence, 2);
+        store.put(4, b"four").expect("put");
+        drop(store);
+        assert_eq!(logged(&folder)[2], put_record(4, 3, b"four"));
+        let store = open(&folder);
+        assert_eq!(
+            store.scan(range(0, u64::MAX)).expect("scan"),
+            pairs(&[(1, "one"), (2, "two"), (4, "four")])
+        );
+    }
+
+    /// A store that was dropped with a list, a log of two records, a bucket
+    /// file the list does not name and a leftover temporary file.
+    fn dropped_store(folder: &tempfile::TempDir) {
+        closed_store(folder);
+        let mut store = open_with_capacity(folder, 2);
+        store.put(40, b"v40").expect("put");
+        store.put(50, b"v50").expect("put");
+        drop(store);
+        fs::write(folder.path().join("bucket-000004.tmp"), b"half").expect("a leftover");
+        assert_eq!(
+            all_files(folder),
+            [
+                "bucket-000001",
+                "bucket-000002",
+                "bucket-000003",
+                "bucket-000004.tmp",
+                store_list::FILE_NAME,
+                LOG_FILE_NAME
+            ]
+        );
+    }
+
+    #[test]
+    fn open_refuses_a_log_with_a_wrong_marker_and_changes_nothing() {
+        let folder = folder();
+        dropped_store(&folder);
+        let log = folder.path().join(LOG_FILE_NAME);
+        let mut bytes = fs::read(&log).expect("read the log");
+        bytes[0] ^= 0x01;
+        fs::write(&log, &bytes).expect("write the log");
+        let error = refused(&folder);
+        assert!(matches!(error, Error::Log(LogError::BadMarker)));
+        assert_eq!(
+            error.to_string(),
+            "the log of the store: the file is not a log file"
+        );
+    }
+
+    #[test]
+    fn open_refuses_a_log_with_an_unknown_version_and_changes_nothing() {
+        let folder = folder();
+        dropped_store(&folder);
+        let log = folder.path().join(LOG_FILE_NAME);
+        let mut bytes = fs::read(&log).expect("read the log");
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        fs::write(&log, &bytes).expect("write the log");
+        let error = refused(&folder);
+        assert!(matches!(error, Error::Log(LogError::UnknownVersion(2))));
+        assert_eq!(
+            error.to_string(),
+            "the log of the store: the log file has the unknown version 2"
+        );
+    }
+
+    #[test]
+    fn open_that_fails_on_the_list_changes_nothing_in_a_folder_with_a_log() {
+        let folder = folder();
+        dropped_store(&folder);
+        let list = folder.path().join(store_list::FILE_NAME);
+        let mut bytes = fs::read(&list).expect("read the list");
+        bytes[20] ^= 0x01;
+        fs::write(&list, &bytes).expect("write the list");
+        assert!(matches!(refused(&folder), Error::StoreList(_)));
+
+        // A list that names a missing bucket file: the bucket file that the
+        // list does not name, the leftover and the log stay as they are.
+        bytes[20] ^= 0x01;
+        fs::write(&list, &bytes).expect("write the list");
+        fs::remove_file(folder.path().join("bucket-000002")).expect("remove a bucket file");
+        assert!(matches!(refused(&folder), Error::MissingBucketFile(_)));
+    }
+
+    #[test]
+    fn a_store_closed_before_the_store_had_a_log_opens_as_before() {
+        let folder = folder();
+        closed_store(&folder);
+        remove_log(&folder);
+        let before = contents(&folder);
+
+        let mut store = open_with_capacity(&folder, 2);
+        assert_eq!(store.counts().log_records_applied, 0);
+        assert_eq!(store.next_bucket_id, 3);
+        assert_eq!(store.last_sequence, 3);
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
             pairs(&[(10, "v10"), (20, "v20"), (30, "v30")])
         );
-        // The next full bucket takes the place of the file that was left.
+        // The folder is as it was, with a new, empty log.
+        assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
+        assert_folder_is_as_before_with_a_log(&folder, &before);
+        // From here its writes survive a drop.
         store.put(40, b"v40").expect("put");
-        store.put(50, b"v50").expect("put");
-        assert_eq!(entries_of(&folder, "bucket-000003"), [(40, 4), (50, 5)]);
-        assert_eq!(store.get(70).expect("get"), None);
-        assert_eq!(store.get(10).expect("get"), Some(b"v10".to_vec()));
-        store.close().expect("close");
-        assert_eq!(
-            open(&folder).scan(range(0, u64::MAX)).expect("scan").len(),
-            5
-        );
+        drop(store);
+        let store = open_with_capacity(&folder, 2);
+        assert_eq!(store.counts().log_records_applied, 1);
+        assert_eq!(store.get(40).expect("get"), Some(b"v40".to_vec()));
+    }
+
+    /// Fails unless the folder holds `before` and the log, and nothing else.
+    fn assert_folder_is_as_before_with_a_log(
+        folder: &tempfile::TempDir,
+        before: &[(String, Vec<u8>)],
+    ) {
+        let mut now = contents(folder);
+        now.retain(|(name, _)| name != LOG_FILE_NAME);
+        assert_eq!(now, before);
+    }
+
+    #[test]
+    fn bucket_id_of_takes_only_the_names_the_store_gives_a_bucket_file() {
+        assert_eq!(bucket_id_of("bucket-000001"), Some(BucketId(1)));
+        assert_eq!(bucket_id_of("bucket-123456789"), Some(BucketId(123456789)));
+        for name in [
+            "bucket-",
+            "bucket-1",
+            "bucket-00001",
+            "bucket-0000001",
+            "bucket-+00001",
+            "bucket-00000x",
+            "bucket-000001.tmp",
+            "bucket-99999999999999999999999",
+            "other-000001",
+            "store-list",
+            "store-log",
+        ] {
+            assert_eq!(bucket_id_of(name), None, "{name}");
+        }
     }
 
     #[test]
@@ -2048,7 +2776,7 @@ mod tests {
         let mut names: Vec<String> = expected.iter().map(|(name, _)| name.clone()).collect();
         names.push("bucket-000009.tmp".to_string());
         names.sort();
-        assert_eq!(files(&folder), names);
+        assert_eq!(all_files(&folder), names);
         fs::remove_dir(folder.path().join("bucket-000009.tmp")).expect("remove the folder");
         assert_eq!(contents(&folder), expected);
         assert_eq!(store.get(10).expect("get"), Some(b"v10".to_vec()));
@@ -2071,6 +2799,7 @@ mod tests {
         closed_store(&folder);
         fs::write(folder.path().join("bucket-000002.tmp"), b"half").expect("a leftover");
         fs::remove_file(folder.path().join(store_list::FILE_NAME)).expect("remove the list");
+        remove_log(&folder);
         assert!(matches!(refused(&folder), Error::MissingList));
     }
 
@@ -2095,11 +2824,11 @@ mod tests {
         let folder = folder();
         closed_store(&folder);
         let mut store = open_with_capacity(&folder, 1);
-        assert!(store.written_since_open().is_empty());
+        assert!(store.written_since_save_point().is_empty());
         store.put(40, b"forty").expect("put");
         store.put(50, b"fifty").expect("put");
         assert_eq!(
-            store.written_since_open(),
+            store.written_since_save_point(),
             [
                 folder.path().join("bucket-000003"),
                 folder.path().join("bucket-000004")

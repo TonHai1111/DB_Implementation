@@ -1,8 +1,9 @@
-//! The store list: the state of a closed store, written to one file.
+//! The store list: the state of a store at a save point, written to one
+//! file.
 //!
-//! [`Store::close`](crate::Store::close) writes the list into the store's
-//! folder as the file `store-list`, and [`Store::open`](crate::Store::open)
-//! loads it. With the list a store knows its bucket files and their key
+//! A save point of the store, [`Store::close`](crate::Store::close) for
+//! example, writes the list into the store's folder as the file
+//! `store-list`, and [`Store::open`](crate::Store::open) loads it. With the list a store knows its bucket files and their key
 //! ranges without reading any of them, and it knows which part of the key
 //! space each of its open buckets owned.
 //!
@@ -96,7 +97,7 @@ const HEADER_LEN: usize = MARKER.len() + 4 + 8 + 8 + 8;
 /// The bytes of the checksum at the end.
 const CHECKSUM_LEN: usize = 4;
 
-/// The state of a closed store.
+/// The state of a store at a save point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoreList {
     /// Every bucket file with its key range, in ascending order of id.

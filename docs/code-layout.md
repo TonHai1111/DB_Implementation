@@ -8,8 +8,10 @@ modules, `interval`, `bucket`, `bucket_file`, `interval_index` and `log`, the `l
 crate with a `Store` that has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 counts the bucket files it reads, keeps its data across a clean close, writes
-every file under a temporary name first and removes leftover temporary files
-when it is opened, its
+every bucket file and list under a temporary name first and removes leftover
+temporary files when it is opened, adds every put and delete to a log before
+it confirms it, makes save points, and gets back what the log holds when it
+is opened after a crash of its program, its
 `Options` and its store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
@@ -17,7 +19,8 @@ a test of the store writing full buckets to disk, a test of keys that are
 put again, a test of scans of a key range, a test of reopening a closed
 store, a small run of the performance program, a test of the several open
 buckets, a test of keys that are deleted, a test of leftover temporary
-files and a test of the engine's log, and the `bench` crate
+files, a test of the engine's log and a test of recovery after a store is
+dropped without a close, and the `bench` crate
 with the performance program `pli-bench`.
 Everything else is marked "(later)".
 
@@ -56,7 +59,9 @@ local/         crate pli-local: the portable store: several open buckets
                with their own key ranges, full buckets go to disk, a key
                is deleted, a key range is scanned, and a closed store is
                opened again with its data; files are written under a
-               temporary name and renamed when complete
+               temporary name and renamed when complete; every put and
+               delete goes into a log first, and a store whose program
+               crashed is opened again with everything it had confirmed
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
@@ -90,6 +95,7 @@ all four so far. No crate has any other dependency from
 outside the workspace; the CRC-32 of the bucket file is written in
 `pli-engine` itself, the log of `pli-engine` uses it for its records, and
 `pli-local` uses that same function, `crc32`, for its store list.
+`pli-local` writes and reads its log with the log of `pli-engine`.
 
 - `pli-engine` uses no other crate of this workspace, and has no network code.
 - `pli-local` and `pli-cloud` use `pli-engine` through its public functions
@@ -132,7 +138,9 @@ engine/
                    later list of records; the file format,
                    version 1, in which every record has its length and a
                    CRC-32 checksum, is described at the top of the file;
-                   the store does not use the log yet
+                   file_len is the length of the log file, and clear
+                   starts the log again, empty; the store writes its log
+                   with this
   tests/
     interval.rs    integration tests, one file per behaviour
     bucket.rs      the bucket through the public API
@@ -168,16 +176,25 @@ local/
                    an entry like a put, and get and scan leave out a key
                    whose newest entry is a delete; scan returns
                    the entries of a key range, sorted by key, one per key;
-                   Counts: the bucket files read by get and by scan, and
-                   the bucket files on disk; close writes the open buckets
-                   and the store list, and open loads the list of a closed
-                   store; close forces the bucket files written since the
-                   open, the list and, except on Windows, the folder to
-                   disk; open removes leftover temporary files, the names
-                   `store-list.tmp` and `bucket-000001.tmp`, and no other
-                   file; the names of the files and their temporary names
-                   are listed at the top of the file
-    store_list.rs  the store list, the file `store-list` in the folder:
+                   Counts: the bucket files read by get and by scan, the
+                   bucket files on disk, and the log records that open
+                   applied; a put or a delete adds its record to the log,
+                   the file `store-log`, before it changes the store in
+                   memory; a save point writes the open buckets, forces
+                   the bucket files written since the last one, the store
+                   list and, except on Windows, the folder to disk, and
+                   starts the log again, empty; close is a save point, and
+                   the store makes one when the log has grown past a
+                   limit; a dropped store makes none; open loads the list,
+                   reads the log, removes the bucket files that the list
+                   does not name and the leftover temporary files, the
+                   names `store-list.tmp` and `bucket-000001.tmp`, and no
+                   other file, and applies the records of the log that
+                   are not below the list's next sequence number; the
+                   names of the files and their temporary names are listed
+                   at the top of the file
+    store_list.rs  the store list, the file `store-list` in the folder,
+                   written at a save point:
                    every bucket file with its id and key range, the owned
                    ranges of the open buckets, the next bucket id and the
                    next sequence number; the file format, version 2, is
@@ -185,8 +202,9 @@ local/
                    no owned ranges, is still read; StoreListError; the
                    list is written as `store-list.tmp`, forced to disk,
                    closed and renamed to `store-list`
-    options.rs     Options: the bucket capacity and the highest number of
-                   open buckets
+    options.rs     Options: the bucket capacity, the highest number of
+                   open buckets, and the size of the log past which the
+                   store makes a save point
     error.rs       Error, the error type of every Store function
   tests/
     store.rs       integration test of the public API
@@ -195,9 +213,10 @@ local/
                    the old and the new one are
     store_scan.rs  scan a key range: sorted, one entry per key with its
                    newest value, from memory and from bucket files
-    store_reopen.rs  a closed store is opened again with its data; a
-                   folder with bucket files and no list, a damaged list
-                   and a missing bucket file are refused
+    store_reopen.rs  a closed store is opened again with its data, and so
+                   is a dropped one; a folder with bucket files and
+                   neither a list nor a log, a damaged list and a missing
+                   bucket file are refused
     store_routing.rs  several open buckets: a key goes to the bucket that
                    owns it, before and after a reopen; one open bucket
                    fills as before; the counts of bucket files read
@@ -206,6 +225,14 @@ local/
     store_leftovers.rs  a folder with leftover temporary files of a bucket
                    file and of the list opens, the leftovers are gone and
                    every other file is untouched
+    store_recovery.rs  a store dropped without a close is opened again
+                   with every confirmed write, before and after its first
+                   save point; ids and sequence numbers go on; the save
+                   points the store makes by itself; a log with a wrong
+                   marker or an unknown version and bucket files with
+                   neither a list nor a log are refused, and nothing is
+                   changed; a list with no log opens; a half-written last
+                   record is left out; the count of log records applied
 ```
 
 The `bench` crate is a library and a program. The library has one public
@@ -224,7 +251,8 @@ bench/
     rng.rs         the generator of the random numbers (SplitMix64)
     workload.rs    run: open a store on a folder, put the keys, close,
                    reopen, run the lookups, run the scans, close, and
-                   count the files and the bytes in the folder and the
+                   count the files and the bytes in the folder, the
+                   empty log of the store among them, and the
                    bucket files a lookup and a scan read, on average
     report.rs      Report: the exact counts and the timings of a run, and
                    the table it is printed as
@@ -284,6 +312,14 @@ e2e/
                        records in several writes, read them back, cut the
                        file in the middle of the last record, read all but
                        the last, add more and read everything
+    store_recovery.rs  the portable store across crashes: a small bucket
+                       capacity and a small log limit, puts, deletes and
+                       puts again from a fixed seed, checked against a
+                       plain map; the store is dropped without a close and
+                       opened again, and every get and several scans are
+                       compared with the map; several rounds, one closed
+                       cleanly, and one with the last bytes cut off the
+                       log, which loses the last write and nothing else
 ```
 
 ## The three kinds of test

@@ -29,6 +29,7 @@ fn options() -> Options {
     Options {
         bucket_capacity: BUCKET_CAPACITY,
         max_open_buckets: 4,
+        ..Options::default()
     }
 }
 

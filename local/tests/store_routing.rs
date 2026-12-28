@@ -27,6 +27,7 @@ fn two_open_buckets() -> Options {
     Options {
         bucket_capacity: 4,
         max_open_buckets: 2,
+        ..Options::default()
     }
 }
 
@@ -111,6 +112,7 @@ fn with_one_open_bucket_the_buckets_fill_one_after_the_other() -> Result<(), Err
     let options = Options {
         bucket_capacity: 4,
         max_open_buckets: 1,
+        ..Options::default()
     };
     let mut store = Store::open_with(folder.path(), options)?;
     // The same ten keys as above: with one open bucket, every fourth put
@@ -136,6 +138,7 @@ fn the_store_counts_the_bucket_files_it_reads_and_the_ones_on_disk() -> Result<(
         files_read_by_get: 0,
         files_read_by_scan: 0,
         bucket_files: 0,
+        log_records_applied: 0,
     };
     assert_eq!(store.counts(), none);
 
@@ -176,6 +179,7 @@ fn the_store_counts_the_bucket_files_it_reads_and_the_ones_on_disk() -> Result<(
         files_read_by_get: 0,
         files_read_by_scan: 0,
         bucket_files: 3,
+        log_records_applied: 0,
     };
     assert_eq!(store.counts(), reopened);
     assert_eq!(store.get(60)?, Some(b"value".to_vec()));

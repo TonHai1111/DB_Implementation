@@ -1,4 +1,6 @@
 //! A closed store is opened again on its folder and gives the same data back.
+//! So does a store that was dropped without a close: `store_recovery.rs` has
+//! the tests of that.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,11 +14,15 @@ fn one_open_bucket(bucket_capacity: usize) -> Options {
     Options {
         bucket_capacity,
         max_open_buckets: 1,
+        ..Options::default()
     }
 }
 
 /// The name of the file `close` writes the list of the store's state to.
 const LIST: &str = "store-list";
+
+/// The name of the log of the store.
+const LOG: &str = "store-log";
 
 fn everything() -> Interval {
     Interval::new(0, u64::MAX).expect("0 is not above the highest key")
@@ -35,7 +41,7 @@ fn contents(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// A closed store with a capacity of 2 that holds the keys 1, 2 and 3: two
-/// bucket files and the list.
+/// bucket files, the list and the empty log.
 fn closed_store(folder: &Path) -> Result<(), Error> {
     let mut store = Store::open_with(folder, one_open_bucket(2))?;
     store.put(1, b"one")?;
@@ -99,22 +105,25 @@ fn an_empty_store_is_closed_and_opened_again() -> Result<(), Error> {
 }
 
 #[test]
-fn a_store_that_is_dropped_without_close_loses_what_it_wrote_since_open() -> Result<(), Error> {
+fn a_store_that_is_dropped_without_close_keeps_what_it_wrote_since_open() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
     closed_store(folder.path())?;
 
     // Three more entries, two of them in a bucket file, and no close.
     let mut store = Store::open_with(folder.path(), one_open_bucket(2))?;
-    store.put(1, b"lost")?;
-    store.put(7, b"lost")?;
-    store.put(8, b"lost")?;
+    store.put(1, b"newer")?;
+    store.put(7, b"seven")?;
+    store.put(8, b"eight")?;
     drop(store);
 
     let mut store = Store::open_with(folder.path(), one_open_bucket(2))?;
+    assert_eq!(store.counts().log_records_applied, 3);
     let expected = [
-        (1u64, b"one".to_vec()),
+        (1u64, b"newer".to_vec()),
         (2, b"two".to_vec()),
         (3, b"three".to_vec()),
+        (7, b"seven".to_vec()),
+        (8, b"eight".to_vec()),
     ];
     assert_eq!(store.scan(everything())?, expected);
 
@@ -124,17 +133,21 @@ fn a_store_that_is_dropped_without_close_loses_what_it_wrote_since_open() -> Res
     store.put(6, b"six")?;
     store.close()?;
     let store = Store::open(folder.path())?;
-    assert_eq!(store.scan(everything())?.len(), 6);
-    assert_eq!(store.get(1)?, Some(b"one".to_vec()));
-    assert_eq!(store.get(7)?, None);
+    assert_eq!(store.counts().log_records_applied, 0);
+    assert_eq!(store.scan(everything())?.len(), 8);
+    assert_eq!(store.get(1)?, Some(b"newer".to_vec()));
+    assert_eq!(store.get(7)?, Some(b"seven".to_vec()));
     store.close()
 }
 
 #[test]
-fn open_refuses_bucket_files_without_a_list() -> Result<(), Error> {
+fn open_refuses_bucket_files_with_neither_a_list_nor_a_log() -> Result<(), Error> {
+    // What a store of the format before the log left when it was not
+    // closed.
     let folder = tempfile::tempdir().expect("a temporary folder");
     closed_store(folder.path())?;
     fs::remove_file(folder.path().join(LIST)).expect("remove the list");
+    fs::remove_file(folder.path().join(LOG)).expect("remove the log");
 
     let error = refused(folder.path());
     assert!(matches!(error, Error::MissingList));
