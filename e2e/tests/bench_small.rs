@@ -12,6 +12,12 @@
 //! files depends on the keys and on the order they arrive in. The test
 //! reads that order back from the bucket files and works the number out
 //! with a small model of the open buckets, written here.
+//!
+//! A run with `--sync-writes`, the option to force every put to disk, is
+//! checked too: the log is forced to disk once for every key, and every
+//! other count is that of the run without the option. No test cuts the
+//! power, so this shows that the forcing happens, by its count, and not
+//! that the disk kept the data.
 
 use std::fs;
 use std::path::Path;
@@ -137,6 +143,7 @@ fn config(pattern: Pattern) -> Config {
         lookups: LOOKUPS as usize,
         scans: SCANS as usize,
         scan_width: SCAN_WIDTH as usize,
+        sync_writes: false,
     }
 }
 
@@ -155,6 +162,8 @@ fn a_small_run_of_each_pattern_reports_the_expected_counts() {
         assert_eq!(report.lookups_found, LOOKUPS, "{pattern}");
         // No key is put twice, and every scan covers 10 keys.
         assert_eq!(report.scan_entries, SCANS * SCAN_WIDTH, "{pattern}");
+        // Without the option no put forces the log to disk.
+        assert_eq!(report.log_forced_to_disk, 0, "{pattern}");
 
         // The bucket files and the open buckets, worked out from the keys
         // in the order they were put.
@@ -222,6 +231,63 @@ fn a_small_run_of_each_pattern_reports_the_expected_counts() {
         assert_eq!(entries.len() as u64, KEYS, "{pattern}");
         assert_eq!(store.counts().bucket_files, report.bucket_files);
         store.close().expect("close");
+    }
+}
+
+#[test]
+fn a_small_run_with_sync_writes_forces_the_log_to_disk_once_for_every_key() {
+    for pattern in [Pattern::Sequential, Pattern::Random, Pattern::Drifting] {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("store");
+        let config = Config {
+            sync_writes: true,
+            ..config(pattern)
+        };
+        let report = run(&config, &path).expect("run");
+        assert_eq!(report.config, config, "{pattern}");
+
+        // The store forced its log to disk once for each of the 1,000 puts.
+        // The two closes, the lookups and the scans are not counted.
+        assert_eq!(report.log_forced_to_disk, KEYS, "{pattern}");
+        assert_eq!(report.log_forced_to_disk, 1_000, "{pattern}");
+
+        // The exact counts beside it, worked out as for a run without the
+        // option.
+        assert_eq!(report.keys_put, KEYS, "{pattern}");
+        assert_eq!(report.lookups_found, LOOKUPS, "{pattern}");
+        assert_eq!(report.scan_entries, SCANS * SCAN_WIDTH, "{pattern}");
+        let keys = keys_in_arrival_order(&path);
+        let expected = model(&keys, BUCKET_CAPACITY as usize);
+        assert_eq!(report.bucket_files, expected.bucket_files, "{pattern}");
+        if pattern == Pattern::Sequential {
+            assert_eq!(report.bucket_files, SEQUENTIAL_BUCKET_FILES);
+            assert_eq!(report.files_read_per_lookup, 1.0);
+        }
+        let bytes_on_disk = expected.bytes_on_disk(KEYS);
+        assert_eq!(report.bytes_on_disk, bytes_on_disk, "{pattern}");
+
+        // The option changes when a put is confirmed and nothing else: the
+        // run without it has the same counts, and forces nothing.
+        let plain_folder = tempfile::tempdir().expect("a temporary folder");
+        let plain = run(&self::config(pattern), plain_folder.path()).expect("run");
+        assert_eq!(plain.log_forced_to_disk, 0, "{pattern}");
+        assert_eq!(plain.bucket_files, report.bucket_files, "{pattern}");
+        assert_eq!(plain.bytes_on_disk, report.bytes_on_disk, "{pattern}");
+        assert_eq!(plain.files_read_per_lookup, report.files_read_per_lookup);
+        assert_eq!(plain.files_read_per_scan, report.files_read_per_scan);
+
+        // The table shows the setting and the count.
+        let table = report.to_string();
+        let row = |measure: &str| {
+            let line = table.lines().find(|line| line.contains(measure));
+            let line = line.unwrap_or_else(|| panic!("no row {measure}"));
+            line.split_whitespace().last().expect("a value").to_string()
+        };
+        assert_eq!(row("sync writes"), "on", "{pattern}");
+        assert_eq!(row("log forced to disk"), "1000", "{pattern}");
+        let plain_table = plain.to_string();
+        assert!(plain_table.contains("sync writes                    off"));
+        assert!(plain_table.contains("log forced to disk               0"));
     }
 }
 
@@ -295,6 +361,7 @@ fn a_scan_wider_than_the_store_and_a_run_without_lookups() {
         lookups: 0,
         scans: 5,
         scan_width: 100,
+        sync_writes: false,
     };
     let report = run(&config, folder.path()).expect("run");
     assert_eq!(report.keys_put, 30);

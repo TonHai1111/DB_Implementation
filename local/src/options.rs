@@ -19,6 +19,34 @@ pub struct Options {
     /// larger than this makes the save point before it returns. It must be at
     /// least 1. The default is 64 MiB.
     pub max_log_bytes: u64,
+    /// Whether a put or a delete forces the log to disk before it returns.
+    /// The default is `false`.
+    ///
+    /// With `false` a write is confirmed when its log record has been handed
+    /// to the operating system. With `true` it is confirmed only when the
+    /// log has been forced to disk with the record in it.
+    ///
+    /// What a confirmed write survives:
+    ///
+    /// | `sync_writes` | a crash of the program | a power cut |
+    /// |---|---|---|
+    /// | `false` (the default) | every confirmed write survives | the writes up to the last save point survive; the writes after it can be lost |
+    /// | `true` | every confirmed write survives | every confirmed write survives |
+    ///
+    /// A crash of the operating system counts as a power cut. A save point
+    /// is a [`Store::close`](crate::Store::close), or the one the store
+    /// makes by itself when the log has grown past `max_log_bytes`.
+    ///
+    /// `true` is slower, often by far. Without it a write ends when the
+    /// operating system has the record in its memory, and the system writes
+    /// it to the disk later, many records at once. With it every put and
+    /// every delete waits until the disk itself says that the record is
+    /// stored, and a disk takes far longer for that than memory takes for a
+    /// copy: about a millisecond or more for each write on many disks.
+    ///
+    /// [`Counts::log_forced_to_disk`](crate::Counts::log_forced_to_disk)
+    /// counts the times the log was forced to disk for a write.
+    pub sync_writes: bool,
 }
 
 impl Default for Options {
@@ -27,6 +55,7 @@ impl Default for Options {
             bucket_capacity: 1000,
             max_open_buckets: 16,
             max_log_bytes: 64 * 1024 * 1024,
+            sync_writes: false,
         }
     }
 }
@@ -48,5 +77,10 @@ mod tests {
     #[test]
     fn the_default_size_of_the_log_before_a_save_point_is_64_mib() {
         assert_eq!(Options::default().max_log_bytes, 67_108_864);
+    }
+
+    #[test]
+    fn writes_are_not_forced_to_disk_by_default() {
+        assert!(!Options::default().sync_writes);
     }
 }

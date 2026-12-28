@@ -22,6 +22,8 @@ Options:
   --lookups <N>          the number of point lookups          [1000]
   --scans <N>            the number of scans                  [100]
   --scan-width <N>       the width of a scan in keys          [100]
+  --sync-writes          force every put to disk before it is confirmed:
+                         safe from a power cut, and slower
   --folder <PATH>        a missing or empty folder for the store; it is
                          kept. Without it the store is in a temporary
                          folder that is removed after the run.
@@ -46,6 +48,11 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
     while let Some(option) = arguments.next() {
         if option == "--help" {
             return Ok(Command::Help);
+        }
+        // The one option with no value.
+        if option == "--sync-writes" {
+            config.sync_writes = true;
+            continue;
         }
         let Some(value) = arguments.next() else {
             return Err(format!("the option {option} needs a value"));
@@ -118,7 +125,8 @@ mod tests {
     #[test]
     fn every_option_is_read() {
         let line = "--keys 500 --pattern drifting --seed 9 --bucket-capacity 32 \
-                    --lookups 70 --scans 8 --scan-width 12 --folder some/where";
+                    --lookups 70 --scans 8 --scan-width 12 --sync-writes \
+                    --folder some/where";
         let expected = Config {
             keys: 500,
             pattern: Pattern::Drifting,
@@ -127,6 +135,7 @@ mod tests {
             lookups: 70,
             scans: 8,
             scan_width: 12,
+            sync_writes: true,
         };
         assert_eq!(
             parse(&arguments(line)),
@@ -144,6 +153,28 @@ mod tests {
             parse(&arguments("--pattern random")),
             Ok(Command::Run(expected, None))
         );
+    }
+
+    #[test]
+    fn sync_writes_takes_no_value_and_is_off_without_the_option() {
+        let on = Config {
+            keys: 5,
+            sync_writes: true,
+            ..Config::default()
+        };
+        let off = Config {
+            keys: 5,
+            ..Config::default()
+        };
+        assert_eq!(
+            parse(&arguments("--sync-writes --keys 5")),
+            Ok(Command::Run(on, None))
+        );
+        assert_eq!(
+            parse(&arguments("--keys 5 --sync-writes")),
+            Ok(Command::Run(on, None))
+        );
+        assert_eq!(parse(&arguments("--keys 5")), Ok(Command::Run(off, None)));
     }
 
     #[test]
@@ -173,6 +204,7 @@ mod tests {
             "--lookups",
             "--scans",
             "--scan-width",
+            "--sync-writes",
             "--folder",
             "--help",
         ] {

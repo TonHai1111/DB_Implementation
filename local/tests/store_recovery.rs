@@ -219,6 +219,7 @@ fn the_store_makes_save_points_by_itself_when_the_log_is_large() -> Result<(), E
         bucket_capacity: 1000,
         max_open_buckets: 1,
         max_log_bytes: 100,
+        ..Options::default()
     };
     let mut store = Store::open_with(folder.path(), options)?;
     store.put(1, b"value 01")?;
