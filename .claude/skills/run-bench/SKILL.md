@@ -1,0 +1,87 @@
+---
+name: run-bench
+description: Run this project's performance program pli-bench and read its table - puts, lookups and scans per second, bucket files, files read per lookup. Use it when someone asks how fast the store is, whether a change made it faster or slower, or for the numbers of a milestone page. It works on a machine with no Rust toolchain.
+---
+
+# Run the performance program
+
+One script, `.claude/skills/run-bench/scripts/bench.sh`, called `B` below;
+the path is from the root of the repository. It builds `pli-bench` in release mode, runs it once for each of the three
+load patterns, prints the three tables and ends with one summary line for
+each pattern. It needs the skill `run-tests`, whose `run.sh` it uses. A run
+at the usual sizes takes some seconds, and a minute or two more the first
+time, for the build. It leaves no file in the repository.
+
+| To run | Command |
+| ------ | ------- |
+| The three patterns at the sizes CI uses | `B` |
+| The three patterns at the size of the milestone pages | `B --keys 200000` |
+| One pattern only | `B --pattern random` |
+| With deletes, writer threads or reader threads | `B --keys 200000 --deletes 50000`, `B --writers 4`, `B --readers 4` |
+| With every put forced to disk; use few keys, it is slow | `B --pattern sequential --keys 5000 --sync-writes` |
+| Every option of the program | `B --help` |
+
+Every option after `B` goes to `pli-bench` unchanged. The sizes CI uses are
+the program's own defaults: 100,000 keys, buckets of 1,000 entries, 1,000
+lookups, 100 scans of 100 keys, seed 1. The store keeps 16 buckets open;
+that is the store's own setting, and the program has no option for it.
+
+The three load patterns: `sequential` puts keys in rising order, `random`
+in no order, `drifting` in an order that moves slowly upward, as a
+time-ordered key does.
+
+## Reading the table
+
+The first column of each row says what kind of number it is.
+
+| Kind | Meaning | May it be compared between runs? |
+| ---- | ------- | -------------------------------- |
+| `setting` | what the run was asked to do | |
+| `count` | counted, not timed: keys put, bucket files, bytes on disk, files read per lookup and per scan, writes to the log | Yes, exactly. With the same options it is the same number on every machine and every run. A count that moved means the behaviour changed. |
+| `by timing` | a count that depends on how the threads took turns; shown with `--writers` above 1 | Roughly. It changes from run to run. |
+| `timing` | puts, deletes and lookups per second, average scan in microseconds | Only roughly. A single run on a shared machine can be off by a tenth or more, and a container on a Mac is slower than Linux. |
+
+So a claim like "this change made lookups 5% faster" cannot rest on one run
+of the timings. A claim like "a lookup now reads 4 files, not 16" can.
+
+A timing that differs by a factor of two or more is a finding all the same,
+even with equal counts. Run it a second time; if it repeats, report it
+first, with its likely cause, and say whether the cause is checked or
+guessed.
+
+Rows that need a word:
+
+- `log written to` is the number of writes to the log file. With one writer
+  it equals the puts and deletes. `log forced to disk` is 0 unless
+  `--sync-writes` is given. `log bytes at close` is the small header that is
+  left when closing the store has emptied the log.
+- `deletes per second` is 0 when no deletes were asked for. It was not
+  measured.
+
+## Setting it next to earlier numbers
+
+- The milestone pages hold the earlier numbers: `docs/milestone-1.md`,
+  section "First numbers", and, in a later milestone page that is done, its
+  own section of numbers. Look for one; a page of a milestone that is only
+  planned has none. They were run with 200,000 keys, so use
+  `B --keys 200000`.
+- Compare counts first. If the counts are equal, say so in one line and give
+  the timings as a rough guide. If a count moved, that is the finding.
+- The pages round: two places after the point, milliseconds for a scan,
+  "7.9 million" for a rate. The table gives three places, microseconds and
+  whole numbers. Round the table's number the same way before calling a
+  count changed: 1.004 on a page that says 1.00 is equal.
+- A row the earlier page does not have, such as the bytes on disk or the
+  log rows, has nothing to be compared with. Give it as a new number.
+- Say where the run was made: in the factory's container on a Mac, or with
+  `cargo` on which system. `run.sh` prints a line when it uses the
+  container.
+- CI runs the same program on every push, in the job `perf`. Its tables are
+  on the summary page of the run and in the file `perf-table.txt` of the
+  artifact `perf-table`: `gh run download <run id> -n perf-table`.
+
+## When the script fails
+
+It prints `bench.sh: FAILED` with the exit code, after the program's own
+message. A wrong option is the usual cause; `B --help` lists them. Without
+`cargo`, Docker must be running; `run.sh` says so when it is not.
