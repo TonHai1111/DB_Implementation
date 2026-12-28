@@ -60,11 +60,14 @@ fn check(store: &Store, expected: &BTreeMap<u64, Vec<u8>>) {
     }
 }
 
-/// The name and the bytes of every file in the folder.
+/// The name and the bytes of every file in the folder, beside the file
+/// `lock`: it holds no data, and on Windows it cannot be read while a store
+/// holds the lock on it.
 fn contents(folder: &Path) -> BTreeMap<String, Vec<u8>> {
     fs::read_dir(folder)
         .expect("read the folder")
         .map(|entry| entry.expect("a folder entry"))
+        .filter(|entry| entry.file_name() != "lock")
         .map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             (name, fs::read(entry.path()).expect("read the file"))

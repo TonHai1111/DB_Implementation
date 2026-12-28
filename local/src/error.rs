@@ -14,6 +14,11 @@ pub enum Error {
     Io(io::Error),
     /// A bucket file of the store could not be read back.
     BucketFile(BucketFileError),
+    /// The store is in use: a store is open on the folder, in this program
+    /// or in another, and holds the lock on it. Nothing in the folder was
+    /// read or changed. The folder can be opened when that store is closed
+    /// or dropped, or when its program has ended.
+    InUse,
     /// The folder holds bucket files but neither a list of the store's state
     /// nor a log: a store of the format before the log that was not closed,
     /// so it cannot be opened again.
@@ -44,6 +49,11 @@ impl fmt::Display for Error {
         match self {
             Error::Io(error) => write!(f, "the store's folder: {error}"),
             Error::BucketFile(error) => write!(f, "a bucket file of the store: {error}"),
+            Error::InUse => write!(
+                f,
+                "the store is in use: a store is already open on this folder, \
+                 in this program or in another"
+            ),
             Error::MissingList => write!(
                 f,
                 "the folder holds bucket files but no list of them and no log: \
@@ -79,7 +89,8 @@ impl std::error::Error for Error {
             Error::BucketFile(error) => Some(error),
             Error::StoreList(error) => Some(error),
             Error::Log(error) => Some(error),
-            Error::MissingList
+            Error::InUse
+            | Error::MissingList
             | Error::LogNotForced
             | Error::MissingBucketFile(_)
             | Error::ZeroBucketCapacity
@@ -143,6 +154,13 @@ mod tests {
     fn the_missing_list_error_says_that_the_store_was_not_closed() {
         let error = Error::MissingList;
         assert!(error.to_string().contains("the store was not closed"));
+        assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn the_in_use_error_says_that_the_store_is_in_use() {
+        let error = Error::InUse;
+        assert!(error.to_string().contains("the store is in use"));
         assert!(error.source().is_none());
     }
 

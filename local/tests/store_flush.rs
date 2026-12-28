@@ -12,12 +12,13 @@ fn one_open_bucket(bucket_capacity: usize) -> Options {
     }
 }
 
-/// The number of files in the folder beside the log, `store-log`, which is
-/// there from the first open on.
+/// The number of files in the folder beside the log, `store-log`, and the
+/// lock file, `lock`, which are there from the first open on.
 fn files_in(folder: &std::path::Path) -> usize {
     std::fs::read_dir(folder)
         .expect("read the folder")
-        .filter(|entry| entry.as_ref().expect("a folder entry").file_name() != "store-log")
+        .map(|entry| entry.expect("a folder entry").file_name())
+        .filter(|name| name != "store-log" && name != "lock")
         .count()
 }
 

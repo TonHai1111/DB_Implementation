@@ -49,10 +49,31 @@
 //! bucket-000001    bucket-000001.tmp    the bucket file of the bucket 1
 //! store-list       store-list.tmp       the list of the store's state
 //! store-log        none                 the log
+//! lock             none                 the lock file: it holds no data
 //! ```
 //!
 //! The log is not written under a temporary name: records are added to its
 //! end, and a record that is cut short is found by its checksum.
+//!
+//! # One program per folder: the file `lock`
+//!
+//! Two stores that are open on one folder at the same time would damage it,
+//! so a store holds a lock on its folder from [`Store::open`] on: an
+//! exclusive lock of the operating system on the file `lock` in the folder,
+//! taken with `File::try_lock` of the standard library. `open` creates the
+//! file when it is missing and takes the lock before it reads, removes or
+//! writes anything else in the folder. When a store is open on the folder,
+//! in this program or in another, `open` does not wait: it fails at once
+//! with [`Error::InUse`], and has changed nothing in the folder.
+//!
+//! The lock is released when the store is closed or dropped, and by the
+//! operating system when the program ends in any way, a crash included. So
+//! no lock is ever left behind, and the file says nothing by being there.
+//! The file `lock` holds no data: it is empty, nothing is ever written to
+//! it, and nothing is read from it. It is never removed: a store that
+//! removed it could take it away from under a store that had just locked
+//! it. On Windows the file cannot be read by others while a store holds
+//! the lock.
 //!
 //! The name of a bucket file is `bucket-` and the bucket id in decimal
 //! digits, at least six of them. Its temporary name is that name with
@@ -63,7 +84,7 @@
 //! these temporary names, and no other file.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -82,6 +103,9 @@ const BUCKET_FILE_PREFIX: &str = "bucket-";
 
 /// The name of the log in the store's folder.
 const LOG_FILE_NAME: &str = "store-log";
+
+/// The name of the lock file in the store's folder.
+const LOCK_FILE_NAME: &str = "lock";
 
 /// Counts of a store since it was opened, from [`Store::counts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +241,28 @@ pub struct Store {
     files_read_by_get: AtomicU64,
     /// The bucket files `scan` has read since the store was opened.
     files_read_by_scan: AtomicU64,
+    /// The lock this store holds on its folder. It is released when the
+    /// store is dropped. It is the last field, so it is dropped last.
+    _lock: FolderLock,
+}
+
+/// The lock on a store's folder: the file `lock` of the folder, open, with
+/// an exclusive lock of the operating system on it. Dropping it releases
+/// the lock.
+#[derive(Debug)]
+struct FolderLock(File);
+
+impl Drop for FolderLock {
+    /// Releases the lock, and does not leave that to the closing of the
+    /// file. On Linux and macOS a program that this one starts holds a copy
+    /// of every open file for a moment, and a lock that was only released
+    /// by closing the file would last until that copy is closed too.
+    ///
+    /// An error is left out: the file is closed next, which releases the
+    /// lock as well.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl Store {
@@ -248,6 +294,15 @@ impl Store {
     ///    adding it to the log again. A full bucket is written to disk as
     ///    it was before. [`Counts::log_records_applied`] is their number.
     ///
+    /// Before all of this, the lock on the folder is taken: an exclusive
+    /// lock of the operating system on the file `lock` in the folder, which
+    /// is created when it is missing. When a store is open on the folder,
+    /// in this program or in another, `open` fails at once with
+    /// [`Error::InUse`]: it does not wait, and nothing in the folder was
+    /// read or changed. The store holds the lock until it is closed or
+    /// dropped, or its program ends. The file `lock` holds no data and is
+    /// never removed.
+    ///
     /// The log is kept, and new records follow it. A damaged or half-written
     /// end, which a crash in the middle of a write leaves, is cut off first:
     /// that write was never confirmed. Bucket ids and sequence numbers go on
@@ -272,7 +327,8 @@ impl Store {
     /// unknown version ([`Error::StoreList`]); the list names a bucket file
     /// that is missing ([`Error::MissingBucketFile`]); the log has a wrong
     /// marker or an unknown version ([`Error::Log`]). Files are removed only
-    /// after the list and the log have been read without an error.
+    /// after the list and the log have been read without an error. The file
+    /// `lock` may have been created; the lock on it is released again.
     pub fn open(folder: impl AsRef<Path>) -> Result<Store, Error> {
         Store::open_with(folder, Options::default())
     }
@@ -301,6 +357,8 @@ impl Store {
             .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
             .collect();
         fs::create_dir_all(folder)?;
+        // Before anything in the folder is read, removed or written.
+        let lock = lock_folder(folder)?;
         let list = read_store_list(folder)?;
         let log_path = folder.join(LOG_FILE_NAME);
         // The records of the log, or `None` when the folder has no log.
@@ -380,6 +438,7 @@ impl Store {
             fail_next_log_sync: false,
             files_read_by_get: AtomicU64::new(0),
             files_read_by_scan: AtomicU64::new(0),
+            _lock: lock,
         };
         for record in logged.unwrap_or_default() {
             let (key, sequence, value) = match &record {
@@ -620,7 +679,12 @@ impl Store {
     ///
     /// When forcing fails, `close` returns the error, and the data is as
     /// safe as it was before: it is in the log.
+    ///
+    /// `close` releases the lock on the folder, also when it returns an
+    /// error: the store is gone then, and the folder can be opened again.
+    /// The file `lock` stays in the folder.
     pub fn close(mut self) -> Result<(), Error> {
+        // The store is dropped when this returns, and the lock with it.
         self.save_point()
     }
 
@@ -815,6 +879,28 @@ fn remove_leftover_files(folder: &Path, named: &[(BucketId, Interval)]) -> io::R
     Ok(())
 }
 
+/// Takes the lock on the store's folder: an exclusive lock of the operating
+/// system on the file `lock` in it, which is created when it is missing.
+/// The lock is held until what is returned is dropped, and the operating
+/// system releases it when the program ends.
+///
+/// It does not wait: when the lock is held, by this program or by another,
+/// the error is [`Error::InUse`] at once. The file holds no data and is
+/// never removed. A file that was removed while a store held its lock would
+/// let a second store lock a new file of the same name.
+fn lock_folder(folder: &Path) -> Result<FolderLock, Error> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join(LOCK_FILE_NAME))?;
+    match file.try_lock() {
+        Ok(()) => Ok(FolderLock(file)),
+        Err(TryLockError::WouldBlock) => Err(Error::InUse),
+        Err(TryLockError::Error(error)) => Err(Error::Io(error)),
+    }
+}
+
 /// Forces `folder` itself to disk, so that the files created in it and
 /// renamed in it keep their names after a power loss. Does nothing on
 /// Windows: a folder cannot be forced to disk there.
@@ -911,11 +997,12 @@ mod tests {
         names
     }
 
-    /// The names of the files in the folder beside the log, sorted. The log
-    /// is there from the first open on, and has its own tests.
+    /// The names of the files in the folder beside the log and the lock
+    /// file, sorted. Both are there from the first open on, and have their
+    /// own tests.
     fn files(folder: &tempfile::TempDir) -> Vec<String> {
         let mut names = all_files(folder);
-        names.retain(|name| name != LOG_FILE_NAME);
+        names.retain(|name| name != LOG_FILE_NAME && name != LOCK_FILE_NAME);
         names
     }
 
@@ -1070,10 +1157,13 @@ mod tests {
         store.close().expect("close");
     }
 
-    /// The name and the bytes of every file in the folder.
+    /// The name and the bytes of every file in the folder, beside the lock
+    /// file: it holds no data, and on Windows it cannot be read while a
+    /// store holds the lock on it.
     fn contents(folder: &tempfile::TempDir) -> Vec<(String, Vec<u8>)> {
         all_files(folder)
             .into_iter()
+            .filter(|name| name != LOCK_FILE_NAME)
             .map(|name| {
                 let bytes = fs::read(folder.path().join(&name)).expect("read the file");
                 (name, bytes)
@@ -1167,7 +1257,7 @@ mod tests {
         store.put(7, b"seven").expect("put");
         drop(store);
         remove_log(&folder);
-        assert_eq!(all_files(&folder), ["bucket-000001"]);
+        assert_eq!(all_files(&folder), ["bucket-000001", LOCK_FILE_NAME]);
         assert!(matches!(refused(&folder), Error::MissingList));
         let with_options = Store::open_with(folder.path(), Options::default());
         assert!(matches!(with_options, Err(Error::MissingList)));
@@ -1294,7 +1384,7 @@ mod tests {
     fn a_put_and_a_delete_are_in_the_log_before_they_return() {
         let folder = folder();
         let mut store = open(&folder);
-        assert_eq!(all_files(&folder), [LOG_FILE_NAME]);
+        assert_eq!(all_files(&folder), [LOCK_FILE_NAME, LOG_FILE_NAME]);
         assert_eq!(logged(&folder), []);
         store.put(5, b"five").expect("put");
         assert_eq!(logged(&folder), [put_record(5, 1, b"five")]);
@@ -1579,13 +1669,13 @@ mod tests {
         let folder = folder();
         drop(open_with_sync_writes(&folder, 4));
         drop(open_with_sync_writes(&folder, 4));
-        assert_eq!(all_files(&folder), [LOG_FILE_NAME]);
+        assert_eq!(all_files(&folder), [LOCK_FILE_NAME, LOG_FILE_NAME]);
 
         let mut store = open_with_capacity(&folder, 4);
         store.put(1, b"one").expect("put");
         drop(store);
         drop(open_with_capacity(&folder, 4));
-        assert_eq!(all_files(&folder), [LOG_FILE_NAME]);
+        assert_eq!(all_files(&folder), [LOCK_FILE_NAME, LOG_FILE_NAME]);
         assert_eq!(logged(&folder), [put_record(1, 1, b"one")]);
     }
 
@@ -1670,7 +1760,10 @@ mod tests {
         }
         drop(store);
         // No list, no file of the open bucket, and the log holds all three.
-        assert_eq!(all_files(&folder), ["bucket-000001", LOG_FILE_NAME]);
+        assert_eq!(
+            all_files(&folder),
+            ["bucket-000001", LOCK_FILE_NAME, LOG_FILE_NAME]
+        );
         assert_eq!(logged(&folder).len(), 3);
     }
 
@@ -1688,6 +1781,7 @@ mod tests {
             [
                 "bucket-000001",
                 "bucket-000002",
+                LOCK_FILE_NAME,
                 store_list::FILE_NAME,
                 LOG_FILE_NAME
             ]
@@ -1721,7 +1815,7 @@ mod tests {
         }
         // At the limit, not past it: no save point.
         assert_eq!(log_bytes(&folder).len(), 102);
-        assert_eq!(all_files(&folder), [LOG_FILE_NAME]);
+        assert_eq!(all_files(&folder), [LOCK_FILE_NAME, LOG_FILE_NAME]);
         assert_eq!(store.buckets_at_save_point, 0);
 
         // The fourth put fills the bucket, which is flushed and split, and
@@ -1730,7 +1824,12 @@ mod tests {
         store.put(40, b"value").expect("put");
         assert_eq!(
             all_files(&folder),
-            ["bucket-000001", store_list::FILE_NAME, LOG_FILE_NAME]
+            [
+                "bucket-000001",
+                LOCK_FILE_NAME,
+                store_list::FILE_NAME,
+                LOG_FILE_NAME
+            ]
         );
         assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
         assert_eq!(store.buckets_at_save_point, 1);
@@ -1795,7 +1894,12 @@ mod tests {
         drop(store);
         assert_eq!(
             all_files(&folder),
-            ["bucket-000001", "bucket-000002", LOG_FILE_NAME]
+            [
+                "bucket-000001",
+                "bucket-000002",
+                LOCK_FILE_NAME,
+                LOG_FILE_NAME
+            ]
         );
         let log_before = log_bytes(&folder);
 
@@ -1897,6 +2001,7 @@ mod tests {
             "bucket-000001",
             "bucket-000002",
             "bucket-000009",
+            LOCK_FILE_NAME,
             store_list::FILE_NAME,
             LOG_FILE_NAME,
         ];
@@ -1983,6 +2088,7 @@ mod tests {
                 "bucket-000002",
                 "bucket-000003",
                 "bucket-000004.tmp",
+                LOCK_FILE_NAME,
                 store_list::FILE_NAME,
                 LOG_FILE_NAME
             ]
@@ -3208,6 +3314,7 @@ mod tests {
         expected.sort();
         let mut names: Vec<String> = expected.iter().map(|(name, _)| name.clone()).collect();
         names.push("bucket-000009.tmp".to_string());
+        names.push(LOCK_FILE_NAME.to_string());
         names.sort();
         assert_eq!(all_files(&folder), names);
         fs::remove_dir(folder.path().join("bucket-000009.tmp")).expect("remove the folder");
@@ -3277,6 +3384,65 @@ mod tests {
         store.put(60, b"sixty").expect("put");
         fs::remove_file(folder.path().join("bucket-000003")).expect("remove a file");
         assert!(matches!(store.close(), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn open_takes_the_lock_and_a_second_open_is_refused_at_once() {
+        let folder = folder();
+        let mut store = open(&folder);
+        store.put(1, b"one").expect("put");
+        let before = contents(&folder);
+        let second = Store::open(folder.path()).expect_err("the folder is open");
+        assert!(matches!(second, Error::InUse));
+        assert!(matches!(lock_folder(folder.path()), Err(Error::InUse)));
+        assert_eq!(contents(&folder), before);
+        assert_eq!(all_files(&folder), [LOCK_FILE_NAME, LOG_FILE_NAME]);
+        // The first store is as it was.
+        store.put(2, b"two").expect("put");
+        assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
+    }
+
+    #[test]
+    fn close_and_drop_release_the_lock_and_keep_the_empty_lock_file() {
+        let folder = folder();
+        let lock_len = || {
+            let lock = fs::metadata(folder.path().join(LOCK_FILE_NAME));
+            lock.expect("the lock file is there").len()
+        };
+        let store = open(&folder);
+        assert_eq!(lock_len(), 0);
+        store.close().expect("close");
+        assert_eq!(lock_len(), 0);
+
+        let store = open(&folder);
+        drop(store);
+        assert_eq!(lock_len(), 0);
+
+        // The lock is free: it can be taken, and is free again after that.
+        drop(lock_folder(folder.path()).expect("take the lock"));
+        drop(open(&folder));
+        assert_eq!(lock_len(), 0);
+    }
+
+    #[test]
+    fn the_lock_is_taken_before_the_folder_is_read() {
+        let folder = folder();
+        closed_store(&folder);
+        let list = folder.path().join(store_list::FILE_NAME);
+        fs::write(&list, b"not a list").expect("write a list");
+        fs::write(folder.path().join("bucket-000009.tmp"), b"half").expect("a leftover");
+        let before = contents(&folder);
+
+        let lock = lock_folder(folder.path()).expect("take the lock");
+        let in_use = Store::open(folder.path()).expect_err("the folder is locked");
+        assert!(matches!(in_use, Error::InUse));
+        assert_eq!(contents(&folder), before);
+        drop(lock);
+
+        // Without the lock the folder is read, and the list is refused. The
+        // failed open keeps no lock.
+        assert!(matches!(refused(&folder), Error::StoreList(_)));
+        assert!(matches!(refused(&folder), Error::StoreList(_)));
     }
 
     #[test]

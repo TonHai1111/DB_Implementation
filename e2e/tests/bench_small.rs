@@ -213,14 +213,15 @@ fn a_small_run_of_each_pattern_reports_the_expected_counts() {
         }
 
         // The folder holds what the report says: the bucket files, the
-        // store list and the log.
+        // store list, the log and the lock file.
         let names: Vec<String> = fs::read_dir(&path)
             .expect("read the folder")
             .map(|entry| entry.expect("a folder entry").file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names.len() as u64, report.bucket_files + 2, "{pattern}");
+        assert_eq!(names.len() as u64, report.bucket_files + 3, "{pattern}");
         assert!(names.iter().any(|name| name == "store-log"), "{pattern}");
+        assert!(names.iter().any(|name| name == "lock"), "{pattern}");
         let buckets = names.iter().filter(|n| n.starts_with("bucket-")).count();
         assert_eq!(buckets as u64, report.bucket_files, "{pattern}");
 
