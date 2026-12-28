@@ -15,8 +15,9 @@ is opened after a crash of its program, and, with an option, forces the log
 to disk before it confirms a write and counts those forcings, and holds a
 lock on its folder, so that a second open of the folder is refused, is
 opened only if it is there, says what it holds, can be shared between
-threads, which read while one of them writes, and whose folder is checked
-for damage, its
+threads, which read while others write, lines the writes of several threads
+up and adds the ones that wait together to the log with one write, and whose
+folder is checked for damage, its
 `Options` and its store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
@@ -32,6 +33,7 @@ store, at many moments, and checks the store each time, and a test that
 reads the two kept stores under `e2e/tests/data/`, and a check that no code
 of a file format uses the byte order or the number sizes of the machine,
 and a test of one thread writing to a store while four threads read it,
+and a test of eight threads writing to one store,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the option
@@ -205,8 +207,8 @@ local/
                    the entries of a key range, sorted by key, one per key;
                    Counts: the bucket files read by get and by scan, the
                    bucket files on disk, the log records that open
-                   applied, and the times the log was forced to disk for
-                   a write; a put or a delete adds its record to the log,
+                   applied, and the times the log was written to and
+                   forced to disk for a write; a put or a delete adds its record to the log,
                    the file `store-log`, before it changes the store in
                    memory, and with the option sync_writes it forces the
                    log to disk before it returns, refuses every write
@@ -238,8 +240,16 @@ local/
                    folder, the open buckets, the entries that wait in
                    memory, the size of the log and the next sequence
                    number; put and delete take &self, and Store is Send
-                   and Sync: writes take turns behind the writer lock,
-                   and a get or a scan copies what it needs from memory
+                   and Sync: any number of threads may write; a write
+                   gets into the line of the store, and one thread at a
+                   time takes every write that waits there, adds their
+                   records to the log with one write to the file, forces
+                   the log to disk once with sync_writes, applies them
+                   in their order under the writer lock, and hands each
+                   thread its own result; a group holds no more writes
+                   for one open bucket than the bucket has room for, and
+                   when its write to the log fails, each of its records
+                   is added again alone; a get or a scan copies what it needs from memory
                    under the lock of the state and reads the bucket files
                    without a lock, so it gives the store of one moment;
                    the section on threads in the documentation of Store
@@ -320,6 +330,14 @@ local/
                    sync_writes, while three read; every scan is the
                    store after some number of the writes, and that number
                    never goes down; a store in an Arc
+    store_writers.rs  one store written by several threads at once: four
+                   threads put and delete, with flushes, splits and save
+                   points, with and without sync_writes, while one
+                   reads; the writes of one thread keep their order,
+                   every write gets its own sequence number, the log is
+                   written to and forced to disk at most once for each
+                   write, and a dropped store gives the same back; with
+                   one thread the log is written to once for each write
     store_check.rs the check of a folder: a sound store, closed or
                    dropped, has no problem; every kind of damage is
                    reported, a closed store whose list is missing
@@ -482,6 +500,19 @@ e2e/
                        writes, a number that never goes down for one
                        reader; at the end the store is compared with a
                        plain map, also after a close and an open; a time
+                       limit makes a deadlock a failure
+    store_writers.rs   several threads write to the portable store: eight
+                       threads on one store with a small bucket capacity
+                       and a small log limit; each puts keys of its own,
+                       and all put again and again to sixteen shared
+                       keys, with values that name the thread and the
+                       count; afterwards every key of every thread is
+                       there with its value, and every shared key holds
+                       the last value that some thread wrote to it; the
+                       store is dropped without a close and opened again,
+                       and holds the same; run with sync_writes off and
+                       on, with a check that the log was written to and
+                       forced to disk at most once for each write; a time
                        limit makes a deadlock a failure
     cli.rs             the command-line program pli, through the library
                        function of pli-cli: a whole session on a temporary
