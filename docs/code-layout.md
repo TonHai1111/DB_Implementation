@@ -694,6 +694,10 @@ opened in. A person can run the scripts by hand.
   write-issues/ turn the rows of a milestone page into issues the factory
                can build: issue-template.md is the form of an issue,
                scripts/check-issue.sh checks a text against the rules
+  sort-findings/ sort what the factory's reviewer left open on a pull
+               request: a small finding goes back to the factory, a
+               decision goes to Hai; scripts/findings.sh prints the
+               verdict and the open findings
 ```
 
 Rules for a skill:
