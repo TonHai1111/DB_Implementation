@@ -54,7 +54,8 @@ fn ten_thousand_keys_are_flushed_to_bucket_files_and_all_come_back() {
         store.put(key, &value_of(key)).expect("put");
     }
 
-    // Every full bucket is one file in the folder, beside the log.
+    // Every full bucket is one file in the folder, beside the log and the
+    // lock file.
     let mut files: Vec<String> = fs::read_dir(&path)
         .expect("the folder is there")
         .map(|entry| entry.expect("a folder entry").file_name())
@@ -62,6 +63,7 @@ fn ten_thousand_keys_are_flushed_to_bucket_files_and_all_come_back() {
         .collect();
     files.sort();
     assert_eq!(files.pop().as_deref(), Some("store-log"));
+    assert_eq!(files.pop().as_deref(), Some("lock"));
     assert_eq!(files.len(), KEYS as usize / BUCKET_CAPACITY);
     assert!(files.iter().all(|name| name.starts_with("bucket-")));
 

@@ -12,7 +12,8 @@ every bucket file and list under a temporary name first and removes leftover
 temporary files when it is opened, adds every put and delete to a log before
 it confirms it, makes save points, gets back what the log holds when it
 is opened after a crash of its program, and, with an option, forces the log
-to disk before it confirms a write and counts those forcings, its
+to disk before it confirms a write and counts those forcings, and holds a
+lock on its folder, so that a second open of the folder is refused, its
 `Options` and its store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
@@ -22,7 +23,8 @@ store, a small run of the performance program, a test of the several open
 buckets, a test of keys that are deleted, a test of leftover temporary
 files, a test of the engine's log and a test of recovery after a store is
 dropped without a close, run under both settings of the option to force
-writes to disk, and the `bench` crate
+writes to disk, and a test of the lock on the store's folder, and the
+`bench` crate
 with the performance program `pli-bench`, which has the option
 `--sync-writes`.
 Everything else is marked "(later)".
@@ -198,7 +200,15 @@ local/
                    does not name and the leftover temporary files, the
                    names `store-list.tmp` and `bucket-000001.tmp`, and no
                    other file, and applies the records of the log that
-                   are not below the list's next sequence number; the
+                   are not below the list's next sequence number; before
+                   all of that, open takes the lock on the folder, an
+                   exclusive lock of the operating system on the file
+                   `lock`, with File::try_lock of the standard library,
+                   and fails at once with Error::InUse when a store is
+                   open on the folder, in this program or in another; the
+                   lock is released by close, by a drop and by the end of
+                   the program; the file `lock` holds no data and is
+                   never removed; the
                    names of the files and their temporary names are listed
                    at the top of the file
     store_list.rs  the store list, the file `store-list` in the folder,
@@ -248,6 +258,14 @@ local/
                    count of the times the log was forced to disk for a
                    write, 0 with the option off and the number of writes
                    with it on
+    store_lock.rs  one program per store folder: a second open of an open
+                   folder fails at once with Error::InUse and changes
+                   nothing, until the first store is closed or dropped;
+                   the lock is taken before the folder is read; the file
+                   `lock` is empty and stays; two folders open at once;
+                   the test program is started a second time, holds a
+                   store open and is killed: the folder is in use, and
+                   opens after that
 ```
 
 The `bench` crate is a library and a program. The library has one public
@@ -342,6 +360,12 @@ e2e/
                        the whole scenario runs under both settings of
                        sync_writes, and the count of the times the log was
                        forced to disk is checked in each
+    store_lock.rs      one program per store folder: open a store, a
+                       second open of the folder is refused with the
+                       error that says the store is in use, close the
+                       first and open again; the same with a store that
+                       is dropped and not closed; two different folders
+                       open at once
 ```
 
 ## The three kinds of test
