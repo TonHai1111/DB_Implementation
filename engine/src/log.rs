@@ -873,16 +873,29 @@ mod tests {
 
     #[test]
     fn a_list_of_records_is_added_with_one_write() {
-        // The bytes of a list are the bytes of its records, one after the
-        // other, so one write of them adds the whole list.
+        // The write is made to fail after some bytes past the end of the
+        // first record, and the cut after it too, so the file keeps what
+        // the failed write put there. One write of the whole list leaves
+        // exactly that many bytes. One write for each record would leave
+        // only the bytes of the first record.
         let records = small_records();
         let mut together = Vec::new();
         for record in &records {
             encode(record, &mut together).expect("the record fits");
         }
+        let first_record_len = record_ends(&records)[0] - HEADER_LEN;
+        let written = first_record_len + 5;
+        assert!(written < together.len());
+
         let folder = tempfile::tempdir().expect("a temporary folder");
         let path = folder.path().join("log");
-        let bytes = write_log(&path, &records);
-        assert_eq!(bytes[HEADER_LEN..], together[..]);
+        let mut writer = LogWriter::open(&path).expect("the log is created");
+        writer.fail_next_write_after = Some(written);
+        writer.fail_cut_back = true;
+        writer.append(&records).expect_err("the write fails");
+
+        let bytes = fs::read(&path).expect("the log is there");
+        assert_eq!(bytes.len(), HEADER_LEN + written);
+        assert_eq!(bytes[HEADER_LEN..], together[..written]);
     }
 }
