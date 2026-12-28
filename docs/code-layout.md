@@ -90,6 +90,8 @@ docs/          the roadmap, this file, and file-formats.md: the files of
 .gitattributes marks everything under e2e/tests/data/ as binary, so git
                changes no byte of it on any system
 .github/       the CI workflow (workflows/ci.yml)
+.claude/skills/  skills for the agent: one folder for each routine job,
+               with a page of instructions and its scripts
 cpp/ python/ simulation/ data/ results/    the papers' research code
 ```
 
@@ -662,6 +664,44 @@ says how to read its table and where to find the table of a CI run:
 ```
 cargo run --release -p pli-bench -- --help
 ```
+
+## Skills (`.claude/skills/`)
+
+A skill is a short page of instructions for the agent, with small scripts
+next to it, for one routine job: `SKILL.md` and a folder `scripts/` in
+`.claude/skills/<name>/`. Claude Code loads the skills of the project it is
+opened in. A person can run the scripts by hand.
+
+```
+.claude/skills/
+  run-tests/   run the checks and the tests: all of them, one crate, or
+               one test; scripts/run.sh runs a cargo command directly or
+               in the factory's container, scripts/checks.sh runs the
+               commands of .sandcastle/factory.json
+  run-bench/   run the performance program for the three load patterns
+               and read its table: scripts/bench.sh builds pli-bench in
+               release mode, runs it and ends with a summary; it uses
+               run.sh of run-tests
+```
+
+Rules for a skill:
+
+- It holds no password, key, token, account name or private path. This
+  repository is public.
+- A script reads the project's commands from `.sandcastle/factory.json`. It
+  does not repeat them, so it cannot drift from what the factory and CI run.
+- A script uses `cargo` directly when it is installed and the factory's
+  container when it is not, so it works on a machine without a Rust
+  toolchain, in the container and in CI.
+- A skill is added when a job was worked out by hand more than once. It is
+  changed in the same pull request as the thing it describes: a change to
+  the commands, to the crates or to how the factory is run brings its skill
+  up to date.
+- Before a skill is merged, a fresh agent that has only the skill and one
+  line of request uses it for a real task, and the pull request says what
+  happened.
+
+The plan for the first seven skills is in [`skills-step.md`](skills-step.md).
 
 ## Not settled yet
 

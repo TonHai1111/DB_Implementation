@@ -34,6 +34,14 @@ repository (`/*.pdf` and `papers/` are ignored).
 | `results/` | Raw output of the IB-Tree and IB+-Tree experiments. |
 | `docs/` | [`roadmap.md`](docs/roadmap.md): the plan for a key-value store and a columnar database built on this code, each in a portable and a cloud version. [`milestones.md`](docs/milestones.md): the milestones in order, with [`milestone-1.md`](docs/milestone-1.md) and [`milestone-2.md`](docs/milestone-2.md): the first two in detail, [`skills-step.md`](docs/skills-step.md): the proposed step that gives the agent skills for the routine work, and [`milestone-3.md`](docs/milestone-3.md): the plan for the first comparison with other stores. [`code-layout.md`](docs/code-layout.md): where the Rust source and tests go. [`file-formats.md`](docs/file-formats.md): every file of a store folder with its format version, and the rule for a change of a format. |
 
+The folder `.claude/skills/` holds skills for the agent that works on this
+repository: a page of instructions and small scripts for each routine job.
+So far: `run-tests` and `run-bench`. Their scripts also work by hand,
+with or without a Rust toolchain on the machine:
+`.claude/skills/run-tests/scripts/checks.sh` runs every check and test the
+factory runs, and `.claude/skills/run-bench/scripts/bench.sh` runs the
+performance program for the three load patterns.
+
 ## Rust (`engine/`, `local/`, `bench/`, `cli/`, `e2e/`)
 
 The repository root is a Cargo workspace with five crates: `pli-engine` in
