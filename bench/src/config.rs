@@ -74,6 +74,44 @@ pub struct Config {
     /// Whether the store forces every put to disk before it confirms it:
     /// `Options::sync_writes` of the store. Off unless asked for.
     pub sync_writes: bool,
+    /// The number of keys that are deleted after the puts, chosen from the
+    /// seed. No key is deleted twice. At most `keys`. 0 unless asked for.
+    pub deletes: usize,
+    /// The number of threads that put the keys. Every key is put once,
+    /// whatever this number. At least 1, and 1 unless asked for: the keys
+    /// are then put one after the other, in the order of the pattern.
+    pub writers: usize,
+    /// The number of threads that run the lookups while one more thread
+    /// puts more keys. With 0, the default, the lookups run one after the
+    /// other and nothing is put beside them.
+    pub readers: usize,
+}
+
+/// The highest number of writer threads and of reader threads of a run.
+pub const MAX_THREADS: usize = 256;
+
+impl Config {
+    /// Checks the values that depend on each other or have a limit. The
+    /// error says which value is wrong and why.
+    pub fn check(&self) -> Result<(), String> {
+        if self.deletes > self.keys {
+            return Err(format!(
+                "cannot delete {} keys of {}: --deletes must not be above --keys",
+                self.deletes, self.keys
+            ));
+        }
+        if self.writers == 0 {
+            return Err("--writers must be at least 1: a thread has to put the keys".to_string());
+        }
+        for (option, threads) in [("--writers", self.writers), ("--readers", self.readers)] {
+            if threads > MAX_THREADS {
+                return Err(format!(
+                    "{option} must not be above {MAX_THREADS}: {threads} threads are too many"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for Config {
@@ -87,6 +125,9 @@ impl Default for Config {
             scans: 100,
             scan_width: 100,
             sync_writes: false,
+            deletes: 0,
+            writers: 1,
+            readers: 0,
         }
     }
 }
@@ -122,5 +163,39 @@ mod tests {
         assert_eq!(config.scans, 100);
         assert_eq!(config.scan_width, 100);
         assert!(!config.sync_writes);
+        assert_eq!(config.deletes, 0);
+        assert_eq!(config.writers, 1);
+        assert_eq!(config.readers, 0);
+        assert_eq!(config.check(), Ok(()));
+    }
+
+    #[test]
+    fn more_deletes_than_keys_are_refused() {
+        let config = |keys, deletes| Config {
+            keys,
+            deletes,
+            ..Config::default()
+        };
+        assert_eq!(config(10, 10).check(), Ok(()));
+        let error = config(10, 11).check().expect_err("too many deletes");
+        assert!(error.contains("cannot delete 11 keys of 10"), "{error}");
+        assert!(error.contains("--deletes must not be above --keys"));
+    }
+
+    #[test]
+    fn no_writer_and_too_many_threads_are_refused() {
+        let config = |writers, readers| Config {
+            writers,
+            readers,
+            ..Config::default()
+        };
+        assert_eq!(config(MAX_THREADS, MAX_THREADS).check(), Ok(()));
+        assert_eq!(config(1, 0).check(), Ok(()));
+        let error = config(0, 0).check().expect_err("no writer");
+        assert!(error.contains("--writers must be at least 1"), "{error}");
+        let error = config(MAX_THREADS + 1, 0).check().expect_err("writers");
+        assert!(error.contains("--writers must not be above 256"), "{error}");
+        let error = config(1, MAX_THREADS + 1).check().expect_err("readers");
+        assert!(error.contains("--readers must not be above 256"), "{error}");
     }
 }

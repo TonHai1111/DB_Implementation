@@ -10,15 +10,25 @@ use crate::Config;
 /// The counts are the same on every machine and for every run of the same
 /// configuration, so a test can check them. The timings are not: they are
 /// reported and never a reason to fail.
+///
+/// With more than one writer thread the order the keys reach the store in
+/// depends on timing, and so do the counts that follow from that order:
+/// the two counts of the log, and the bucket files, the bytes on disk and
+/// the files read. The table marks them. The other counts stay exact.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
     /// The configuration of the run.
     pub config: Config,
 
-    /// Count: the keys that were put.
+    /// Count: the keys that were put: the keys of the configuration, and
+    /// with reader threads as many again, put beside the lookups.
     pub keys_put: u64,
+    /// Count: the keys that were deleted after the puts.
+    pub keys_deleted: u64,
     /// Count: the lookups that found their key, with the value put for it.
     pub lookups_found: u64,
+    /// Count: the lookups that did not find their key: it was deleted.
+    pub lookups_not_found: u64,
     /// Count: the entries returned by all scans together.
     pub scan_entries: u64,
     /// Count: the bucket files in the folder after the run.
@@ -32,63 +42,131 @@ pub struct Report {
     /// Count: the bucket files one scan read, on average: the files all
     /// scans read, as the store counted them, divided by the scans.
     pub files_read_per_scan: f64,
-    /// Count: the times the store forced its log to disk for a put, as the
-    /// store counted them. 0 without `sync_writes`, and the number of keys
-    /// put with it.
+    /// Count: the times the store wrote to its log for a put or a delete,
+    /// as the store counted them, before and after the reopen together.
+    /// With one writer thread it is the number of puts and deletes. With
+    /// more it is at most that, and depends on timing: writes that wait
+    /// together go into the log as one write.
+    pub log_written_to: u64,
+    /// Count: the times the store forced its log to disk for a put or a
+    /// delete, as the store counted them, before and after the reopen
+    /// together. 0 without `sync_writes`. With it, it is
+    /// [`Report::log_written_to`].
     pub log_forced_to_disk: u64,
+    /// Count: the size of the log file in bytes just before the last close:
+    /// its header, and the records of the keys that were put beside the
+    /// lookups and are in no save point yet.
+    pub log_bytes_before_close: u64,
+    /// Count: the entries the reopen put back from the log. The store was
+    /// closed before it, so there are none.
+    pub entries_recovered: u64,
 
-    /// Timing: puts per second. The time is that of all puts and of the
-    /// close after them, which writes the last bucket.
+    /// Timing: puts per second. The time is that of the puts before the
+    /// reopen and of the close after them, which writes the last buckets.
     pub puts_per_second: f64,
-    /// Timing: lookups per second.
+    /// Timing: deletes per second.
+    pub deletes_per_second: f64,
+    /// Timing: lookups per second, of all reader threads together.
     pub lookups_per_second: f64,
     /// Timing: the average time of one scan.
     pub average_scan_time: Duration,
 }
 
+/// The kind of a row whose value is the same in every run.
+const COUNT: &str = "count";
+
+/// The kind of a count that depends on timing in this run.
+const BY_TIMING: &str = "by timing";
+
 impl fmt::Display for Report {
     /// The report as one table: the configuration, the counts, the timings.
+    /// A count that depends on timing in this run has the kind `by timing`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let config = &self.config;
         let microseconds = self.average_scan_time.as_secs_f64() * 1_000_000.0;
-        let rows: [(&str, String); 19] = [
-            ("pattern", config.pattern.to_string()),
-            ("keys", config.keys.to_string()),
-            ("seed", config.seed.to_string()),
-            ("bucket capacity", config.bucket_capacity.to_string()),
-            ("lookups", config.lookups.to_string()),
-            ("scans", config.scans.to_string()),
-            ("scan width (keys)", config.scan_width.to_string()),
+        // With several writers the order of the puts depends on timing.
+        let by_order = if config.writers > 1 { BY_TIMING } else { COUNT };
+        let rows: [(&str, &str, String); 28] = [
+            ("setting", "pattern", config.pattern.to_string()),
+            ("setting", "keys", config.keys.to_string()),
+            ("setting", "seed", config.seed.to_string()),
             (
+                "setting",
+                "bucket capacity",
+                config.bucket_capacity.to_string(),
+            ),
+            ("setting", "lookups", config.lookups.to_string()),
+            ("setting", "scans", config.scans.to_string()),
+            (
+                "setting",
+                "scan width (keys)",
+                config.scan_width.to_string(),
+            ),
+            (
+                "setting",
                 "sync writes",
                 if config.sync_writes { "on" } else { "off" }.to_string(),
             ),
-            ("keys put", self.keys_put.to_string()),
-            ("lookups found", self.lookups_found.to_string()),
-            ("scan entries", self.scan_entries.to_string()),
-            ("bucket files", self.bucket_files.to_string()),
-            ("bytes on disk", self.bytes_on_disk.to_string()),
+            ("setting", "deletes", config.deletes.to_string()),
+            ("setting", "writer threads", config.writers.to_string()),
+            ("setting", "reader threads", config.readers.to_string()),
+            (COUNT, "keys put", self.keys_put.to_string()),
+            (COUNT, "keys deleted", self.keys_deleted.to_string()),
+            (COUNT, "lookups found", self.lookups_found.to_string()),
             (
+                COUNT,
+                "lookups not found",
+                self.lookups_not_found.to_string(),
+            ),
+            (COUNT, "scan entries", self.scan_entries.to_string()),
+            (by_order, "bucket files", self.bucket_files.to_string()),
+            (by_order, "bytes on disk", self.bytes_on_disk.to_string()),
+            (
+                by_order,
                 "files per lookup",
                 format!("{:.3}", self.files_read_per_lookup),
             ),
-            ("files per scan", format!("{:.3}", self.files_read_per_scan)),
-            ("log forced to disk", self.log_forced_to_disk.to_string()),
-            ("puts per second", format!("{:.0}", self.puts_per_second)),
             (
+                by_order,
+                "files per scan",
+                format!("{:.3}", self.files_read_per_scan),
+            ),
+            (by_order, "log written to", self.log_written_to.to_string()),
+            (
+                by_order,
+                "log forced to disk",
+                self.log_forced_to_disk.to_string(),
+            ),
+            (
+                COUNT,
+                "log bytes at close",
+                self.log_bytes_before_close.to_string(),
+            ),
+            (
+                COUNT,
+                "entries recovered",
+                self.entries_recovered.to_string(),
+            ),
+            (
+                "timing",
+                "puts per second",
+                format!("{:.0}", self.puts_per_second),
+            ),
+            (
+                "timing",
+                "deletes per second",
+                format!("{:.0}", self.deletes_per_second),
+            ),
+            (
+                "timing",
                 "lookups per second",
                 format!("{:.0}", self.lookups_per_second),
             ),
-            ("average scan (us)", format!("{microseconds:.1}")),
+            ("timing", "average scan (us)", format!("{microseconds:.1}")),
         ];
         writeln!(f, "{:<10}  {:<18}  {:>14}", "kind", "measure", "value")?;
         writeln!(f, "{:-<10}  {:-<18}  {:->14}", "", "", "")?;
-        for (number, (measure, value)) in rows.iter().enumerate() {
-            let kind = match number {
-                0..=7 => "setting",
-                8..=15 => "count",
-                _ => "timing",
-            };
+        for (kind, measure, value) in rows {
             writeln!(f, "{kind:<10}  {measure:<18}  {value:>14}")?;
         }
         Ok(())
@@ -112,16 +190,25 @@ mod tests {
                 scans: 20,
                 scan_width: 10,
                 sync_writes,
+                deletes: 0,
+                writers: 1,
+                readers: 0,
             },
             keys_put: 1_000,
+            keys_deleted: 0,
             lookups_found: 200,
+            lookups_not_found: 0,
             scan_entries: 200,
             bucket_files: 16,
             bytes_on_disk: 32_808,
             files_read_per_lookup: 1.25,
             files_read_per_scan: 2.0,
+            log_written_to: 1_000,
             log_forced_to_disk: if sync_writes { 1_000 } else { 0 },
+            log_bytes_before_close: 12,
+            entries_recovered: 0,
             puts_per_second: 123_456.7,
+            deletes_per_second: 0.0,
             lookups_per_second: 2_345.2,
             average_scan_time: Duration::from_nanos(1_234_560),
         }
@@ -140,15 +227,24 @@ setting     lookups                        200
 setting     scans                           20
 setting     scan width (keys)               10
 setting     sync writes                    off
+setting     deletes                          0
+setting     writer threads                   1
+setting     reader threads                   0
 count       keys put                      1000
+count       keys deleted                     0
 count       lookups found                  200
+count       lookups not found                0
 count       scan entries                   200
 count       bucket files                    16
 count       bytes on disk                32808
 count       files per lookup             1.250
 count       files per scan               2.000
+count       log written to                1000
 count       log forced to disk               0
+count       log bytes at close              12
+count       entries recovered                0
 timing      puts per second             123457
+timing      deletes per second               0
 timing      lookups per second            2345
 timing      average scan (us)           1234.6
 ";
@@ -177,5 +273,72 @@ timing      average scan (us)           1234.6
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn the_table_shows_the_deletes_and_the_threads_with_their_counts() {
+        let mut report = report(true);
+        report.config.deletes = 300;
+        report.config.readers = 4;
+        report.keys_put = 2_000;
+        report.keys_deleted = 300;
+        report.lookups_found = 140;
+        report.lookups_not_found = 60;
+        report.log_written_to = 2_300;
+        report.log_forced_to_disk = 2_300;
+        report.log_bytes_before_close = 33_012;
+        report.deletes_per_second = 987.6;
+        let table = report.to_string();
+        for row in [
+            "setting     deletes                        300",
+            "setting     writer threads                   1",
+            "setting     reader threads                   4",
+            "count       keys put                      2000",
+            "count       keys deleted                   300",
+            "count       lookups found                  140",
+            "count       lookups not found               60",
+            "count       log written to                2300",
+            "count       log forced to disk            2300",
+            "count       log bytes at close           33012",
+            "count       entries recovered                0",
+            "timing      deletes per second             988",
+        ] {
+            assert!(table.lines().any(|line| line == row), "{row}\n{table}");
+        }
+        // With one writer thread no count depends on timing.
+        assert!(!table.contains(BY_TIMING));
+    }
+
+    #[test]
+    fn with_several_writers_the_counts_that_follow_the_order_are_marked() {
+        let mut several = report(true);
+        several.config.writers = 4;
+        several.log_written_to = 734;
+        several.log_forced_to_disk = 734;
+        let table = several.to_string();
+        let marked: Vec<&str> = table
+            .lines()
+            .filter(|line| line.starts_with(BY_TIMING))
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                "by timing   bucket files                    16",
+                "by timing   bytes on disk                32808",
+                "by timing   files per lookup             1.250",
+                "by timing   files per scan               2.000",
+                "by timing   log written to                 734",
+                "by timing   log forced to disk             734",
+            ]
+        );
+        // Every other row is as with one writer, but for the setting.
+        let mut one = several.clone();
+        one.config.writers = 1;
+        let one = one.to_string();
+        let changed = table.lines().zip(one.lines()).filter(|(a, b)| a != b);
+        assert_eq!(changed.count(), 7);
+        assert!(table.contains("setting     writer threads                   4"));
+        assert!(table.contains("count       keys put                      1000"));
+        assert!(table.contains("count       log bytes at close              12"));
     }
 }

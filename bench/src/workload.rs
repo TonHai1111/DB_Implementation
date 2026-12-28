@@ -1,8 +1,10 @@
 //! One run of the performance program.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use pli_local::{Interval, Options, Store};
@@ -14,25 +16,48 @@ use crate::{Config, Error, Report};
 /// What the name of every bucket file of the store starts with.
 const BUCKET_FILE_PREFIX: &str = "bucket-";
 
+/// Mixed into the seed for the choice of the keys that are deleted, so that
+/// the choice does not follow the keys or the lookups.
+const DELETES_SEED: u64 = 0xDE1E_7ED0_DE1E_7ED0;
+
 /// Runs the workload of `config` on a new store in `folder`, and returns
 /// what it counted and how long it took.
 ///
-/// One run: open a store on the folder, put the keys, close, reopen, run
-/// the lookups, run the scans, close. The store has the bucket capacity of
-/// the configuration and the default number of open buckets, and it forces
-/// every put to disk when the configuration says so. The value of a key is the key itself,
-/// as eight bytes. Every lookup looks for a key that was put, chosen at
-/// random. Every scan covers `scan_width` of the keys that were put, from a
+/// One run: open a store on the folder, put the keys, delete some of them,
+/// close, reopen, run the lookups, run the scans, close. The store has the
+/// bucket capacity of the configuration and the default number of open
+/// buckets, and it forces every put and delete to disk when the
+/// configuration says so. The value of a key is the key itself, as eight
+/// bytes.
+///
+/// With one writer thread the keys are put one after the other, in the
+/// order of the pattern. With more, writer `w` of `n` puts every `n`th key
+/// from the `w`th on, so every key is put once and the order the keys reach
+/// the store in depends on timing. The deletes follow from one thread:
+/// `deletes` of the keys, each one once, chosen at random from the seed.
+///
+/// Every lookup looks for one of the keys of the pattern, chosen at random.
+/// It finds the key, or does not find it when the key was deleted. With
+/// reader threads, reader `r` of `n` runs every `n`th lookup from the `r`th
+/// on, and one more thread puts keys at the same time: the keys of the
+/// pattern again, each moved up above the highest of them. They are new
+/// keys above every key from before, and so are their bucket files, so what
+/// a lookup finds and the files it reads do not depend on timing. Without
+/// reader threads the lookups run one after the other and nothing is put.
+///
+/// Every scan covers `scan_width` of the keys the store holds then, from a
 /// key chosen at random up to the key that many places above it in key
 /// order, so it returns that many entries; with fewer keys than that it
 /// covers all of them. The bucket files the lookups and the scans read
 /// are counted by the store, and reported as an average for one lookup and
-/// for one scan. The times the log was forced to disk for a put are counted
-/// by the store too.
+/// for one scan. The times the log was written to and forced to disk are
+/// counted by the store too.
 ///
 /// The folder must be missing or empty. It holds the closed store when the
-/// run is over. A bucket capacity of 0 is an error of the store.
+/// run is over. A bucket capacity of 0 is an error of the store, and a
+/// configuration that [`Config::check`] refuses is an error.
 pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
+    config.check().map_err(Error::BadConfig)?;
     match fs::read_dir(folder) {
         Ok(mut entries) => {
             if entries.next().is_some() {
@@ -48,36 +73,88 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
         ..Options::default()
     };
     let keys = keys(config.pattern, config.keys, config.seed);
+    let deleted = keys_to_delete(&keys, config.deletes, config.seed);
+    // The keys that are put beside the lookups: above every key of before.
+    let more_keys: Vec<u64> = match keys.iter().max() {
+        Some(highest) if config.readers > 0 => keys.iter().map(|key| key + highest + 1).collect(),
+        _ => Vec::new(),
+    };
 
-    // Put the keys, and close.
+    // Put the keys, delete, and close.
     let store = Store::open_with(folder, options)?;
     let started = Instant::now();
-    for &key in &keys {
-        store.put(key, &value_of(key))?;
+    if config.writers == 1 {
+        put_all(&store, keys.iter().copied())?;
+    } else {
+        thread::scope(|scope| {
+            let writers: Vec<_> = (0..config.writers)
+                .map(|writer| {
+                    let keys = every_nth(&keys, writer, config.writers);
+                    let store = &store;
+                    scope.spawn(move || put_all(store, keys))
+                })
+                .collect();
+            writers.into_iter().try_for_each(joined)
+        })?;
     }
-    // The count is that of this store: it starts again at the reopen.
-    let log_forced_to_disk = store.counts().log_forced_to_disk;
+    let mut put_time = started.elapsed();
+    let started = Instant::now();
+    for &key in &deleted {
+        store.delete(key)?;
+    }
+    let delete_time = started.elapsed();
+    // The counts are those of this store: they start again at the reopen.
+    let before_reopen = store.counts();
+    let started = Instant::now();
     store.close()?;
-    let put_time = started.elapsed();
+    put_time += started.elapsed();
 
     // Reopen. The lookups and the scans get random numbers of their own, so
     // they do not follow the order the keys were put in.
     let store = Store::open_with(folder, options)?;
+    let entries_recovered = store.counts().log_records_applied;
     let mut rng = Rng::new(!config.seed);
 
     let lookups = if keys.is_empty() { 0 } else { config.lookups };
-    let mut lookups_found = 0;
+    let looked_up: Vec<u64> = (0..lookups)
+        .map(|_| keys[rng.below(keys.len() as u64) as usize])
+        .collect();
     let started = Instant::now();
-    for _ in 0..lookups {
-        let key = keys[rng.below(keys.len() as u64) as usize];
-        if store.get(key)? == Some(value_of(key).to_vec()) {
-            lookups_found += 1;
-        }
-    }
-    let lookup_time = started.elapsed();
+    let (found, lookup_time) = if config.readers == 0 {
+        let found = look_up(&store, looked_up.iter().copied())?;
+        (found, started.elapsed())
+    } else {
+        thread::scope(|scope| {
+            let store = &store;
+            let writer = scope.spawn(|| put_all(store, more_keys.iter().copied()));
+            let readers: Vec<_> = (0..config.readers)
+                .map(|reader| {
+                    let keys = every_nth(&looked_up, reader, config.readers);
+                    scope.spawn(move || look_up(store, keys))
+                })
+                .collect();
+            let mut found = Found::default();
+            for reader in readers {
+                let of_reader = joined(reader)?;
+                found.found += of_reader.found;
+                found.not_found += of_reader.not_found;
+            }
+            // The time of the lookups: the writer can end before or after.
+            let lookup_time = started.elapsed();
+            joined(writer)?;
+            Ok::<_, Error>((found, lookup_time))
+        })?
+    };
     let files_read_by_lookups = store.counts().files_read_by_get;
 
-    let mut sorted = keys.clone();
+    // The keys the store holds now, in key order.
+    let gone: HashSet<u64> = deleted.iter().copied().collect();
+    let mut sorted: Vec<u64> = keys
+        .iter()
+        .chain(&more_keys)
+        .copied()
+        .filter(|key| !gone.contains(key))
+        .collect();
     sorted.sort_unstable();
     let width = config.scan_width.min(sorted.len());
     let scans = if width == 0 { 0 } else { config.scans };
@@ -90,7 +167,8 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
         scan_entries += store.scan(range)?.len() as u64;
     }
     let scan_time = started.elapsed();
-    let files_read_by_scans = store.counts().files_read_by_scan;
+    let after_reopen = store.counts();
+    let log_bytes_before_close = store.stats()?.log_bytes;
     store.close()?;
 
     let mut bucket_files = 0;
@@ -109,15 +187,21 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
 
     Ok(Report {
         config: *config,
-        keys_put: keys.len() as u64,
-        lookups_found,
+        keys_put: (keys.len() + more_keys.len()) as u64,
+        keys_deleted: deleted.len() as u64,
+        lookups_found: found.found,
+        lookups_not_found: found.not_found,
         scan_entries,
         bucket_files,
         bytes_on_disk,
         files_read_per_lookup: average(files_read_by_lookups, lookups),
-        files_read_per_scan: average(files_read_by_scans, scans),
-        log_forced_to_disk,
+        files_read_per_scan: average(after_reopen.files_read_by_scan, scans),
+        log_written_to: before_reopen.log_written_to + after_reopen.log_written_to,
+        log_forced_to_disk: before_reopen.log_forced_to_disk + after_reopen.log_forced_to_disk,
+        log_bytes_before_close,
+        entries_recovered,
         puts_per_second: per_second(keys.len(), put_time),
+        deletes_per_second: per_second(deleted.len(), delete_time),
         lookups_per_second: per_second(lookups, lookup_time),
         average_scan_time: if scans == 0 {
             Duration::ZERO
@@ -125,6 +209,61 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
             scan_time.div_f64(scans as f64)
         },
     })
+}
+
+/// What lookups counted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Found {
+    /// The lookups that found their key, with the value put for it.
+    found: u64,
+    /// The lookups that found nothing under their key.
+    not_found: u64,
+}
+
+/// The keys that are deleted: `count` of `keys`, each one once, chosen at
+/// random from the seed, in the order they are deleted. `count` must not be
+/// above the number of keys.
+fn keys_to_delete(keys: &[u64], count: usize, seed: u64) -> Vec<u64> {
+    let mut rng = Rng::new(seed ^ DELETES_SEED);
+    let mut left = keys.to_vec();
+    (0..count)
+        .map(|_| left.swap_remove(rng.below(left.len() as u64) as usize))
+        .collect()
+}
+
+/// Every `step`th item of the list, from the one at `first` on. The lists
+/// of `first` from 0 up to `step` hold every item once between them.
+fn every_nth(list: &[u64], first: usize, step: usize) -> impl Iterator<Item = u64> + '_ {
+    list.iter().copied().skip(first).step_by(step)
+}
+
+/// Puts the keys, each with its value, one after the other.
+fn put_all(store: &Store, keys: impl Iterator<Item = u64>) -> Result<(), Error> {
+    for key in keys {
+        store.put(key, &value_of(key))?;
+    }
+    Ok(())
+}
+
+/// Looks the keys up, one after the other, and counts what was found.
+fn look_up(store: &Store, keys: impl Iterator<Item = u64>) -> Result<Found, Error> {
+    let mut found = Found::default();
+    for key in keys {
+        match store.get(key)? {
+            Some(value) if value == value_of(key) => found.found += 1,
+            Some(_) => {}
+            None => found.not_found += 1,
+        }
+    }
+    Ok(found)
+}
+
+/// Waits for a thread of the run and returns what it returned. A panic of
+/// the thread goes on in this one.
+fn joined<T>(thread: thread::ScopedJoinHandle<'_, Result<T, Error>>) -> Result<T, Error> {
+    thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// The value that is put for `key`.
@@ -166,6 +305,9 @@ mod tests {
             scans: 6,
             scan_width: 9,
             sync_writes: false,
+            deletes: 0,
+            writers: 1,
+            readers: 0,
         }
     }
 
@@ -396,6 +538,290 @@ mod tests {
             result,
             Err(Error::Store(pli_local::Error::ZeroBucketCapacity))
         ));
+    }
+
+    #[test]
+    fn without_the_new_options_nothing_is_deleted_and_the_log_is_written_once_for_every_put() {
+        for pattern in Pattern::ALL {
+            let report = run(&config(pattern), folder().path()).expect("run");
+            assert_eq!(report.keys_deleted, 0);
+            assert_eq!(report.lookups_not_found, 0);
+            assert_eq!(report.log_written_to, 250, "{pattern}");
+            // The reopened store wrote nothing: its log is only a header.
+            assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+            assert_eq!(report.entries_recovered, 0, "{pattern}");
+            assert_eq!(report.deletes_per_second, 0.0);
+        }
+    }
+
+    #[test]
+    fn the_keys_to_delete_are_keys_of_the_run_each_one_once_and_follow_the_seed() {
+        let keys = keys(Pattern::Random, 250, 11);
+        let deleted = keys_to_delete(&keys, 100, 11);
+        assert_eq!(deleted.len(), 100);
+        let different: HashSet<u64> = deleted.iter().copied().collect();
+        assert_eq!(different.len(), 100);
+        assert!(deleted.iter().all(|key| keys.contains(key)));
+        assert_eq!(deleted, keys_to_delete(&keys, 100, 11));
+        assert_ne!(deleted, keys_to_delete(&keys, 100, 12));
+        // Not the first keys that were put, and not the lowest.
+        assert_ne!(different, keys[..100].iter().copied().collect());
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_ne!(different, sorted[..100].iter().copied().collect());
+
+        assert!(keys_to_delete(&keys, 0, 11).is_empty());
+        let mut all = keys_to_delete(&keys, 250, 11);
+        all.sort_unstable();
+        assert_eq!(all, sorted);
+    }
+
+    #[test]
+    fn deleted_keys_are_not_found_and_every_count_is_exact() {
+        for pattern in Pattern::ALL {
+            let folder = folder();
+            let config = Config {
+                deletes: 100,
+                ..config(pattern)
+            };
+            let report = run(&config, folder.path()).expect("run");
+            assert_eq!(report.keys_put, 250);
+            assert_eq!(report.keys_deleted, 100);
+
+            // The same lookups again, counted here.
+            let keys = keys(pattern, 250, 11);
+            let gone: HashSet<u64> = keys_to_delete(&keys, 100, 11).into_iter().collect();
+            let mut rng = Rng::new(!config.seed);
+            let not_found = (0..40)
+                .filter(|_| gone.contains(&keys[rng.below(250) as usize]))
+                .count() as u64;
+            assert!(not_found > 0, "{pattern}");
+            assert_eq!(report.lookups_not_found, not_found, "{pattern}");
+            assert_eq!(report.lookups_found, 40 - not_found, "{pattern}");
+            // A scan covers 9 of the 150 keys that are left.
+            assert_eq!(report.scan_entries, 6 * 9, "{pattern}");
+            // One write to the log for every put and every delete.
+            assert_eq!(report.log_written_to, 350, "{pattern}");
+            assert_eq!(report.log_forced_to_disk, 0, "{pattern}");
+
+            // The store holds the keys that were not deleted.
+            let store = Store::open(folder.path()).expect("open the store of the run");
+            let everything = Interval::new(0, u64::MAX).expect("low <= high");
+            let left: Vec<u64> = store
+                .scan(everything)
+                .expect("scan")
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            let mut expected: Vec<u64> = keys.into_iter().filter(|k| !gone.contains(k)).collect();
+            expected.sort_unstable();
+            assert_eq!(left, expected, "{pattern}");
+
+            // Twice the same run, twice the same counts.
+            let again = run(&config, self::folder().path()).expect("run");
+            assert_eq!(again.bucket_files, report.bucket_files);
+            assert_eq!(again.bytes_on_disk, report.bytes_on_disk);
+            assert_eq!(again.files_read_per_lookup, report.files_read_per_lookup);
+            assert_eq!(again.files_read_per_scan, report.files_read_per_scan);
+        }
+    }
+
+    #[test]
+    fn with_every_key_deleted_no_lookup_finds_its_key_and_no_scan_runs() {
+        let config = Config {
+            deletes: 250,
+            ..config(Pattern::Drifting)
+        };
+        let report = run(&config, folder().path()).expect("run");
+        assert_eq!(report.keys_deleted, 250);
+        assert_eq!(report.lookups_found, 0);
+        assert_eq!(report.lookups_not_found, 40);
+        assert_eq!(report.scan_entries, 0);
+        assert_eq!(report.files_read_per_scan, 0.0);
+    }
+
+    #[test]
+    fn several_writers_put_every_key_once() {
+        for writers in [2, 4, 7, 256] {
+            let folder = folder();
+            let config = Config {
+                writers,
+                ..config(Pattern::Random)
+            };
+            let report = run(&config, folder.path()).expect("run");
+            assert_eq!(report.keys_put, 250, "{writers}");
+            assert_eq!(report.lookups_found, 40, "{writers}");
+            assert_eq!(report.lookups_not_found, 0, "{writers}");
+            assert_eq!(report.scan_entries, 6 * 9, "{writers}");
+            // Writes that wait together share one write to the log.
+            assert!((1..=250).contains(&report.log_written_to), "{writers}");
+            assert_eq!(report.log_forced_to_disk, 0, "{writers}");
+
+            let store = Store::open(folder.path()).expect("open the store of the run");
+            let everything = Interval::new(0, u64::MAX).expect("low <= high");
+            let found: Vec<u64> = store
+                .scan(everything)
+                .expect("scan")
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            let mut expected = keys(Pattern::Random, 250, 11);
+            expected.sort_unstable();
+            assert_eq!(found, expected, "{writers}");
+        }
+    }
+
+    #[test]
+    fn every_nth_gives_each_item_to_one_thread() {
+        let list: Vec<u64> = (0..10).collect();
+        assert_eq!(every_nth(&list, 0, 1).collect::<Vec<_>>(), list);
+        assert_eq!(every_nth(&list, 0, 4).collect::<Vec<_>>(), [0, 4, 8]);
+        assert_eq!(every_nth(&list, 3, 4).collect::<Vec<_>>(), [3, 7]);
+        for step in [1, 2, 3, 10, 25] {
+            let mut all: Vec<u64> = (0..step)
+                .flat_map(|first| every_nth(&list, first, step))
+                .collect();
+            all.sort_unstable();
+            assert_eq!(all, list, "{step}");
+        }
+    }
+
+    #[test]
+    fn writers_deletes_and_sync_writes_work_together() {
+        let config = Config {
+            writers: 4,
+            deletes: 100,
+            sync_writes: true,
+            ..config(Pattern::Drifting)
+        };
+        let report = run(&config, folder().path()).expect("run");
+        assert_eq!(report.keys_put, 250);
+        assert_eq!(report.keys_deleted, 100);
+        assert_eq!(report.lookups_found + report.lookups_not_found, 40);
+        assert_eq!(report.scan_entries, 6 * 9);
+        // The deletes come from one thread, one write to the log for each.
+        // The puts can share writes, and every write is forced once.
+        assert!((101..=350).contains(&report.log_written_to));
+        assert_eq!(report.log_forced_to_disk, report.log_written_to);
+
+        // What is found does not depend on the writers.
+        let one = Config {
+            writers: 1,
+            ..config
+        };
+        let one = run(&one, folder().path()).expect("run");
+        assert_eq!(one.lookups_not_found, report.lookups_not_found);
+        assert_eq!(one.log_written_to, 350);
+        assert_eq!(one.log_forced_to_disk, 350);
+    }
+
+    #[test]
+    fn readers_find_every_key_while_a_thread_puts_as_many_keys_again() {
+        for pattern in Pattern::ALL {
+            let plain = run(&config(pattern), folder().path()).expect("run");
+            for readers in [1, 4] {
+                let folder = folder();
+                let config = Config {
+                    readers,
+                    ..config(pattern)
+                };
+                let report = run(&config, folder.path()).expect("run");
+                assert_eq!(report.keys_put, 500, "{pattern}");
+                assert_eq!(report.lookups_found, 40, "{pattern}");
+                assert_eq!(report.lookups_not_found, 0, "{pattern}");
+                assert_eq!(report.scan_entries, 6 * 9, "{pattern}");
+                // The new keys are above the keys from before, and so are
+                // their files: a lookup reads the files it read without them.
+                assert_eq!(report.files_read_per_lookup, plain.files_read_per_lookup);
+                // One thread put the 250 new keys: one write to the log for
+                // each, and a record of 33 bytes behind the header of 12.
+                assert_eq!(report.log_written_to, 500, "{pattern}");
+                assert_eq!(report.log_bytes_before_close, 12 + 250 * 33);
+                assert_eq!(report.entries_recovered, 0);
+
+                // The store holds the keys and the same keys moved up.
+                let mut expected = keys(pattern, 250, 11);
+                let up = expected.iter().max().expect("a key") + 1;
+                expected.extend(expected.clone().iter().map(|key| key + up));
+                expected.sort_unstable();
+                let store = Store::open(folder.path()).expect("open the store");
+                let everything = Interval::new(0, u64::MAX).expect("low <= high");
+                let entries = store.scan(everything).expect("scan");
+                let found: Vec<u64> = entries.iter().map(|(key, _)| *key).collect();
+                assert_eq!(found, expected, "{pattern}");
+                for (key, value) in entries {
+                    assert_eq!(value, key.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn readers_do_not_find_a_deleted_key_whatever_the_timing() {
+        let deletes = Config {
+            deletes: 100,
+            sync_writes: true,
+            ..config(Pattern::Random)
+        };
+        let plain = run(&deletes, folder().path()).expect("run");
+        let config = Config {
+            readers: 3,
+            ..deletes
+        };
+        let report = run(&config, folder().path()).expect("run");
+        assert!(plain.lookups_not_found > 0);
+        assert_eq!(report.lookups_not_found, plain.lookups_not_found);
+        assert_eq!(report.lookups_found, plain.lookups_found);
+        assert_eq!(report.files_read_per_lookup, plain.files_read_per_lookup);
+        assert_eq!(report.log_forced_to_disk, 250 + 100 + 250);
+    }
+
+    #[test]
+    fn readers_on_a_store_with_no_keys_look_nothing_up() {
+        let config = Config {
+            keys: 0,
+            readers: 2,
+            ..config(Pattern::Sequential)
+        };
+        let report = run(&config, folder().path()).expect("run");
+        assert_eq!(report.keys_put, 0);
+        assert_eq!(report.lookups_found, 0);
+        assert_eq!(report.log_written_to, 0);
+    }
+
+    #[test]
+    fn a_wrong_configuration_is_refused_before_the_folder_is_touched() {
+        let parent = folder();
+        let missing = parent.path().join("run");
+        let wrong = [
+            (
+                Config {
+                    deletes: 251,
+                    ..config(Pattern::Sequential)
+                },
+                "cannot delete 251 keys of 250",
+            ),
+            (
+                Config {
+                    writers: 0,
+                    ..config(Pattern::Sequential)
+                },
+                "--writers must be at least 1",
+            ),
+            (
+                Config {
+                    readers: 257,
+                    ..config(Pattern::Sequential)
+                },
+                "--readers must not be above 256",
+            ),
+        ];
+        for (config, reason) in wrong {
+            let error = run(&config, &missing).expect_err("a wrong configuration");
+            assert!(matches!(error, Error::BadConfig(_)), "{error}");
+            assert!(error.to_string().contains(reason), "{error}");
+            assert!(!missing.exists());
+        }
     }
 
     #[test]

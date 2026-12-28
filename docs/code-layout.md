@@ -36,8 +36,8 @@ and a test of one thread writing to a store while four threads read it,
 and a test of eight threads writing to one store,
 and the
 `bench` crate
-with the performance program `pli-bench`, which has the option
-`--sync-writes`, and the `cli` crate with the command-line program `pli`.
+with the performance program `pli-bench`, which has the options
+`--sync-writes`, `--deletes`, `--writers` and `--readers`, and the `cli` crate with the command-line program `pli`.
 Everything else is marked "(later)".
 
 ## Keeping this page current
@@ -354,25 +354,40 @@ bench/
   src/
     lib.rs         declares the modules and the public API
     main.rs        the program pli-bench: reads the configuration from the
-                   command line, the option --sync-writes too, calls run
-                   and prints the report
-    config.rs      Config, the configuration of one run, and Pattern, the
-                   three load patterns: sequential, random, drifting
+                   command line, the options --sync-writes, --deletes,
+                   --writers and --readers too, refuses a wrong value,
+                   calls run and prints the report
+    config.rs      Config, the configuration of one run, with check, which
+                   refuses more deletes than keys, no writer thread and
+                   more than MAX_THREADS threads, and Pattern, the three
+                   load patterns: sequential, random, drifting
     keys.rs        the keys of each pattern for a seed, each key once
     rng.rs         the generator of the random numbers (SplitMix64)
-    workload.rs    run: open a store on a folder, put the keys, close,
-                   reopen, run the lookups, run the scans, close, and
-                   count the files and the bytes in the folder, the
-                   empty log of the store among them, and the
-                   bucket files a lookup and a scan read, on average,
-                   and the times the store forced its log to disk for a
-                   put, which is 0 without sync_writes in the Config
+    workload.rs    run: open a store on a folder, put the keys, from one
+                   thread or from several, delete the keys chosen from
+                   the seed, close, reopen, run the lookups, from several
+                   threads beside one thread that puts new keys above
+                   the others when readers are asked for, run the scans,
+                   close, and count the files and the bytes in the
+                   folder, the empty log of the store among them, the
+                   lookups found and not found, the bucket files a
+                   lookup and a scan read, on average, the times the
+                   store wrote to its log and forced it to disk, which is
+                   0 without sync_writes in the Config, the size of the
+                   log before the last close and the entries the reopen
+                   recovered
     report.rs      Report: the exact counts and the timings of a run, and
-                   the table it is printed as
-    error.rs       Error, the error type of run
+                   the table it is printed as, where a count that depends
+                   on timing with several writers has the kind "by timing"
+    error.rs       Error, the error type of run: a wrong configuration,
+                   a folder that is not empty, the folder, the store
   tests/
     run.rs         integration test of the public API: a run, its counts
-                   and its table, without and with sync_writes
+                   and its table, without and with sync_writes, with
+                   deletes, with four writers, with four readers and
+                   with all of them together; a wrong value is refused
+                   by run and by the program itself, which is also run
+                   with the new options
 ```
 
 The `cli` crate is a library and a program too. The library has one public
@@ -441,7 +456,13 @@ e2e/
                        values worked out in the test, the bucket files
                        with a model of the open buckets; a run with
                        --sync-writes, where the log is forced to disk
-                       once for every key; no timing is checked
+                       once for every key; a run with --deletes, whose
+                       lookups found and not found are made again in
+                       the test; a run with four --writers; a run with
+                       four --readers, with the model closing the store
+                       between the two lists of keys; a run with
+                       writers, deletes and --sync-writes together; no
+                       timing is checked
     store_routing.rs   the portable store with several open buckets:
                        100,000 evenly spread random keys, scans of a
                        hundredth of the key range; with 16 open buckets a
