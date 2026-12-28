@@ -1,0 +1,165 @@
+//! The command-line program `pli`: the portable PLI key-value store from a
+//! terminal.
+//!
+//! The crate is a library with one public function, [`run`], and the
+//! program `pli`, whose `main` only calls it. So a test runs a whole
+//! command without starting a process.
+
+mod args;
+mod command;
+mod hex;
+
+use std::io::Write;
+
+/// What `pli --help` prints.
+const USAGE: &str = "\
+Usage: pli [--hex] <command> <folder> [arguments]
+
+Uses the PLI key-value store in <folder> from a terminal. Every command
+opens the store, does its work and closes it.
+
+Commands:
+  put <folder> <key> <value>   store the value under the key
+  get <folder> <key>           print the value of the key and a line end;
+                               for a key that is not there print nothing,
+                               and the exit code is 1
+  delete <folder> <key>        delete the key
+  scan <folder> <low> <high>   print one line for each key from <low> to
+                               <high>, ascending: the key, a tab, the value
+  stats <folder>               print what the store holds
+  check <folder>               read every file of the store and print every
+                               problem found, one per line, and a last line
+                               that says whether the store is sound; the
+                               exit code is 1 for a damaged store; nothing
+                               in the folder is changed
+
+A key is a whole number from 0 to 18446744073709551615. A value is text.
+put and delete make a new store in an empty or missing folder. The other
+commands fail on a folder with no store.
+
+Options:
+  --hex        put takes the value as hexadecimal digits, two for a byte;
+               get and scan print values that way. Without it, get and
+               scan refuse a value that is not valid UTF-8 text.
+  --           what follows is no option, so a value can start with --
+  --help       print this text
+  --version    print the version
+
+Exit codes: 0 done; 1 the key is not there (get), or the store is damaged
+(check); 2 an error, with one line on the error output.
+";
+
+/// Runs one command of `pli` and returns the exit code of the program.
+///
+/// `arguments` is the command line without the name of the program.
+/// `output` gets what the command prints, and `error_output` gets the
+/// message of an error, as one line that starts with `pli: `.
+///
+/// The exit code is 0 when the command did its work. It is 1 when `get`
+/// found no value for the key, and when `check` found the store damaged.
+/// It is 2 for an error: a wrong command, a missing or extra argument, a
+/// key that is not a number, a store that is in use, a store that cannot be
+/// opened, and anything else that kept the command from its work. Then
+/// nothing was written to `output`.
+pub fn run(arguments: &[String], output: &mut dyn Write, error_output: &mut dyn Write) -> u8 {
+    let result = args::parse(arguments).and_then(|command| match command {
+        args::Command::Help => Ok((USAGE.to_string(), 0)),
+        args::Command::Version => Ok((format!("pli {}\n", env!("CARGO_PKG_VERSION")), 0)),
+        command => command::execute(&command),
+    });
+    let result = result.and_then(|(text, code)| {
+        output
+            .write_all(text.as_bytes())
+            .and_then(|()| output.flush())
+            .map_err(|error| format!("the output cannot be written: {error}"))?;
+        Ok(code)
+    });
+    match result {
+        Ok(code) => code,
+        Err(message) => {
+            // Nothing more can be done when this fails too.
+            let _ = writeln!(error_output, "pli: {message}");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    fn run_line(line: &str) -> (u8, String, String) {
+        let arguments: Vec<String> = line.split_whitespace().map(String::from).collect();
+        let (mut output, mut error_output) = (Vec::new(), Vec::new());
+        let code = run(&arguments, &mut output, &mut error_output);
+        (
+            code,
+            String::from_utf8(output).expect("text"),
+            String::from_utf8(error_output).expect("text"),
+        )
+    }
+
+    #[test]
+    fn help_prints_the_usage_text_with_every_command() {
+        let (code, output, error_output) = run_line("--help");
+        assert_eq!(code, 0);
+        assert_eq!(output, USAGE);
+        assert_eq!(error_output, "");
+        for word in [
+            "put <folder> <key> <value>",
+            "get <folder> <key>",
+            "delete <folder> <key>",
+            "scan <folder> <low> <high>",
+            "stats <folder>",
+            "check <folder>",
+            "--hex",
+            "--help",
+            "--version",
+        ] {
+            assert!(output.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn version_prints_the_name_and_the_version() {
+        let (code, output, error_output) = run_line("--version");
+        assert_eq!(code, 0);
+        assert_eq!(output, format!("pli {}\n", env!("CARGO_PKG_VERSION")));
+        assert_eq!(error_output, "");
+    }
+
+    #[test]
+    fn an_error_of_the_command_line_is_one_line_on_the_error_output_and_code_2() {
+        for line in ["", "push f 1 v", "get f", "get f 1 more", "get f seven"] {
+            let (code, output, error_output) = run_line(line);
+            assert_eq!(code, 2, "{line}");
+            assert_eq!(output, "", "{line}");
+            assert!(error_output.starts_with("pli: "), "{error_output}");
+            assert!(error_output.ends_with('\n'), "{error_output}");
+            assert_eq!(error_output.lines().count(), 1, "{error_output}");
+        }
+    }
+
+    /// An output that cannot be written to.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_written_is_an_error() {
+        let mut error_output = Vec::new();
+        let code = run(&["--help".to_string()], &mut Closed, &mut error_output);
+        assert_eq!(code, 2);
+        let error_output = String::from_utf8(error_output).expect("text");
+        assert!(error_output.starts_with("pli: the output cannot be written"));
+    }
+}
