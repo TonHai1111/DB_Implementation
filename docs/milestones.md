@@ -300,6 +300,99 @@ it serves the key-value store and the columnar database.
 - **The comparison of milestone 5 is run again**, to show what the tuning
   gained, and the IB-Tree is compared with learned indexes.
 
+### What the first comparison asks of the tuning
+
+Added on 2026-12-28 at Hai's request, because the store does not do well
+against the other stores yet. The numbers are in
+[`comparison-1.md`](comparison-1.md). The order below is Claude's proposal;
+Hai has not agreed to it, and it is set when this milestone is planned.
+
+Where the store stands against redb and RocksDB:
+
+| What | Times slower |
+| --- | --- |
+| A lookup of one key | 83 to 2,249 |
+| A scan of 100 keys | 13 to 372 |
+| A scan of 10,000 keys | 2.3 to 7.8 |
+| A scan of 10% or 30% of the keys, against RocksDB (side trial) | 2.9 to 3.1 |
+| A scan of 10% or 30% of the keys, against redb (side trial) | 7.9 to 11.5 |
+| Loading | 3 to 8 times faster than redb; 0.69 to 1.13 of RocksDB's speed |
+
+**What was measured after the report: the checksum.** Claude timed the
+parts of reading one bucket file of 1,000 entries (125,024 bytes), with a
+small trial program outside the repository. It wrote 200 bucket files with
+the engine's own `write_bucket_file` and took the median of 800 readings,
+in a Docker container on a Mac with an ARM processor, on 2026-12-28.
+
+| Part | Time |
+| --- | ---: |
+| `read_bucket_file`, all of it | 337 µs |
+| of that, the checksum, as the engine computes it | 310 µs |
+| Reading the bytes of the file alone | 32 µs |
+| The same checksum, computed 8 bytes at a time with 8 tables | 54 µs |
+| The same checksum, with the processor's CRC instruction | 15 µs |
+| Copying the 1,000 entries into the sorted map of a scan | 70 µs |
+
+So about nine tenths of the time of reading a bucket file is the checksum.
+The faster ways give the same CRC-32, so the file format does not change.
+
+The work, in the order Claude proposes:
+
+1. **A faster checksum.** One function in the engine. What to expect, as
+   estimates from the trial and not as measurements:
+   - Reading a bucket file takes about 85 µs with 8 tables, or about 45 µs
+     with the processor's instruction, in place of 337 µs.
+   - A scan of 10% or 30% of the keys goes from about 3 times slower than
+     RocksDB to about 1.3 to 1.7 times slower.
+   - A lookup on sequential keys goes from about 380 µs to about 80 to
+     120 µs. That is still 20 to 30 times slower than RocksDB, so items 2
+     and 3 are needed for lookups.
+   - Loading gains too. Every put is checksummed twice, once in the log and
+     once in its bucket file, and the two take about a quarter of the time
+     of a put.
+
+   The instruction on ARM computes this CRC-32. The one on Intel and AMD
+   processors computes another CRC, so there it needs a longer method or a
+   crate; this is looked at when the issue is written. The change is small
+   and touches no format, so it could be one issue before milestone 4.
+   That is for Hai to decide.
+2. **Keep bucket files that were read in memory**, up to a size the user
+   sets. A second read of a file then costs no reading and no checksum.
+   Both other stores do this.
+3. **Find one key without reading the whole file.** The entries of a file
+   sorted by key, with a small table of positions, and a checksum for each
+   part, so that a lookup reads and checks one part. This needs a new
+   version of the bucket file. A filter for each file, which says that a
+   key is certainly not in it, lets a lookup on random keys skip most of
+   the files whose ranges hold the key. Judged from the times, those are
+   about 10 to 20 files. A filter does not help a range scan.
+4. **Fewer files for one key**, which is the papers' own tuning: the
+   interval tuning of LDI and the merging of Min-Max, the first two items
+   of this milestone. On random keys a lookup takes 10 times as long as on
+   sequential keys at 1 million keys, and 20 times at 10 million.
+5. **A scan without the sorted map.** A scan copies every entry it reads
+   into a sorted map and then into a list. The map alone is 70 µs for
+   1,000 entries, one of the larger parts that are left of a wide scan
+   after item 1.
+6. **The second write.** The store writes 2.32 bytes for each byte stored,
+   because every put goes to the log and to a bucket file. At 1 million
+   keys that is more than both other stores write.
+7. **Space on disk.** An entry of 108 bytes takes 125 on disk: the bucket
+   file adds a sequence number of 8 bytes, a kind of 1 byte and a length
+   of 8 bytes. A shorter length would save about 7 of those bytes, which
+   is more than half of the 8% to 10% that the store is above RocksDB.
+
+**How the tuning is judged.** The comparison of milestone 5 is run before
+and after, with the wide range scans and the nearest-value searches that
+milestone 5 adds. Claude proposes these aims, to be set with Hai when the
+milestone is planned:
+
+- **Wide range queries: level with RocksDB or ahead.** This is what the
+  papers claim, so it is the aim that matters most.
+- **Loading: ahead of redb and level with RocksDB**, as now or better.
+- **A lookup of one key: no longer hundreds of times behind.** The design
+  is not made for it, but a key-value store is asked for single keys.
+
 ## Milestone 7: cloud key-value store, one node (sketch)
 
 - A server program that wraps the portable store and answers put, get and scan
