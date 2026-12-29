@@ -2,8 +2,10 @@
 
 Part of [milestone 3](milestone-3.md), for issue #72. Written by Claude on
 2026-12-28 from two runs of the comparison workflow that were made that day.
-Every number on this page comes from those two runs, which are linked below.
-The full tables, as the runs produced them, are at the end.
+Every number on this page comes from those two runs, which are linked below,
+except in the section on [range queries](#range-queries-what-the-papers-test-and-a-side-trial),
+which has a side trial of its own and says so. The full tables, as the runs
+produced them, are at the end.
 
 This is a first look. This store is not tuned, the other stores run with
 their defaults, and each size was run once. The page shows where the store
@@ -20,8 +22,15 @@ stands and what to work on. It does not say which store is best.
 - **Scans are behind as well, less so the longer they are.** A scan of 100
   keys is 13 to 372 times slower than the other two. A scan of 10,000 keys
   is 2.3 to 7.8 times slower.
-- **Loading is the strong side.** This store loads 3 to 8 times faster than
-  redb. On random keys it loads as fast as RocksDB. On sequential and
+- **The papers are about range queries, and these runs did not test
+  them.** The papers measure queries that return 0.3% to 57% of the rows.
+  The widest scan here returns 1% at most. A side trial with scans of 1%,
+  10% and 30% of the keys found this store about 3 times slower than
+  RocksDB at every width. See
+  [range queries](#range-queries-what-the-papers-test-and-a-side-trial).
+- **Loading is the strong side.** "Loading" is putting all the keys into
+  an empty store, and its speed is the column "puts/s". This store loads
+  3 to 8 times faster than redb. On random keys it loads as fast as RocksDB. On sequential and
   drifting keys RocksDB loads faster: this store reaches 0.69 to 0.86 of
   its speed.
 - **Bytes written: 2.32 for each byte stored, at every size and in every
@@ -262,8 +271,113 @@ than the other two.
 **"Nothing is cached."** Confirmed by the lookups on sequential keys, where
 no ranges overlap and a lookup is still about 100 times slower.
 
+## Range queries: what the papers test, and a side trial
+
+Hai said on 2026-12-28, after reading the numbers above, that the design is
+meant for range queries and searches for near values, not for the lookup of
+one key. This section checks that against the papers and the numbers.
+
+### What the papers test
+
+Every experiment with queries in the four papers is a range query: all rows
+whose indexed value lies between two values. Claude found no experiment
+with lookups of one key in them.
+
+| Paper | Share of the rows a query returns |
+| --- | --- |
+| PLI (SSDBM 2017) | 10%, 20% and 30% |
+| PLI+ (DAPD 2018) | 1% to 57% |
+| Min-Max (SSDBM 2021) | 0.3% to 5% |
+| LDI (IEEE BigData 2021) | 0.3% to 15% |
+
+The widest scan of the two runs above returns 10,000 keys. That is 1% of
+1 million keys and 0.1% of 10 million. So these runs are at the lower edge
+of the papers' range or below it, and most of what they measure, the
+lookups and the scans of 100 keys, is outside it.
+
+### What the two runs already show
+
+The gap gets smaller as a query returns more. Times slower than RocksDB at
+the median, at 10 million keys:
+
+| Pattern | One key | Scan of 100 keys | Scan of 10,000 keys |
+| --- | ---: | ---: | ---: |
+| Random | 450 | 164 | 5.3 |
+| Sequential | 91 | 13 | 2.4 |
+| Drifting | 93 | 13 | 2.5 |
+
+The lookup of one key is the worst case of this design: it reads a whole
+bucket file of 1,000 keys and returns one of them. A wide scan uses nearly
+everything it reads.
+
+### A side trial with wider scans
+
+To see whether the gap closes on wider scans, Claude ran `pli-compare` once
+more on 2026-12-28, with scans of 10,000, 100,000 and 300,000 keys on
+1 million keys. That is 1%, 10% and 30% of the keys.
+
+This trial is not one of the two runs above, and its speeds cannot be
+compared with theirs:
+
+- It ran in a Docker container on a Mac, not on GitHub: Linux
+  6.8.0-100-generic on an ARM processor, 4 processors, 7.7 GiB of memory.
+- It ran once, with 50 scans of each width and 1,000 lookups.
+- The code is the same commit, `0b5d942`, and the settings of the stores
+  are the same, with at most 1,024 open buckets.
+
+All three stores agreed with the plain map. The time of one scan at the
+median, in milliseconds:
+
+| Pattern | Scan of | This store | redb | RocksDB | Times slower than redb | Times slower than RocksDB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Sequential | 1% | 5.3 | 0.86 | 1.8 | 6.2 | 3.0 |
+| Sequential | 10% | 54.0 | 5.4 | 18.4 | 10.0 | 2.9 |
+| Sequential | 30% | 172.3 | 15.0 | 56.4 | 11.5 | 3.1 |
+| Random | 1% | 9.3 | 1.1 | 1.9 | 8.7 | 5.0 |
+| Random | 10% | 60.3 | 5.8 | 20.2 | 10.5 | 3.0 |
+| Random | 30% | 178.5 | 16.1 | 60.5 | 11.1 | 2.9 |
+| Drifting | 1% | 5.5 | 1.3 | 1.8 | 4.3 | 3.1 |
+| Drifting | 10% | 53.8 | 6.8 | 18.5 | 7.9 | 2.9 |
+| Drifting | 30% | 174.4 | 17.1 | 56.0 | 10.2 | 3.1 |
+
+What the trial shows:
+
+- **The gap does not close.** From 10% up this store is 2.9 to 3.1 times
+  slower than RocksDB in every pattern, and 7.9 to 11.5 times slower than
+  redb.
+  For each key a scan returns, this store spends 0.53 to 0.60 µs (0.93 on
+  random keys at 1%), RocksDB 0.18 to 0.20 µs, and redb 0.05 to 0.13 µs.
+  This store's and RocksDB's cost for each key stays the same as the scan
+  gets wider; redb's falls.
+- **The order in which the keys arrived stops mattering.** At 10% and 30%
+  a scan on random keys costs this store as much as on sequential keys,
+  within 12%. At 1% it costs 1.8 times as much, and for one key about
+  10 times as much. This is what the papers claim for approximately
+  sorted buckets: a wide range reads few buckets it does not need.
+
+Why it is still behind is Claude's reading; the trial does not show where
+the time goes.
+
+- **Reading a bucket file is slow.** In the trial a lookup on sequential
+  keys, which reads one bucket file of 1,000 keys, took 377 µs at the
+  median. A scan pays about that for every 1,000 keys it returns, which
+  is 0.38 µs of the 0.53 to 0.60 µs for each key. This is a cost of the
+  code as it is, and work for the tuning of milestone 6.
+- **The setting hides what the design saves.** Everything fits in memory,
+  so no store waits for a disk. The papers measured tables larger than
+  memory on real disks, against an index that is not clustered and against
+  an LSM tree that still merges.
+
+So the direction holds: this store is nearest to the others on wide range
+queries, and farthest on one key. But on this machine it is not ahead on
+any query yet.
+
 ## What the comparison could not show
 
+- **The queries the papers are about.** The two runs have no scan wider
+  than 1% of the keys. The side trial above has, but it is one run on
+  another machine. See
+  [range queries](#range-queries-what-the-papers-test-and-a-side-trial).
 - **One run for each size.** Nothing was repeated, so a small difference
   between two stores may be chance. The gaps in the table above are far
   larger than that.
@@ -312,11 +426,20 @@ decided.
    memory of the store alone, missing keys that fall between the keys,
    the files read for each lookup, both sizes on one machine, and more
    than one run.
+6. **Test the queries the design is for.** Scans of 1%, 10% and 30% of
+   the keys belong in the workload of the second part, next to the
+   lookups. Hai also asked on 2026-12-28 for searches for the nearest
+   values (k-NN), on one index and over several columns. They are in the
+   sketches of [milestones 4 and 5](milestones.md).
+7. **Make reading a bucket file faster.** It is the whole cost of a wide
+   scan, where items 1 to 3 do not help: a wide scan needs every key of
+   the files it reads.
 
 ## The tables as the runs produced them
 
-Each block is the file `compare-tables.txt` of the run, unchanged. It is
-also under Artifacts on the page of the run, as `compare-tables`. The
+Each of the first two blocks is the file `compare-tables.txt` of the run,
+unchanged. It is also under Artifacts on the page of the run, as
+`compare-tables`. The third block is the output of the side trial. The
 tables are wide; scroll to the right.
 
 ### 1 million keys
@@ -453,4 +576,70 @@ rocksdb   732511     279873              3.278                 6.803            
 timings, which change from run to run: puts/s, lookups/s, found median (us), found 99 in 100 (us), found longest (us), not found median (us), not found 99 in 100 (us), not found longest (us), scan 100 (us), scan 100 median (us), scan 100 99 in 100 (us), scan 100 longest (us), scan 10000 (us), scan 10000 median (us), scan 10000 99 in 100 (us), scan 10000 longest (us)
 measured from the system: bytes on disk, written per stored byte, most memory (KiB)
 exact counts, the same in every run: keys put, lookups found, lookups not found, scan 100 entries, scan 10000 entries, found times, not found times, scan 100 times, scan 10000 times
+```
+
+### The side trial with wide scans
+
+Not a run of the workflow: one run in a Docker container on a Mac, on
+2026-12-28, at commit `0b5d942`. The machine is described under
+[a side trial with wider scans](#a-side-trial-with-wider-scans). For each
+pattern the command was:
+
+```text
+pli-compare --stores pli,redb,rocksdb --pattern <pattern> --keys 1000000 --seed 1
+  --lookups 1000 --scans 50 --scan-widths 10000,100000,300000
+  --bucket-capacity 1000 --open-buckets 1024
+```
+
+```text
+pattern: sequential (the whole run took 31 s)
+
+workload: pattern sequential, keys 1000000, seed 1, value size 100, lookups 1000, scans 50 of each width, scan widths 10000,100000,300000
+settings of pli: bucket capacity 1000, open buckets 1024, a save point at 67108864 bytes of log, writes not forced to disk
+settings of redb: redb 5.0.1, one table from a u64 key to bytes in the file store.redb, each put its own write transaction, committed with Durability::None, which does not force it to disk; close makes everything durable; the puts since the last durable commit are lost if the program ends without close, which is weaker than pli
+settings of rocksdb: RocksDB 11.8.1 through the crate rocksdb 0.25.0, the default options of RocksDB with two changes: the database is created when it is missing, and compression is off, because pli does not compress; a key is stored as its 8 bytes with the highest byte first, so the order of the keys is the order of the numbers; the log of RocksDB is on, and no write is forced to disk; a scan is an iterator from the low key to the high key, both included
+
+store    puts/s  lookups/s  found median (us)  found 99 in 100 (us)  found longest (us)  not found median (us)  not found 99 in 100 (us)  not found longest (us)  scan 10000 (us)  scan 10000 median (us)  scan 10000 99 in 100 (us)  scan 10000 longest (us)  scan 100000 (us)  scan 100000 median (us)  scan 100000 99 in 100 (us)  scan 100000 longest (us)  scan 300000 (us)  scan 300000 median (us)  scan 300000 99 in 100 (us)  scan 300000 longest (us)  bytes on disk  written per stored byte  most memory (KiB)  keys put  lookups found  lookups not found  scan 10000 entries  scan 100000 entries  scan 300000 entries  found times  not found times  scan 10000 times  scan 100000 times  scan 300000 times
+-------  ------  ---------  -----------------  --------------------  ------------------  ---------------------  ------------------------  ----------------------  ---------------  ----------------------  -------------------------  -----------------------  ----------------  -----------------------  --------------------------  ------------------------  ----------------  -----------------------  --------------------------  ------------------------  -------------  -----------------------  -----------------  --------  -------------  -----------------  ------------------  -------------------  -------------------  -----------  ---------------  ----------------  -----------------  -----------------
+pli      451248       5251            377.334               427.501             451.126                  0.708                     2.000                   2.458           5451.9                5286.846                   5847.930                 5847.930           56387.9                54035.960                   80513.522                 80513.522          183622.0               172273.570                  181534.799                181534.799      125064108                     2.32              82352   1000000            500                500              500000              5000000             15000000          500              500                50                 50                 50
+redb     134402     474073              3.708                 8.291              14.708                  0.541                     0.584                  16.125            974.2                 856.044                    998.961                  998.961            7792.6                 5429.096                    8535.853                  8535.853           20716.3                15008.202                   17021.581                 17021.581      142610432                     1.07             181004   1000000            500                500              500000              5000000             15000000          500              500                50                 50                 50
+rocksdb  617794     343809              4.250                 8.292              24.792                  1.000                     1.167                  34.667           1923.0                1772.337                   2020.421                 2020.421           21921.7                18443.668                   23449.971                 23449.971           66530.4                56415.381                   64922.443                 64922.443      113811255                     1.74             101804   1000000            500                500              500000              5000000             15000000          500              500                50                 50                 50
+
+timings, which change from run to run: puts/s, lookups/s, found median (us), found 99 in 100 (us), found longest (us), not found median (us), not found 99 in 100 (us), not found longest (us), scan 10000 (us), scan 10000 median (us), scan 10000 99 in 100 (us), scan 10000 longest (us), scan 100000 (us), scan 100000 median (us), scan 100000 99 in 100 (us), scan 100000 longest (us), scan 300000 (us), scan 300000 median (us), scan 300000 99 in 100 (us), scan 300000 longest (us)
+measured from the system: bytes on disk, written per stored byte, most memory (KiB)
+exact counts, the same in every run: keys put, lookups found, lookups not found, scan 10000 entries, scan 100000 entries, scan 300000 entries, found times, not found times, scan 10000 times, scan 100000 times, scan 300000 times
+
+pattern: random (the whole run took 39 s)
+
+workload: pattern random, keys 1000000, seed 1, value size 100, lookups 1000, scans 50 of each width, scan widths 10000,100000,300000
+settings of pli: bucket capacity 1000, open buckets 1024, a save point at 67108864 bytes of log, writes not forced to disk
+settings of redb: redb 5.0.1, one table from a u64 key to bytes in the file store.redb, each put its own write transaction, committed with Durability::None, which does not force it to disk; close makes everything durable; the puts since the last durable commit are lost if the program ends without close, which is weaker than pli
+settings of rocksdb: RocksDB 11.8.1 through the crate rocksdb 0.25.0, the default options of RocksDB with two changes: the database is created when it is missing, and compression is off, because pli does not compress; a key is stored as its 8 bytes with the highest byte first, so the order of the keys is the order of the numbers; the log of RocksDB is on, and no write is forced to disk; a scan is an iterator from the low key to the high key, both included
+
+store    puts/s  lookups/s  found median (us)  found 99 in 100 (us)  found longest (us)  not found median (us)  not found 99 in 100 (us)  not found longest (us)  scan 10000 (us)  scan 10000 median (us)  scan 10000 99 in 100 (us)  scan 10000 longest (us)  scan 100000 (us)  scan 100000 median (us)  scan 100000 99 in 100 (us)  scan 100000 longest (us)  scan 300000 (us)  scan 300000 median (us)  scan 300000 99 in 100 (us)  scan 300000 longest (us)  bytes on disk  written per stored byte  most memory (KiB)  keys put  lookups found  lookups not found  scan 10000 entries  scan 100000 entries  scan 300000 entries  found times  not found times  scan 10000 times  scan 100000 times  scan 300000 times
+-------  ------  ---------  -----------------  --------------------  ------------------  ---------------------  ------------------------  ----------------------  ---------------  ----------------------  -------------------------  -----------------------  ----------------  -----------------------  --------------------------  ------------------------  ----------------  -----------------------  --------------------------  ------------------------  -------------  -----------------------  -----------------  --------  -------------  -----------------  ------------------  -------------------  -------------------  -----------  ---------------  ----------------  -----------------  -----------------
+pli      389067        265           3755.217              4128.009            4256.968               3757.133                  4067.968                4418.718           9559.3                9285.438                  11220.984                11220.984           63402.4                60347.891                   62497.479                 62497.479          190189.5               178470.414                  187389.268                187389.268      125086860                     2.32              77984   1000000            500                500              500000              5000000             15000000          500              500                50                 50                 50
+redb     118093     314906              2.542                 6.500              19.709                  2.542                     6.416                  13.917           1138.2                1063.877                   1135.003                 1135.003            9022.0                 5755.430                    9860.398                  9860.398           23054.3                16080.079                   18528.793                 18528.793      165564416                     1.53             231952   1000000            500                500              500000              5000000             15000000          500              500                50                 50                 50
+rocksdb  383765     156697              5.959                10.459              15.875                  6.875                    10.000                  35.834           2035.0                1856.838                   2152.172                 2152.172           23687.0                20228.713                   24550.473                 24550.473           69923.3                60544.681                   70385.412                 70385.412      115731247                     1.75             101700   1000000            500                500              500000              5000000             15000000          500              500                50                 50                 50
+
+timings, which change from run to run: puts/s, lookups/s, found median (us), found 99 in 100 (us), found longest (us), not found median (us), not found 99 in 100 (us), not found longest (us), scan 10000 (us), scan 10000 median (us), scan 10000 99 in 100 (us), scan 10000 longest (us), scan 100000 (us), scan 100000 median (us), scan 100000 99 in 100 (us), scan 100000 longest (us), scan 300000 (us), scan 300000 median (us), scan 300000 99 in 100 (us), scan 300000 longest (us)
+measured from the system: bytes on disk, written per stored byte, most memory (KiB)
+exact counts, the same in every run: keys put, lookups found, lookups not found, scan 10000 entries, scan 100000 entries, scan 300000 entries, found times, not found times, scan 10000 times, scan 100000 times, scan 300000 times
+
+pattern: drifting (the whole run took 32 s)
+
+workload: pattern drifting, keys 1000000, seed 1, value size 100, lookups 1000, scans 50 of each width, scan widths 10000,100000,300000
+settings of pli: bucket capacity 1000, open buckets 1024, a save point at 67108864 bytes of log, writes not forced to disk
+settings of redb: redb 5.0.1, one table from a u64 key to bytes in the file store.redb, each put its own write transaction, committed with Durability::None, which does not force it to disk; close makes everything durable; the puts since the last durable commit are lost if the program ends without close, which is weaker than pli
+settings of rocksdb: RocksDB 11.8.1 through the crate rocksdb 0.25.0, the default options of RocksDB with two changes: the database is created when it is missing, and compression is off, because pli does not compress; a key is stored as its 8 bytes with the highest byte first, so the order of the keys is the order of the numbers; the log of RocksDB is on, and no write is forced to disk; a scan is an iterator from the low key to the high key, both included
+
+store    puts/s  lookups/s  found median (us)  found 99 in 100 (us)  found longest (us)  not found median (us)  not found 99 in 100 (us)  not found longest (us)  scan 10000 (us)  scan 10000 median (us)  scan 10000 99 in 100 (us)  scan 10000 longest (us)  scan 100000 (us)  scan 100000 median (us)  scan 100000 99 in 100 (us)  scan 100000 longest (us)  scan 300000 (us)  scan 300000 median (us)  scan 300000 99 in 100 (us)  scan 300000 longest (us)  bytes on disk  written per stored byte  most memory (KiB)  keys put  lookups found  lookups not found  scan 10000 entries  scan 100000 entries  scan 300000 entries  found times  not found times  scan 10000 times  scan 100000 times  scan 300000 times
+-------  ------  ---------  -----------------  --------------------  ------------------  ---------------------  ------------------------  ----------------------  ---------------  ----------------------  -------------------------  -----------------------  ----------------  -----------------------  --------------------------  ------------------------  ----------------  -----------------------  --------------------------  ------------------------  -------------  -----------------------  -----------------  --------  -------------  -----------------  ------------------  -------------------  -------------------  -----------  ---------------  ----------------  -----------------  -----------------
+pli      476348       2591            377.501               426.960             805.460                377.209                   746.377                 773.960           5725.4                5468.429                   5944.097                 5944.097           55823.8                53820.374                   54807.001                 54807.001          186003.6               174385.735                  187148.098                187148.098      125064108                     2.32              81840   1000000            500                500              500000              5000000             15000000          500              500                50                 50                 50
+redb     128034     278180              3.875                 7.333               8.000                  3.958                     6.834                  16.375           1317.5                1257.628                   1324.628                 1324.628           10289.9                 6775.641                   13449.239                 13449.239           24439.9                17099.956                   19149.752                 19149.752      285216768                     1.96             278484   1000000            500                500              500000              5000000             15000000          500              500                50                 50                 50
+rocksdb  562295     227693              4.042                 7.917              15.208                  4.042                     7.959                  28.250           1956.3                1767.004                   2214.963                 2214.963           21513.6                18481.542                   21341.590                 21341.590           65401.2                56037.378                   65486.942                 65486.942      114135269                     1.74             101808   1000000            500                500              500000              5000000             15000000          500              500                50                 50                 50
+
+timings, which change from run to run: puts/s, lookups/s, found median (us), found 99 in 100 (us), found longest (us), not found median (us), not found 99 in 100 (us), not found longest (us), scan 10000 (us), scan 10000 median (us), scan 10000 99 in 100 (us), scan 10000 longest (us), scan 100000 (us), scan 100000 median (us), scan 100000 99 in 100 (us), scan 100000 longest (us), scan 300000 (us), scan 300000 median (us), scan 300000 99 in 100 (us), scan 300000 longest (us)
+measured from the system: bytes on disk, written per stored byte, most memory (KiB)
+exact counts, the same in every run: keys put, lookups found, lookups not found, scan 10000 entries, scan 100000 entries, scan 300000 entries, found times, not found times, scan 10000 times, scan 100000 times, scan 300000 times
 ```

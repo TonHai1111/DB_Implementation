@@ -162,6 +162,14 @@ In short; the tables, the settings and the limits are in
   pattern. That is the most of the three stores at 1 million keys, and the
   least at 10 million random keys, where RocksDB writes 3.90 and redb
   16.50.
+- **Range queries, which the papers are about, were hardly tested.** The
+  papers measure queries that return 0.3% to 57% of the rows; the widest
+  scan of the two runs returns 1% at most. The gap gets smaller as a scan
+  gets wider. A side trial on another machine, with scans of 1%, 10% and
+  30% of the keys, found this store about 3 times slower than RocksDB at
+  every width. Hai asked on 2026-12-28 for wide range queries and searches
+  for the nearest values in the next milestones; see
+  [`milestones.md`](milestones.md).
 
 ## When it is done
 
