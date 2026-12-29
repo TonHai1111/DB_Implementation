@@ -3,10 +3,11 @@
 Part of the [milestones](milestones.md). Drafted by Claude on 2026-12-27 at
 Hai's request, and agreed by Hai the same day.
 
-State: being built since 2026-12-27. The nine issues are #64 to #72 on GitHub,
-grouped under the milestone "Milestone 3: comparison, first part". The text of
-each issue is the specification; the table below is the summary. GitHub shows
-which are merged.
+State: done on 2026-12-28. All nine issues are built and merged. They are
+#64 to #72 on GitHub, grouped under the milestone "Milestone 3: comparison,
+first part". The text of each issue is the specification; the table below is
+the summary. The report is [`comparison-1.md`](comparison-1.md). How the run
+went and what the comparison shows are at the end of this page.
 
 ## The goal
 
@@ -115,8 +116,65 @@ to the factory without asking (Hai, 2026-12-27).
 It starts after milestone 2 and the [skills step](skills-step.md). #64 can
 be merged at any time before that; only #68 depends on it.
 
+## How the run went
+
+The nine issues were built on 2026-12-27 and 2026-12-28, in nine pull
+requests: #74, #89, #94, #95, #96, #97, #99, #100, and the one with the
+report.
+
+- **Who built and who merged.** The mini factory built #65 to #70 and merged
+  all six itself. Claude wrote #64, #71 and #72, which change the container,
+  CI and a page, and Hai had them merged.
+- **The order changed once.** #68, RocksDB, needs the Clang library in the
+  container, which is #64 and waited for Hai's word. So the factory built
+  #69 and #70 first, and #68 after them.
+- **The plan was wrong in one place.** It said every store gives the same
+  promise for a write. The review of #67 found that redb does not: with its
+  commits not forced to disk, the puts since the last forced commit are lost
+  if the program ends without a close. The row "How safe a write is" above
+  was corrected in pull request #98, and the report says it too.
+- **macOS machines.** On #67 GitHub cancelled the job `check-macos` eight
+  times in a row because no machine was free. It passed on the ninth start,
+  and the pull request merged almost two hours after it was opened.
+- **The comparison workflow.** A run on `main` cannot use the RocksDB build
+  that a pull request kept, so the first run on `main` built it again, in
+  6 minutes. Later runs reuse it.
+- **The runs for the report.** Two runs, one for each size, started by hand
+  on 2026-12-28. Both passed, and all four stores agreed with the plain map
+  in every table. The run at 10 million keys waited 19 minutes for a
+  machine and then took 21 minutes. GitHub gave the two runs two different
+  machines, so the stores of one size are compared on one machine, and the
+  two sizes are not compared with each other for speed.
+
+## What the comparison shows
+
+In short; the tables, the settings and the limits are in
+[`comparison-1.md`](comparison-1.md).
+
+- **Lookups are far behind.** With 10 million random keys this store
+  answers 158 lookups a second, against 344,068 for redb and 70,197 for
+  RocksDB. On keys that arrive in order a lookup is still about 100 times
+  slower.
+- **Loading is the strong side.** It loads 3 to 8 times faster than redb,
+  as fast as RocksDB on random keys, and at 0.69 to 0.86 of RocksDB's speed
+  on keys that arrive in order.
+- **Bytes written.** 2.32 for each byte stored, at every size and in every
+  pattern. That is the most of the three stores at 1 million keys, and the
+  least at 10 million random keys, where RocksDB writes 3.90 and redb
+  16.50.
+- **Range queries, which the papers are about, were hardly tested.** The
+  papers measure queries that return 0.3% to 57% of the rows; the widest
+  scan of the two runs returns 1% at most. The gap gets smaller as a scan
+  gets wider. A side trial on another machine, with scans of 1%, 10% and
+  30% of the keys, found this store about 3 times slower than RocksDB at
+  every width. Hai asked on 2026-12-28 for wide range queries and searches
+  for the nearest values in the next milestones; see
+  [`milestones.md`](milestones.md).
+
 ## When it is done
 
 - The nine issues, #64 to #72, are closed.
 - `docs/comparison-1.md` is merged, with numbers from one run on one machine.
+  As it went, there was one run for each size, and the two ran on two
+  machines; see [How the run went](#how-the-run-went).
 - [`milestones.md`](milestones.md) and the roadmap are updated.

@@ -3,8 +3,10 @@
 Status: the foundations and the portable key-value store are built
 (milestones 0, 1 and 2, done 2026-12-27): it deletes, survives a crash, has a
 command-line program, runs on Linux, macOS and Windows, and takes several
-threads. It is not compared with other stores and not tuned yet. Everything
-else is still a plan.
+threads. A first comparison with redb and RocksDB is done too (milestone 3,
+2026-12-28, [`comparison-1.md`](comparison-1.md)): the store loads fast, and
+its lookups are far behind. It is not tuned yet. Everything else is still a
+plan.
 Written 2026-12-26 from what Hai said that day, and extended on 2026-12-27.
 
 ## The plan
@@ -112,11 +114,13 @@ the engine is not forked.
 ## Milestones
 
 The order in which the stores are built is in [`milestones.md`](milestones.md):
-foundations (done), the portable key-value store in two milestones, a first
-comparison against other databases, the portable columnar database, the
-comparison for both stores, the tuning of both, then the cloud versions. The
-first two are planned in detail in [`milestone-1.md`](milestone-1.md) and
-[`milestone-2.md`](milestone-2.md).
+foundations (done), the portable key-value store in two milestones (done), a
+first comparison against other databases (done), the portable columnar
+database, the comparison for both stores, the tuning of both, then the cloud
+versions. The first three have a page each:
+[`milestone-1.md`](milestone-1.md), [`milestone-2.md`](milestone-2.md) and
+[`milestone-3.md`](milestone-3.md), with the report of the comparison in
+[`comparison-1.md`](comparison-1.md).
 
 ## Open questions
 

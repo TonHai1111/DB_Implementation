@@ -7,8 +7,9 @@ built. Each milestone ends with something a person can use and measure.
 
 Written 2026-12-27. Milestone 1 is built; its page is
 [`milestone-1.md`](milestone-1.md). Milestone 2 is built too; its page is
-[`milestone-2.md`](milestone-2.md). Milestone 3 is being built; its page is
-[`milestone-3.md`](milestone-3.md). Milestones 4 to 9 are sketches: their
+[`milestone-2.md`](milestone-2.md). Milestone 3 is built as well, on
+2026-12-28; its page is [`milestone-3.md`](milestone-3.md) and its report is
+[`comparison-1.md`](comparison-1.md). Milestones 4 to 9 are sketches: their
 content can still change, and each gets its own detailed page before its first
 issue is written. Their order was agreed by Hai on 2026-12-27; see
 [The order, and what changed](#the-order-and-what-changed). Between
@@ -32,8 +33,8 @@ All four share one engine: buckets, bucket files and the IB-Tree.
 | 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Done 2026-12-27 |
 | 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Done 2026-12-27 |
 | | Skills for the work (a short step, not a milestone) | Have the agent run the tests and read the logs the same way every time | Done 2026-12-27 |
-| 3 | Comparison, first part: the key-value store | See first numbers for the store against other open-source stores on the same workloads | Being built, issues #64 to #72 |
-| 4 | Portable columnar database | Keep a table with typed columns on one device, and query it by a range on an indexed column | Sketch |
+| 3 | Comparison, first part: the key-value store | See first numbers for the store against other open-source stores on the same workloads | Done 2026-12-28 |
+| 4 | Portable columnar database | Keep a table with typed columns on one device, and query it by ranges on indexed columns and for the nearest rows | Sketch |
 | 5 | Comparison, second part: both stores | See, in one report, how the key-value store and the columnar database do against others | Sketch |
 | 6 | Both portable stores, tuned | See both keep up with changing data, and see the comparison improve | Sketch |
 | 7 | Cloud key-value store, one node | Talk to the store over the network | Sketch |
@@ -62,6 +63,15 @@ Hai set the order of milestones 3 to 6 on 2026-12-27:
 - **Skills for the work come right after milestone 2**, before the first
   comparison, so every later issue gains from them and the run of milestone 2
   is not interrupted.
+
+Hai added two kinds of query on 2026-12-28, after the first comparison:
+
+- **Wide range queries become a main test.** The papers measure queries that
+  return 0.3% to 57% of the rows, and the first comparison had no scan wider
+  than 1%. Milestone 5 gets scans at the papers' sizes.
+- **Searches for the nearest values (k-NN)**, on one index and over several
+  columns. The papers do not have them. They are in the sketch of
+  milestone 4.
 
 In the first version of this page the tuning was milestone 4 and the columnar
 database milestone 5. What moved:
@@ -137,7 +147,7 @@ done once, after milestone 2 and before milestone 3. Detail, and how it went:
 
 This repository is public, so a skill holds no password, key or private path.
 
-## Milestone 3: comparison, first part: the key-value store (being built)
+## Milestone 3: comparison, first part: the key-value store (done)
 
 Asked for by Hai on 2026-12-27: know how the store does against others, to
 see where to improve it. This part is a first look, to get a feeling of where
@@ -163,6 +173,25 @@ nine issues are #64 to #72.
 - **What to expect.** The store is not tuned yet. On random keys a lookup
   reads about 16 bucket files today (see [`milestone-1.md`](milestone-1.md)),
   and the first numbers will show that.
+
+Done on 2026-12-28. The report is [`comparison-1.md`](comparison-1.md): this
+store against redb and RocksDB at 1 million and at 10 million keys, run on
+GitHub's Linux machines. What it shows:
+
+- **Lookups are far behind.** With 10 million random keys the store answers
+  158 lookups a second, against 344,068 for redb and 70,197 for RocksDB. A
+  lookup reads whole bucket files and keeps nothing in memory.
+- **Loading is the strong side**: 3 to 8 times faster than redb, and as fast
+  as RocksDB on random keys.
+- **Bytes written** are 2.32 for each byte stored at every size. The other
+  two write less at 1 million keys, and more at 10 million random keys.
+- **Range queries, which the papers are about, were hardly tested.** The
+  gap gets smaller as a scan gets wider. A side trial with scans of 1%, 10%
+  and 30% of the keys found the store about 3 times slower than RocksDB at
+  every width.
+
+The list of where the store is behind, worst first, is in the report. It is
+what the tuning of milestone 6 starts from.
 
 Candidates. All are free and open source, and none needs a paid licence to
 install or run. Licences as GitHub showed them on 2026-12-27:
@@ -204,6 +233,29 @@ value. The LDI paper's experiments use three projections of one table, of 29,
   query with a range on it reads few buckets.
 - **Queries**: select some columns of the rows where the indexed column is in
   a range, and simple sums and counts over them.
+- **Queries the papers do not have**, asked for by Hai on 2026-12-28. The
+  first comparison showed that the design is nearest to the other stores on
+  wide range queries and farthest on the lookup of one key, so the queries
+  built next are of the first kind.
+  - **The k nearest values on one index** (k-NN). The search reads the
+    buckets around the value asked for and keeps the k nearest values. It
+    stops when no bucket that was not read has a range that can hold a
+    nearer one. The key-value store gets this first, since it has one index.
+  - **A range on several columns at once**, such as a distance between two
+    values and an amount between two values.
+  - **The k nearest rows to a point in a few columns.** Two ways to build
+    it, to be weighed at the design step:
+    - **Several indexes**, one for each column. A range in each index gives
+      candidate rows, and the rows are matched by a row number that every
+      projection keeps. The papers' model has no such number.
+    - **One index on a key computed from the columns.** iDistance (Jagadish
+      and others, ACM TODS 2005) uses the distance to a reference point; a
+      space-filling curve such as Z-order mixes the bits of the columns.
+      Either turns the search into the one-index search above, and the
+      index then serves that group of columns only.
+  - **For a few columns**, about 2 to 5, not for long vectors. With
+    hundreds of dimensions a range on each column removes almost no rows,
+    and stores built for vectors do better.
 - **The same engine** as the key-value store. What the engine must learn for
   columns is designed at the start of this milestone:
   - **Keys of more types** than `u64`: signed integers, floating point,
@@ -226,6 +278,11 @@ value. The LDI paper's experiments use three projections of one table, of 29,
   adapter for a columnar database on one device. DuckDB is the candidate.
 - **The key-value comparison is run again** in the same run, with more of the
   candidate stores if the first part showed they are worth it.
+- **Range queries at the papers' sizes**: scans of 1%, 10% and 30% of the
+  keys, next to the lookups. The first part had no scan wider than 1%.
+- **The nearest-value searches of milestone 4**: the k nearest keys against
+  the key-value stores, and the queries over several columns against the
+  columnar database.
 - **The result**: one report page for both stores, and a list of where each is
   behind. That list sets the order of work in milestone 6.
 

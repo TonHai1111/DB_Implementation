@@ -101,8 +101,10 @@ compare/       crate pli-compare: the comparison program, a library and
                RocksDB with the Cargo feature rocksdb; before a
                store is timed, its answers are checked against a
                plain map
-docs/          the roadmap, this file, and file-formats.md: the files of
-               a store folder and the rule for a change of a format
+docs/          the roadmap, the milestone pages, this file,
+               file-formats.md: the files of a store folder and the
+               rule for a change of a format, and comparison-1.md: the
+               first report of the comparison program
 .gitattributes marks everything under e2e/tests/data/ as binary, so git
                changes no byte of it on any system
 .github/       the workflows: CI (workflows/ci.yml), on every pull
