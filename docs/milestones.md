@@ -7,8 +7,9 @@ built. Each milestone ends with something a person can use and measure.
 
 Written 2026-12-27. Milestone 1 is built; its page is
 [`milestone-1.md`](milestone-1.md). Milestone 2 is built too; its page is
-[`milestone-2.md`](milestone-2.md). Milestone 3 is being built; its page is
-[`milestone-3.md`](milestone-3.md). Milestones 4 to 9 are sketches: their
+[`milestone-2.md`](milestone-2.md). Milestone 3 is built as well, on
+2026-12-28; its page is [`milestone-3.md`](milestone-3.md) and its report is
+[`comparison-1.md`](comparison-1.md). Milestones 4 to 9 are sketches: their
 content can still change, and each gets its own detailed page before its first
 issue is written. Their order was agreed by Hai on 2026-12-27; see
 [The order, and what changed](#the-order-and-what-changed). Between
@@ -32,7 +33,7 @@ All four share one engine: buckets, bucket files and the IB-Tree.
 | 1 | Portable store, first working version | Open a store on a folder, put, get and scan keys, close it, reopen it, and measure it | Done 2026-12-27 |
 | 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Done 2026-12-27 |
 | | Skills for the work (a short step, not a milestone) | Have the agent run the tests and read the logs the same way every time | Done 2026-12-27 |
-| 3 | Comparison, first part: the key-value store | See first numbers for the store against other open-source stores on the same workloads | Being built, issues #64 to #72 |
+| 3 | Comparison, first part: the key-value store | See first numbers for the store against other open-source stores on the same workloads | Done 2026-12-28 |
 | 4 | Portable columnar database | Keep a table with typed columns on one device, and query it by a range on an indexed column | Sketch |
 | 5 | Comparison, second part: both stores | See, in one report, how the key-value store and the columnar database do against others | Sketch |
 | 6 | Both portable stores, tuned | See both keep up with changing data, and see the comparison improve | Sketch |
@@ -137,7 +138,7 @@ done once, after milestone 2 and before milestone 3. Detail, and how it went:
 
 This repository is public, so a skill holds no password, key or private path.
 
-## Milestone 3: comparison, first part: the key-value store (being built)
+## Milestone 3: comparison, first part: the key-value store (done)
 
 Asked for by Hai on 2026-12-27: know how the store does against others, to
 see where to improve it. This part is a first look, to get a feeling of where
@@ -163,6 +164,21 @@ nine issues are #64 to #72.
 - **What to expect.** The store is not tuned yet. On random keys a lookup
   reads about 16 bucket files today (see [`milestone-1.md`](milestone-1.md)),
   and the first numbers will show that.
+
+Done on 2026-12-28. The report is [`comparison-1.md`](comparison-1.md): this
+store against redb and RocksDB at 1 million and at 10 million keys, run on
+GitHub's Linux machines. What it shows:
+
+- **Lookups are far behind.** With 10 million random keys the store answers
+  158 lookups a second, against 344,068 for redb and 70,197 for RocksDB. A
+  lookup reads whole bucket files and keeps nothing in memory.
+- **Loading is the strong side**: 3 to 8 times faster than redb, and as fast
+  as RocksDB on random keys.
+- **Bytes written** are 2.32 for each byte stored at every size. The other
+  two write less at 1 million keys, and more at 10 million random keys.
+
+The list of where the store is behind, worst first, is in the report. It is
+what the tuning of milestone 6 starts from.
 
 Candidates. All are free and open source, and none needs a paid licence to
 install or run. Licences as GitHub showed them on 2026-12-27:
