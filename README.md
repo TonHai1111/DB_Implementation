@@ -717,8 +717,10 @@ stores that are still to come, is in
 RocksDB is a large C++ program, and the crate `rocksdb` compiles it from
 source. So it is behind a Cargo feature of `pli-compare`, `rocksdb`, which
 is off by default: `cargo build`, `cargo clippy` and `cargo test` of the
-workspace do not compile RocksDB, and neither does CI. Build and run with
-it, from the repository root:
+workspace do not compile RocksDB, and neither do the jobs that run on every
+pull request. One workflow does, [the comparison on
+GitHub](#the-comparison-on-github). Build and run with it, from the
+repository root:
 
 ```bash
 cargo build --release -p pli-compare --features rocksdb
@@ -765,6 +767,48 @@ cargo clippy -p pli-compare --features rocksdb --all-targets -- -D warnings
 cargo test -p pli-compare --features rocksdb
 cargo test -p pli-e2e --features rocksdb
 ```
+
+### The comparison on GitHub
+
+The workflow `Compare` (`.github/workflows/compare.yml`) runs the
+comparison on one of GitHub's Linux machines, with the four stores, in a
+release build with RocksDB. It is started by hand. It does not run on a
+push to `main`, and of the pull requests only on one that changes
+`compare/`, `Cargo.lock` or the workflow file.
+
+To start it, open the Actions page of the repository, choose `Compare` in
+the list on the left, and press "Run workflow". Or, from a terminal:
+
+```bash
+gh workflow run compare.yml -f keys=1000000
+gh workflow run compare.yml -f keys=10000000 -f bucket_capacity=1000 -f open_buckets=64
+```
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `keys` | 1000000 | the number of keys each store is loaded with, for each load pattern (`--keys`) |
+| `bucket_capacity` | 1000 | for `pli`: the number of entries a bucket holds (`--bucket-capacity`) |
+| `open_buckets` | 64 | for `pli`: the highest number of open buckets (`--open-buckets`) |
+
+A run started by hand does this once for each of the three load patterns:
+every store is checked and then loaded with the keys, each with a value of
+100 bytes; then 100,000 lookups, half of them for keys that are not there,
+and 1,000 scans of 100 keys and 1,000 scans of 10,000 keys. The seed is 1.
+The first run after a change of `Cargo.lock` or of the Rust version
+compiles RocksDB, which takes several minutes; later runs reuse the build.
+
+To find the tables, open the run on the Actions page. Its summary page
+shows the three tables, one for each load pattern, under a few lines that
+give the commit, the date, the machine and the compiler. Under Artifacts
+the same text can be downloaded as `compare-tables`, which holds the file
+`compare-tables.txt`. The run fails when a store was left out by the check
+or failed; the tables of the other stores are still there.
+
+On a pull request that changes the comparison program, the same job first
+runs the tests with RocksDB switched on, the three commands above in a
+release build, and then the run at a small size: 20,000 keys, 1,000
+lookups, and 100 scans of 100 keys and of 1,000 keys. Its check on the pull
+request is named `compare`. It is not required for a merge by GitHub.
 
 ## C++ (`cpp/`)
 

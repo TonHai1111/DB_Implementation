@@ -105,7 +105,9 @@ docs/          the roadmap, this file, and file-formats.md: the files of
                a store folder and the rule for a change of a format
 .gitattributes marks everything under e2e/tests/data/ as binary, so git
                changes no byte of it on any system
-.github/       the CI workflow (workflows/ci.yml)
+.github/       the workflows: CI (workflows/ci.yml), on every pull
+               request, and the comparison (workflows/compare.yml),
+               started by hand
 .claude/skills/  skills for the agent: one folder for each routine job,
                with a page of instructions and its scripts
 cpp/ python/ simulation/ data/ results/    the papers' research code
@@ -486,8 +488,8 @@ The build needs a C++ compiler and the Clang library; the factory's
 container has both.
 
 - With the feature off, which is what `cargo build`, `cargo clippy` and
-  `cargo test` of the workspace and every CI job use, RocksDB is not
-  compiled, and `src/rocksdb.rs` is not part of the crate. The store name
+  `cargo test` of the workspace and every job of the workflow CI use,
+  RocksDB is not compiled, and `src/rocksdb.rs` is not part of the crate. The store name
   `rocksdb` is refused with one line that says the program was built
   without RocksDB and how to build it with it, and the exit code 2.
 - With the feature on, `rocksdb` is a store like the others: it is in the
@@ -500,7 +502,8 @@ container has both.
   `#[cfg(feature = "rocksdb")]` or `#[cfg(not(feature = "rocksdb"))]`. A
   test that needs RocksDB has the first; no test is skipped at run time.
 - RocksDB is only required to build on Linux. These are run with the
-  feature on, in the factory's container:
+  feature on, in the factory's container, and in a release build by the
+  workflow `Compare` on a pull request that changes `compare/`:
 
 ```
 cargo clippy -p pli-compare --features rocksdb --all-targets -- -D warnings
@@ -941,14 +944,60 @@ says how to read its table and where to find the table of a CI run:
 cargo run --release -p pli-bench -- --help
 ```
 
-The comparison program is run by hand only, in a release build; no CI job
-runs it, beyond its tests in the jobs above. Every job builds it without
-the feature `rocksdb`, so no job compiles RocksDB. `README.md` says how to read
-its table:
+The seven jobs of CI build the comparison program without the feature
+`rocksdb`, so none of them compiles RocksDB, and none runs the program
+beyond its tests. `README.md` says how to read its table:
 
 ```
 cargo run --release -p pli-compare -- --help
 ```
+
+The comparison has a workflow of its own, `.github/workflows/compare.yml`,
+named `Compare`, with one job, `compare`, on Linux (`ubuntu-latest`). It
+builds the program in a release build with RocksDB. It runs in two cases
+and in no other: not on other pull requests, and not on a push to `main`.
+
+- **Started by hand**, with the number of keys as its input, and the bucket
+  capacity and the number of open buckets of `pli`. It runs the four stores
+  for the three load patterns, with the sizes of `docs/milestone-3.md`.
+- **On a pull request that changes `compare/`, `Cargo.lock` or the workflow
+  file.** It runs the tests with RocksDB switched on, and then the same run
+  at a small size, so the RocksDB code cannot break unseen.
+
+```
+job compare  cargo build --release -p pli-compare --features rocksdb
+  on a pull request only:
+             cargo clippy --release -p pli-compare --features rocksdb
+                 --all-targets -- -D warnings
+             cargo test --release -p pli-compare --features rocksdb
+             cargo test --release -p pli-e2e --features rocksdb
+  then, once for each load pattern:
+             ./target/release/pli-compare --pattern <sequential|random|drifting>
+                 --seed 1 --keys <keys> --lookups 100000 --scans 1000
+                 --scan-widths 100,10000
+                 --bucket-capacity <capacity> --open-buckets <open buckets>
+  on a pull request the sizes are small and fixed:
+                 --keys 20000 --lookups 1000 --scans 100
+                 --scan-widths 100,1000
+                 --bucket-capacity 1000 --open-buckets 16
+```
+
+The tests run in a release build in this job, so that RocksDB is compiled
+once, for the tests and for the run. What cargo built is kept between runs
+with GitHub's cache, under a key made of the Rust version and `Cargo.lock`,
+so only the first run after a change of either compiles RocksDB. A pull
+request can use what a run on `main` kept, and not what another pull
+request kept.
+
+The job writes the tables to its summary page and saves them with the run,
+as the file `compare-tables.txt` in the artifact `compare-tables`. The file
+starts with the commit, the date, the machine and the compiler. The job
+fails when a store was left out by the check or failed; the tables of the
+other stores are still saved. It compares the timings with nothing. It has
+a time limit: 45 minutes on a pull request, 180 minutes when started by
+hand. It is not a required check of `main`, and it must not be made one: a
+check that does not run on every pull request would block the others.
+`README.md` says how to start it and where to find the tables.
 
 ## Skills (`.claude/skills/`)
 
