@@ -201,12 +201,16 @@ What stands behind each:
    file of 1,000 entries whole to find one key, every time. The other
    stores read one small block and keep it in memory.
 4. **Short scans on sequential keys.** The same 0.3 ms: one bucket file.
-5. **and 6. Long scans.** The gap is smallest here, 2.3 to 7.8 times,
-   because a long scan needs most of what it reads.
+5. **Long scans on random keys.** The gap is much smaller than for short
+   scans, because a long scan needs more of what it reads.
+6. **Long scans on sequential keys.** The smallest gap of the six. Over
+   all patterns and both sizes a scan of 10,000 keys is 2.3 to 7.8 times
+   slower.
 7. **Load speed against RocksDB** on sequential and drifting keys: 0.69
    and 0.86 of its speed at 10 million keys, 0.74 and 0.80 at 1 million.
    On random keys the two are level: 1.13 and 1.06.
-8. **Bytes written on sequential keys.** See the next section.
+8. **Bytes written on sequential keys.** See [what the plan
+   expected](#what-the-plan-expected-and-what-the-runs-show).
 9. **Space on disk** is 8% to 10% above RocksDB in every table. A key with
    its value is 108 bytes, and takes 125 bytes on disk in this store.
 
