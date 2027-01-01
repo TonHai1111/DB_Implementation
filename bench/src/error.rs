@@ -7,7 +7,8 @@ use std::io;
 #[derive(Debug)]
 pub enum Error {
     /// The configuration has a wrong value: more deletes than keys, no
-    /// writer thread, or too many threads. The text says which and why.
+    /// writer thread, too many threads, or floating-point keys with keys
+    /// too high to be exact. The text says which and why.
     BadConfig(String),
     /// The folder of the run holds files already. A run starts with a new
     /// store, so that its counts are those of its own keys.

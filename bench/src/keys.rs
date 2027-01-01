@@ -60,11 +60,45 @@ pub fn keys(pattern: Pattern, count: usize, seed: u64) -> Vec<u64> {
     }
 }
 
+/// The highest key `keys` can give for `count` keys of `pattern`, whatever
+/// the seed, or `None` when there is no key. It is a `u128` so that a count
+/// no run can hold still has an answer.
+pub(crate) fn highest_key(pattern: Pattern, count: usize) -> Option<u128> {
+    let last = (count as u128).checked_sub(1)?;
+    Some(match pattern {
+        // The highest first key, and one more for every key after it.
+        Pattern::Sequential => u128::from(SEQUENTIAL_START_RANGE - 1) + last,
+        Pattern::Random => (1 << RANDOM_KEY_RANGE_BITS) - 1,
+        // The last position, and the widest spread above it.
+        Pattern::Drifting => last * u128::from(DRIFT_STEP) + u128::from(DRIFT_SPREAD - 1),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const COUNT: usize = 4_000;
+
+    #[test]
+    fn no_key_of_a_pattern_is_above_the_highest_key_of_its_configuration() {
+        for pattern in Pattern::ALL {
+            assert_eq!(highest_key(pattern, 0), None, "{pattern}");
+            for count in [1, 2, COUNT] {
+                let limit = highest_key(pattern, count).expect("a key");
+                for seed in [0, 7, u64::MAX] {
+                    let keys = keys(pattern, count, seed);
+                    assert!(keys.iter().all(|&key| u128::from(key) <= limit));
+                }
+            }
+        }
+        // The highest key is one a seed can give, not only a limit above it.
+        assert_eq!(highest_key(Pattern::Sequential, 1), Some((1 << 32) - 1));
+        assert_eq!(highest_key(Pattern::Sequential, 11), Some((1 << 32) + 9));
+        assert_eq!(highest_key(Pattern::Random, 5), Some((1 << 40) - 1));
+        assert_eq!(highest_key(Pattern::Drifting, 1), Some(1_599));
+        assert_eq!(highest_key(Pattern::Drifting, 11), Some(2_599));
+    }
 
     fn is_sorted(keys: &[u64]) -> bool {
         keys.windows(2).all(|pair| pair[0] <= pair[1])

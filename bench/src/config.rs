@@ -3,6 +3,11 @@
 use std::fmt;
 use std::str::FromStr;
 
+use pli_local::KeyType;
+
+use crate::key_type::FLOAT_EXACT_LIMIT;
+use crate::keys::highest_key;
+
 /// The order and the place of the keys that are put.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pattern {
@@ -85,6 +90,10 @@ pub struct Config {
     /// puts more keys. With 0, the default, the lookups run one after the
     /// other and nothing is put beside them.
     pub readers: usize,
+    /// The key type of the store. The keys of the pattern are numbers, and
+    /// each is turned into a key of this type by a rule that keeps their
+    /// order. `u64` unless asked for.
+    pub key_type: KeyType,
 }
 
 /// The highest number of writer threads and of reader threads of a run.
@@ -110,7 +119,33 @@ impl Config {
                 ));
             }
         }
+        if self.key_type == KeyType::Float {
+            if let Some(highest) = self.highest_key() {
+                if highest >= u128::from(FLOAT_EXACT_LIMIT) {
+                    return Err(format!(
+                        "--key-type float cannot take this configuration: it can make \
+                         the key {highest}, and the numbers from 2^53 = \
+                         {FLOAT_EXACT_LIMIT} on are not all exact as an f64, so two \
+                         keys could become one: use fewer --keys or another key type"
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// The highest number a run of this configuration can make a key of,
+    /// whatever the seed, or `None` when it puts no key. With reader
+    /// threads the keys of the pattern are put again, each moved up by one
+    /// more than the highest of them, so the highest key is then twice the
+    /// highest of the pattern and one more.
+    fn highest_key(&self) -> Option<u128> {
+        let highest = highest_key(self.pattern, self.keys)?;
+        Some(if self.readers > 0 {
+            highest * 2 + 1
+        } else {
+            highest
+        })
     }
 }
 
@@ -128,6 +163,7 @@ impl Default for Config {
             deletes: 0,
             writers: 1,
             readers: 0,
+            key_type: KeyType::U64,
         }
     }
 }
@@ -166,7 +202,79 @@ mod tests {
         assert_eq!(config.deletes, 0);
         assert_eq!(config.writers, 1);
         assert_eq!(config.readers, 0);
+        assert_eq!(config.key_type, KeyType::U64);
         assert_eq!(config.check(), Ok(()));
+    }
+
+    /// The number of drifting keys whose highest key is the first that is
+    /// not below 2^53: the last position is 100 times one less than this,
+    /// and the spread reaches 1,599 above it.
+    const DRIFTING_KEYS_TOO_MANY: usize = 90_071_992_547_395;
+
+    #[test]
+    fn float_keys_are_refused_when_a_key_can_be_2_to_the_power_53_or_more() {
+        let config = |pattern, keys, readers, key_type| Config {
+            pattern,
+            keys,
+            readers,
+            key_type,
+            ..Config::default()
+        };
+        let float = KeyType::Float;
+        let limit: u128 = 1 << 53;
+
+        // Drifting: the last key that fits, and the first that does not.
+        let fits = config(Pattern::Drifting, DRIFTING_KEYS_TOO_MANY - 1, 0, float);
+        assert_eq!(fits.highest_key(), Some(limit - 93));
+        assert_eq!(fits.check(), Ok(()));
+        let too_many = config(Pattern::Drifting, DRIFTING_KEYS_TOO_MANY, 0, float);
+        assert_eq!(too_many.highest_key(), Some(limit + 7));
+        let error = too_many.check().expect_err("a key of 2^53 or more");
+        assert!(error.contains("--key-type float"), "{error}");
+        assert!(error.contains("9007199254740999"), "{error}");
+        assert!(error.contains("2^53 = 9007199254740992"), "{error}");
+        assert!(error.contains("not all exact as an f64"), "{error}");
+
+        // Sequential: the first key is below 2^32, so the highest key is
+        // 2^53 with 2^53 - 2^32 + 2 keys, and one below it with one fewer.
+        let keys = (1usize << 53) - (1 << 32) + 2;
+        let fits = config(Pattern::Sequential, keys - 1, 0, float);
+        assert_eq!(fits.highest_key(), Some(limit - 1));
+        assert_eq!(fits.check(), Ok(()));
+        let too_many = config(Pattern::Sequential, keys, 0, float);
+        assert_eq!(too_many.highest_key(), Some(limit));
+        assert!(too_many.check().is_err());
+
+        // With reader threads the keys are put again, above the highest:
+        // half as many keys reach the limit.
+        let half = DRIFTING_KEYS_TOO_MANY / 2 + 1;
+        assert_eq!(config(Pattern::Drifting, half, 0, float).check(), Ok(()));
+        let error = config(Pattern::Drifting, half, 1, float).check();
+        assert!(error.expect_err("too high").contains("--key-type float"));
+
+        // The random keys are below 2^40 whatever their number, and the
+        // defaults are far below the limit.
+        assert_eq!(
+            config(Pattern::Random, usize::MAX, 4, float).check(),
+            Ok(())
+        );
+        for pattern in Pattern::ALL {
+            assert_eq!(config(pattern, 100_000, 4, float).check(), Ok(()));
+            assert_eq!(config(pattern, 0, 4, float).check(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_other_key_types_take_a_configuration_that_float_refuses() {
+        for key_type in [KeyType::U64, KeyType::I64, KeyType::Text] {
+            let config = Config {
+                pattern: Pattern::Drifting,
+                keys: DRIFTING_KEYS_TOO_MANY,
+                key_type,
+                ..Config::default()
+            };
+            assert_eq!(config.check(), Ok(()), "{}", key_type.name());
+        }
     }
 
     #[test]

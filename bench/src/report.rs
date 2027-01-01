@@ -35,6 +35,9 @@ pub struct Report {
     pub bucket_files: u64,
     /// Count: the bytes of all files in the folder after the run: the bucket
     /// files, the store list and the log, which is empty after the close.
+    /// The keys are in the bucket files and in the store list, so this
+    /// count depends on the key type: it is the same for `u64`, `i64` and
+    /// `float`, whose keys are 8 bytes each, and larger for `text`.
     pub bytes_on_disk: u64,
     /// Count: the bucket files one lookup read, on average: the files all
     /// lookups read, as the store counted them, divided by the lookups.
@@ -55,7 +58,10 @@ pub struct Report {
     pub log_forced_to_disk: u64,
     /// Count: the size of the log file in bytes just before the last close:
     /// its header, and the records of the keys that were put beside the
-    /// lookups and are in no save point yet.
+    /// lookups and are in no save point yet. Without reader threads it is
+    /// the header alone, for every key type. With them the records hold
+    /// the keys, so it is larger for `text` than for the three key types
+    /// of 8 bytes.
     pub log_bytes_before_close: u64,
     /// Count: the entries the reopen put back from the log. The store was
     /// closed before it, so there are none.
@@ -86,7 +92,7 @@ impl fmt::Display for Report {
         let microseconds = self.average_scan_time.as_secs_f64() * 1_000_000.0;
         // With several writers the order of the puts depends on timing.
         let by_order = if config.writers > 1 { BY_TIMING } else { COUNT };
-        let rows: [(&str, &str, String); 28] = [
+        let rows: [(&str, &str, String); 29] = [
             ("setting", "pattern", config.pattern.to_string()),
             ("setting", "keys", config.keys.to_string()),
             ("setting", "seed", config.seed.to_string()),
@@ -110,6 +116,7 @@ impl fmt::Display for Report {
             ("setting", "deletes", config.deletes.to_string()),
             ("setting", "writer threads", config.writers.to_string()),
             ("setting", "reader threads", config.readers.to_string()),
+            ("setting", "key type", config.key_type.name().to_string()),
             (COUNT, "keys put", self.keys_put.to_string()),
             (COUNT, "keys deleted", self.keys_deleted.to_string()),
             (COUNT, "lookups found", self.lookups_found.to_string()),
@@ -177,6 +184,7 @@ impl fmt::Display for Report {
 mod tests {
     use super::*;
     use crate::Pattern;
+    use pli_local::KeyType;
 
     /// A report with made-up numbers, with or without the forcing.
     fn report(sync_writes: bool) -> Report {
@@ -193,6 +201,7 @@ mod tests {
                 deletes: 0,
                 writers: 1,
                 readers: 0,
+                key_type: KeyType::U64,
             },
             keys_put: 1_000,
             keys_deleted: 0,
@@ -230,6 +239,7 @@ setting     sync writes                    off
 setting     deletes                          0
 setting     writer threads                   1
 setting     reader threads                   0
+setting     key type                       u64
 count       keys put                      1000
 count       keys deleted                     0
 count       lookups found                  200
@@ -307,6 +317,37 @@ timing      average scan (us)           1234.6
         }
         // With one writer thread no count depends on timing.
         assert!(!table.contains(BY_TIMING));
+    }
+
+    #[test]
+    fn the_table_has_a_setting_row_with_the_key_type() {
+        let u64_keys = report(false).to_string();
+        for (key_type, row) in [
+            (
+                KeyType::U64,
+                "setting     key type                       u64",
+            ),
+            (
+                KeyType::I64,
+                "setting     key type                       i64",
+            ),
+            (
+                KeyType::Float,
+                "setting     key type                     float",
+            ),
+            (
+                KeyType::Text,
+                "setting     key type                      text",
+            ),
+        ] {
+            let mut report = report(false);
+            report.config.key_type = key_type;
+            let table = report.to_string();
+            assert_eq!(table.lines().filter(|line| *line == row).count(), 1);
+            // No other row changes with the key type.
+            let changed = table.lines().zip(u64_keys.lines()).filter(|(a, b)| a != b);
+            assert_eq!(changed.count(), usize::from(key_type != KeyType::U64));
+        }
     }
 
     #[test]

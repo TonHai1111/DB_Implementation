@@ -18,6 +18,7 @@ fn a_run_reports_exact_counts_and_prints_them_in_its_table() {
         deletes: 0,
         writers: 1,
         readers: 0,
+        key_type: pli_bench::KeyType::U64,
     };
     let report: Report = run(&config, &folder.path().join("store")).expect("run");
     assert_eq!(report.config.pattern, Pattern::Random);
@@ -36,7 +37,7 @@ fn a_run_reports_exact_counts_and_prints_them_in_its_table() {
     assert!((1.0..=files).contains(&report.files_read_per_scan));
 
     let table = report.to_string();
-    assert_eq!(table.lines().count(), 30);
+    assert_eq!(table.lines().count(), 31);
     let row = |measure: &str| {
         let line = table
             .lines()
@@ -266,7 +267,7 @@ fn the_program_takes_the_new_options_and_prints_their_rows() {
     ]);
     assert!(output.status.success(), "{output:?}");
     let table = String::from_utf8(output.stdout).expect("text");
-    assert_eq!(table.lines().count(), 30, "{table}");
+    assert_eq!(table.lines().count(), 31, "{table}");
     let count = |value: u64| ("count".to_string(), value.to_string());
     assert_eq!(row(&table, "deletes ").1, "80");
     assert_eq!(row(&table, "writer threads").1, "2");
@@ -302,6 +303,25 @@ fn the_program_refuses_a_wrong_value_with_a_clear_message() {
         ),
         (vec!["--deletes", "x"], "\"x\" of --deletes is not a number"),
         (vec!["--deletes"], "the option --deletes needs a value"),
+        (
+            vec!["--key-type"],
+            "--key-type has no key type after it: it takes u64, i64, float or text",
+        ),
+        (
+            vec!["--key-type", "string"],
+            "unknown key type \"string\": --key-type takes u64, i64, float or text",
+        ),
+        (
+            vec![
+                "--key-type",
+                "float",
+                "--pattern",
+                "drifting",
+                "--keys",
+                "90071992547395",
+            ],
+            "the numbers from 2^53 = 9007199254740992 on are not all exact as an f64",
+        ),
     ] {
         let output = program(&arguments);
         assert_eq!(output.status.code(), Some(2), "{arguments:?}");
@@ -385,5 +405,48 @@ fn the_public_key_generator_gives_the_keys_a_run_puts() {
         let mut sorted = keys;
         sorted.sort_unstable();
         assert_eq!(stored, sorted, "{pattern}");
+    }
+}
+
+#[test]
+fn the_program_takes_each_key_type_and_prints_its_row() {
+    let small = [
+        "--keys",
+        "200",
+        "--bucket-capacity",
+        "32",
+        "--lookups",
+        "50",
+        "--scans",
+        "3",
+        "--scan-width",
+        "10",
+        "--deletes",
+        "80",
+    ];
+    let table_of = |more: &[&str]| {
+        let output = program(&[&small[..], more].concat());
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("text")
+    };
+    // Without the option the keys are u64.
+    let plain = table_of(&[]);
+    assert_eq!(row(&plain, "key type"), ("setting".into(), "u64".into()));
+    assert_eq!(plain.lines().count(), 31, "{plain}");
+    for name in ["u64", "i64", "float", "text"] {
+        let table = table_of(&["--key-type", name]);
+        assert_eq!(row(&table, "key type"), ("setting".into(), name.into()));
+        // Every count that does not hold the bytes of a key is the same.
+        for (of_type, of_u64) in table.lines().zip(plain.lines()) {
+            if of_type.starts_with("count") && !of_type.contains("bytes on disk") {
+                assert_eq!(of_type, of_u64, "{name}");
+            }
+        }
+        let bytes = |table: &str| row(table, "bytes on disk").1.parse::<u64>().expect("bytes");
+        if name == "text" {
+            assert!(bytes(&table) > bytes(&plain));
+        } else {
+            assert_eq!(bytes(&table), bytes(&plain), "{name}");
+        }
     }
 }

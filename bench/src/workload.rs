@@ -7,8 +7,9 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pli_local::{Interval, Options, Store};
+use pli_local::{FloatKey, Interval, KeyType, Options, Store};
 
+use crate::key_type::BenchKey;
 use crate::keys::keys;
 use crate::rng::Rng;
 use crate::{Config, Error, Report};
@@ -27,8 +28,13 @@ const DELETES_SEED: u64 = 0xDE1E_7ED0_DE1E_7ED0;
 /// close, reopen, run the lookups, run the scans, close. The store has the
 /// bucket capacity of the configuration and the default number of open
 /// buckets, and it forces every put and delete to disk when the
-/// configuration says so. The value of a key is the key itself, as eight
-/// bytes.
+/// configuration says so. Its keys are of the key type of the
+/// configuration: the patterns make numbers, and every number that goes to
+/// the store is turned into a key by the rule of the type, which keeps the
+/// order of the numbers, so the run is the same for every key type. The
+/// key is made at the call of the store, inside the time that is measured:
+/// it is part of what a key type costs. The value of a key is its number,
+/// as eight bytes.
 ///
 /// With one writer thread the keys are put one after the other, in the
 /// order of the pattern. With more, writer `w` of `n` puts every `n`th key
@@ -57,6 +63,17 @@ const DELETES_SEED: u64 = 0xDE1E_7ED0_DE1E_7ED0;
 /// run is over. A bucket capacity of 0 is an error of the store, and a
 /// configuration that [`Config::check`] refuses is an error.
 pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
+    match config.key_type {
+        KeyType::U64 => run_with_keys::<u64>(config, folder),
+        KeyType::I64 => run_with_keys::<i64>(config, folder),
+        KeyType::Float => run_with_keys::<FloatKey>(config, folder),
+        KeyType::Text => run_with_keys::<String>(config, folder),
+    }
+}
+
+/// [`run`] on a store of the key type `K`, which is the key type of the
+/// configuration.
+fn run_with_keys<K: BenchKey>(config: &Config, folder: &Path) -> Result<Report, Error> {
     config.check().map_err(Error::BadConfig)?;
     match fs::read_dir(folder) {
         Ok(mut entries) => {
@@ -81,7 +98,7 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
     };
 
     // Put the keys, delete, and close.
-    let store = Store::open_with(folder, options)?;
+    let store = Store::<K>::open_with(folder, options)?;
     let started = Instant::now();
     if config.writers == 1 {
         put_all(&store, keys.iter().copied())?;
@@ -100,7 +117,7 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
     let mut put_time = started.elapsed();
     let started = Instant::now();
     for &key in &deleted {
-        store.delete(key)?;
+        store.delete(K::from_number(key))?;
     }
     let delete_time = started.elapsed();
     // The counts are those of this store: they start again at the reopen.
@@ -111,7 +128,7 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
 
     // Reopen. The lookups and the scans get random numbers of their own, so
     // they do not follow the order the keys were put in.
-    let store = Store::open_with(folder, options)?;
+    let store = Store::<K>::open_with(folder, options)?;
     let entries_recovered = store.counts().log_records_applied;
     let mut rng = Rng::new(!config.seed);
 
@@ -162,8 +179,11 @@ pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
     let started = Instant::now();
     for _ in 0..scans {
         let first = rng.below((sorted.len() - width + 1) as u64) as usize;
-        let range =
-            Interval::new(sorted[first], sorted[first + width - 1]).expect("the keys are sorted");
+        let range = Interval::new(
+            K::from_number(sorted[first]),
+            K::from_number(sorted[first + width - 1]),
+        )
+        .expect("the keys are sorted");
         scan_entries += store.scan(range)?.len() as u64;
     }
     let scan_time = started.elapsed();
@@ -238,18 +258,18 @@ fn every_nth(list: &[u64], first: usize, step: usize) -> impl Iterator<Item = u6
 }
 
 /// Puts the keys, each with its value, one after the other.
-fn put_all(store: &Store, keys: impl Iterator<Item = u64>) -> Result<(), Error> {
+fn put_all<K: BenchKey>(store: &Store<K>, keys: impl Iterator<Item = u64>) -> Result<(), Error> {
     for key in keys {
-        store.put(key, &value_of(key))?;
+        store.put(K::from_number(key), &value_of(key))?;
     }
     Ok(())
 }
 
 /// Looks the keys up, one after the other, and counts what was found.
-fn look_up(store: &Store, keys: impl Iterator<Item = u64>) -> Result<Found, Error> {
+fn look_up<K: BenchKey>(store: &Store<K>, keys: impl Iterator<Item = u64>) -> Result<Found, Error> {
     let mut found = Found::default();
     for key in keys {
-        match store.get(&key)? {
+        match store.get(&K::from_number(key))? {
             Some(value) if value == value_of(key) => found.found += 1,
             Some(_) => {}
             None => found.not_found += 1,
@@ -266,7 +286,7 @@ fn joined<T>(thread: thread::ScopedJoinHandle<'_, Result<T, Error>>) -> Result<T
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-/// The value that is put for `key`.
+/// The value that is put for the key of the number `key`.
 fn value_of(key: u64) -> [u8; 8] {
     key.to_le_bytes()
 }
@@ -308,6 +328,7 @@ mod tests {
             deletes: 0,
             writers: 1,
             readers: 0,
+            key_type: KeyType::U64,
         }
     }
 
@@ -822,6 +843,142 @@ mod tests {
             assert!(error.to_string().contains(reason), "{error}");
             assert!(!missing.exists());
         }
+    }
+
+    /// The counts of a report that do not depend on the bytes of a key.
+    fn counts_of_any_key_type(report: &Report) -> [u64; 11] {
+        [
+            report.keys_put,
+            report.keys_deleted,
+            report.lookups_found,
+            report.lookups_not_found,
+            report.scan_entries,
+            report.bucket_files,
+            report.files_read_per_lookup.to_bits(),
+            report.files_read_per_scan.to_bits(),
+            report.log_written_to,
+            report.log_forced_to_disk,
+            report.entries_recovered,
+        ]
+    }
+
+    #[test]
+    fn a_run_counts_the_same_for_every_key_type() {
+        for pattern in Pattern::ALL {
+            // Deletes too, so that lookups find nothing and scans skip keys.
+            let of = |key_type| {
+                let config = Config {
+                    deletes: 100,
+                    key_type,
+                    ..config(pattern)
+                };
+                let report = run(&config, folder().path()).expect("run");
+                assert_eq!(report.config, config);
+                report
+            };
+            let u64_keys = of(KeyType::U64);
+            assert!(u64_keys.lookups_not_found > 0, "{pattern}");
+            for key_type in [KeyType::I64, KeyType::Float, KeyType::Text] {
+                let name = key_type.name();
+                let report = of(key_type);
+                assert_eq!(
+                    counts_of_any_key_type(&report),
+                    counts_of_any_key_type(&u64_keys),
+                    "{pattern} {name}"
+                );
+                // Without reader threads the log is its header at the end.
+                assert_eq!(report.log_bytes_before_close, 13, "{pattern} {name}");
+                if key_type == KeyType::Text {
+                    // A text key is 4 bytes of length and 20 digits, where
+                    // a number key is 8 bytes: 16 more for each of the 350
+                    // entries, and for the starts of the open buckets.
+                    let more = report.bytes_on_disk - u64_keys.bytes_on_disk;
+                    assert!(more >= 350 * 16, "{pattern} {more}");
+                } else {
+                    assert_eq!(report.bytes_on_disk, u64_keys.bytes_on_disk, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_leaves_a_store_of_its_key_type_with_the_keys_of_the_rule() {
+        let numbers = {
+            let mut numbers = keys(Pattern::Random, 250, 11);
+            numbers.sort_unstable();
+            numbers
+        };
+        fn keys_left<K: BenchKey>(key_type: KeyType, numbers: &[u64]) {
+            assert_eq!(K::TYPE, key_type);
+            let folder = folder();
+            let config = Config {
+                key_type,
+                ..config(Pattern::Random)
+            };
+            run(&config, folder.path()).expect("run");
+            assert_eq!(
+                pli_local::key_type(folder.path()).expect("a store"),
+                key_type
+            );
+            // A store of another key type does not open on the folder.
+            if key_type != KeyType::U64 {
+                assert!(Store::<u64>::open(folder.path()).is_err());
+            }
+            let store = Store::<K>::open(folder.path()).expect("open the store");
+            let lowest = K::from_number(0);
+            let highest = K::from_number(u64::MAX >> 12);
+            let everything = Interval::new(lowest, highest).expect("low <= high");
+            let entries = store.scan(everything).expect("scan");
+            // In key order they are the numbers in their order.
+            assert_eq!(entries.len(), numbers.len());
+            for ((key, value), &number) in entries.iter().zip(numbers) {
+                assert!(*key == K::from_number(number), "{number}");
+                assert_eq!(value, &number.to_le_bytes());
+            }
+        }
+        keys_left::<u64>(KeyType::U64, &numbers);
+        keys_left::<i64>(KeyType::I64, &numbers);
+        keys_left::<FloatKey>(KeyType::Float, &numbers);
+        keys_left::<String>(KeyType::Text, &numbers);
+    }
+
+    #[test]
+    fn readers_work_with_every_key_type_and_the_log_holds_the_bytes_of_the_keys() {
+        for (key_type, record) in [
+            (KeyType::U64, 33),
+            (KeyType::I64, 33),
+            (KeyType::Float, 33),
+            // 4 bytes of length and 20 digits in the place of 8 bytes.
+            (KeyType::Text, 49),
+        ] {
+            let config = Config {
+                readers: 2,
+                key_type,
+                ..config(Pattern::Drifting)
+            };
+            let report = run(&config, folder().path()).expect("run");
+            let name = key_type.name();
+            assert_eq!(report.keys_put, 500, "{name}");
+            assert_eq!(report.lookups_found, 40, "{name}");
+            assert_eq!(report.scan_entries, 6 * 9, "{name}");
+            assert_eq!(report.log_written_to, 500, "{name}");
+            assert_eq!(report.log_bytes_before_close, 13 + 250 * record, "{name}");
+        }
+    }
+
+    #[test]
+    fn float_keys_that_can_be_too_high_are_refused_before_the_folder_is_touched() {
+        let parent = folder();
+        let missing = parent.path().join("run");
+        let config = Config {
+            keys: 90_071_992_547_395,
+            key_type: KeyType::Float,
+            ..config(Pattern::Drifting)
+        };
+        let error = run(&config, &missing).expect_err("a key of 2^53 or more");
+        assert!(matches!(error, Error::BadConfig(_)), "{error}");
+        assert!(error.to_string().contains("not all exact as an f64"));
+        assert!(!missing.exists());
     }
 
     #[test]

@@ -30,6 +30,11 @@
 //! the counts that follow from it are worked out from the order this run
 //! left in its bucket files, and the two counts of the log, which no file
 //! keeps, are only held between their limits.
+//!
+//! The key type of a run is checked too: one run for each of the four key
+//! types in each pattern. The keys of a pattern are numbers, and a rule
+//! that keeps their order makes a key of each, so every `count` row of the
+//! table but `bytes on disk` must equal the row of the run of `u64` keys.
 
 use std::collections::HashSet;
 use std::fs;
@@ -37,7 +42,7 @@ use std::path::Path;
 
 use pli_bench::{run, Config, Pattern};
 use pli_engine::read_bucket_file;
-use pli_local::{Interval, Options, Store};
+use pli_local::{Interval, KeyType, Options, Store};
 
 const KEYS: u64 = 1_000;
 /// Not a divisor of the number of keys, so the last bucket is partly filled.
@@ -245,6 +250,7 @@ fn config(pattern: Pattern) -> Config {
         deletes: 0,
         writers: 1,
         readers: 0,
+        key_type: KeyType::U64,
     }
 }
 
@@ -480,6 +486,7 @@ fn a_scan_wider_than_the_store_and_a_run_without_lookups() {
         deletes: 0,
         writers: 1,
         readers: 0,
+        key_type: KeyType::U64,
     };
     let report = run(&config, folder.path()).expect("run");
     assert_eq!(report.keys_put, 30);
@@ -835,4 +842,89 @@ fn the_model_of_the_open_buckets_closes_the_store_between_two_lists() {
     // A close with nothing in memory writes nothing.
     assert_eq!(model_of_sessions(&[&[10, 20], &[]], 2), expected(1, 2));
     assert_eq!(model_of_sessions(&[&[], &[]], 2), expected(0, 1));
+}
+
+/// The rows of the kind `count` of a table, each as its line.
+fn count_rows(table: &str) -> Vec<&str> {
+    table
+        .lines()
+        .filter(|line| line.starts_with("count "))
+        .collect()
+}
+
+#[test]
+fn a_small_run_counts_the_same_for_each_key_type_in_each_pattern() {
+    for pattern in [Pattern::Sequential, Pattern::Random, Pattern::Drifting] {
+        // The run of u64 keys, which the other three are held against.
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("store");
+        let of_u64 = run(&config(pattern), &path).expect("run");
+        let u64_table = of_u64.to_string();
+        let u64_rows = count_rows(&u64_table);
+        // Thirteen counts with one writer thread, none of them by timing.
+        assert_eq!(u64_rows.len(), 13, "{u64_table}");
+        assert!(!u64_table.contains("by timing"), "{u64_table}");
+        assert_eq!(row(&u64_table, "keys put"), count(KEYS), "{pattern}");
+        let expected = model(&keys_in_arrival_order(&path), BUCKET_CAPACITY as usize);
+        let u64_bytes = expected.bytes_on_disk(KEYS);
+        assert_eq!(row(&u64_table, "bytes on disk"), count(u64_bytes));
+
+        for key_type in [KeyType::U64, KeyType::I64, KeyType::Float, KeyType::Text] {
+            let name = key_type.name();
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let path = folder.path().join("store");
+            let config = Config {
+                key_type,
+                ..config(pattern)
+            };
+            let report = run(&config, &path).expect("run");
+            assert_eq!(report.config, config, "{pattern} {name}");
+            let table = report.to_string();
+
+            // The row of the key type is there, once.
+            let named: Vec<&str> = table
+                .lines()
+                .filter(|line| line.contains("key type"))
+                .collect();
+            assert_eq!(named.len(), 1, "{table}");
+            let setting = ("setting".to_string(), name.to_string());
+            assert_eq!(row(&table, "key type"), setting, "{pattern}");
+
+            // Every count but the bytes on disk is that of the u64 run.
+            let rows = count_rows(&table);
+            assert_eq!(rows.len(), u64_rows.len(), "{pattern} {name}");
+            for (of_type, of_u64) in rows.iter().zip(&u64_rows) {
+                if !of_type.contains("bytes on disk") {
+                    assert_eq!(of_type, of_u64, "{pattern} {name}");
+                }
+            }
+
+            let (kind, bytes) = row(&table, "bytes on disk");
+            assert_eq!(kind, "count", "{pattern} {name}");
+            let bytes: u64 = bytes.parse().expect("a number");
+            if key_type == KeyType::Text {
+                // A text key is 4 bytes of length and 20 digits, 16 bytes
+                // more than a number key. A key is in the entry of every
+                // key in a bucket file, twice in the store list for every
+                // bucket file, as the lowest and the highest key of the
+                // file, and once for the start of every open bucket but
+                // the first.
+                assert!(bytes > u64_bytes, "{pattern}");
+                let more = KEYS + 2 * expected.bucket_files + expected.open_buckets - 1;
+                assert_eq!(bytes, u64_bytes + 16 * more, "{pattern}");
+            } else {
+                assert_eq!(bytes, u64_bytes, "{pattern} {name}");
+            }
+
+            // The store the run left is of the key type, and the bytes of
+            // its files are the bytes the report gives.
+            let found = pli_local::key_type(&path).expect("the key type of the store");
+            assert_eq!(found, key_type, "{pattern}");
+            let on_disk: u64 = fs::read_dir(&path)
+                .expect("read the folder")
+                .map(|entry| entry.expect("an entry").metadata().expect("metadata").len())
+                .sum();
+            assert_eq!(bytes, on_disk, "{pattern} {name}");
+        }
+    }
 }
