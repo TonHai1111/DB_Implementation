@@ -6,6 +6,7 @@ mod interval;
 mod interval_index;
 mod key;
 mod log;
+mod open_buckets;
 
 pub use bucket::{Bucket, BucketFull, Entry};
 pub use bucket_file::{
@@ -16,3 +17,4 @@ pub use interval::Interval;
 pub use interval_index::{BucketId, IntervalIndex};
 pub use key::{FloatKey, Key, KeyError, KeyType};
 pub use log::{read_log, LogContents, LogError, LogRecord, LogWriter};
+pub use open_buckets::OpenBuckets;

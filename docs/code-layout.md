@@ -3,10 +3,11 @@
 These are the rules for the Rust code in this repository. Every change follows
 them, whether a person or an agent writes it.
 
-Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with six
-modules, `interval`, `bucket`, `bucket_file`, `interval_index`, `log` and
-`key`, the key types of milestone 4, which only `interval`, `bucket`,
-`interval_index` and `bucket_file` use yet, the `local`
+Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with seven
+modules, `interval`, `bucket`, `bucket_file`, `interval_index`, `log`,
+`open_buckets`, the open buckets with their owned ranges, which the store
+keeps its open buckets in, and
+`key`, the key types of milestone 4, which the other six use, the `local`
 crate with a `Store` that has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 counts the bucket files it reads, keeps its data across a clean close, writes
@@ -41,6 +42,8 @@ written now,
 and a test of the four key types and of intervals of each of them,
 and a test of a store with a bucket file of another key type, which is
 refused,
+and a test of the open buckets of the engine with text keys and with
+floating-point keys,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -266,7 +269,38 @@ engine/
                    0.0, written as its bits, and for String, its length
                    as a u32 and its bytes in UTF-8; KeyError;
                    interval.rs, bucket.rs, interval_index.rs,
-                   bucket_file.rs and log.rs use it
+                   bucket_file.rs, log.rs and open_buckets.rs use it
+    open_buckets.rs  OpenBuckets<K>: the open buckets, in the order of
+                   the ranges they own, with keys of any type K that is
+                   a Key; OpenBuckets alone is OpenBuckets<u64>; it is
+                   given the highest number of open buckets and the
+                   capacity of each; a range is described without
+                   arithmetic on keys: every bucket but the first has a
+                   start, its lowest key, and owns the keys from its
+                   start up to the key below the start of the next; the
+                   first owns every key below the start of the second,
+                   the last every key from its start up, and one open
+                   bucket owns every key; owner finds the bucket that
+                   owns a key; put and delete add an entry to it and
+                   hand out the bucket when that filled it; then, while
+                   there are fewer open buckets than the highest
+                   number, the range is split in two: with the keys the
+                   bucket held in ascending order, the upper half
+                   starts at the key in the middle, the upper one of
+                   the two when their number is even, or at the lowest
+                   key above it when that is the lowest key, and a
+                   bucket whose keys are all equal is not split;
+                   add_put and add_delete add an entry and leave a full
+                   bucket in its place, bucket and buckets show the
+                   buckets, and take_and_split hands one out and splits
+                   its range, which is what the store does, so that a
+                   reader finds a full bucket until its file is
+                   complete; take hands a bucket out without a split,
+                   and take_all every bucket that holds entries, for a
+                   save point; starts gives the starts, and from_starts
+                   makes the open buckets again from them, also when
+                   there are more of them than the highest number
+                   allows; count, max_open and capacity
   tests/
     interval.rs    integration tests, one file per behaviour
     bucket.rs      the bucket through the public API
@@ -274,6 +308,7 @@ engine/
     interval_index.rs  the range index through the public API
     log.rs         the log through the public API
     key.rs         the key types through the public API
+    open_buckets.rs  the open buckets through the public API
     put_get.rs     (later)
     data/          small test inputs (later)
   benches/         performance measurements (later)
@@ -301,6 +336,9 @@ local/
                    full buckets as files in the folder, found through the
                    range index; the range a full bucket owned is split at
                    the median of its keys, up to a limit of open buckets;
+                   the open buckets are kept in an OpenBuckets of
+                   pli-engine, which sends a key to its owner and splits
+                   a range: the store has no code of its own for that;
                    a key put again returns its newest value; a delete is
                    an entry like a put, and get and scan leave out a key
                    whose newest entry is a delete; scan returns
@@ -380,7 +418,11 @@ local/
                    ranges of the open buckets, the next bucket id and the
                    next sequence number; the file format, version 2, is
                    described at the top of the file, and version 1, with
-                   no owned ranges, is still read; StoreListError; the
+                   no owned ranges, is still read; the owned ranges are
+                   pairs of u64: ranges_of_starts works them out from the
+                   starts of the open buckets when the list is written,
+                   and starts_of_ranges turns them into starts when it is
+                   read; StoreListError; the
                    list is written as `store-list.tmp`, forced to disk,
                    closed and renamed to `store-list`
     options.rs     Options: the bucket capacity, the highest number of
@@ -938,6 +980,19 @@ e2e/
                        and 4000 intervals of each key type from a fixed
                        seed, whose contains and overlaps are checked
                        against a direct comparison of the ends
+    open_buckets.rs    the open buckets, through the public interface of
+                       pli-engine only: 40,000 String keys, and 40,000
+                       FloatKey keys, from a fixed seed, puts and some
+                       deletes, go through an OpenBuckets with a capacity
+                       of 16 and at most 48 open buckets; the test keeps
+                       a model of its own, a sorted list of starts, and
+                       checks that every full bucket that is handed out
+                       holds only keys of the range it owned at that
+                       moment, that the number of open buckets never
+                       passes the highest number, that the starts are
+                       the model's after every key, and that every key
+                       that was sent is in exactly one bucket, handed
+                       out or still open
     data/              the kept stores: small store folders, about one
                        kilobyte each, written once, committed, and never
                        written again; git treats them as binary

@@ -70,6 +70,7 @@
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::iter;
 use std::path::Path;
 
 use pli_engine::{crc32, BucketId, Interval};
@@ -196,6 +197,27 @@ fn encode(list: &StoreList) -> Vec<u8> {
     let checksum = crc32(&bytes);
     bytes.extend_from_slice(&checksum.to_le_bytes());
     bytes
+}
+
+/// The owned ranges of open buckets with these starts, as the list holds
+/// them: the first range starts at 0, every other at its start, each ends
+/// one below the start of the next, and the last ends at the highest key.
+///
+/// The starts are those of the store's open buckets: in ascending order,
+/// no two equal, and none of them 0, because a start is above a key of the
+/// store.
+pub(crate) fn ranges_of_starts(starts: &[u64]) -> Vec<Interval> {
+    let lows = iter::once(0).chain(starts.iter().copied());
+    let highs = starts.iter().map(|start| start - 1).chain([u64::MAX]);
+    lows.zip(highs)
+        .map(|(low, high)| Interval::new(low, high).expect("the starts are in ascending order"))
+        .collect()
+}
+
+/// The starts of open buckets with these owned ranges, which are the
+/// ranges of a list: the low end of every range but the first.
+pub(crate) fn starts_of_ranges(ranges: &[Interval]) -> Vec<u64> {
+    ranges.iter().skip(1).map(|range| *range.low()).collect()
 }
 
 /// The list in the bytes of its file.
@@ -515,6 +537,22 @@ mod tests {
             decode(&sample_with(28, u64::MAX)),
             Err(StoreListError::Truncated)
         );
+    }
+
+    #[test]
+    fn owned_ranges_are_worked_out_from_starts_and_turned_into_starts() {
+        let max = u64::MAX;
+        assert_eq!(ranges_of_starts(&[]), [interval(0, max)]);
+        assert_eq!(starts_of_ranges(&[interval(0, max)]), [0u64; 0]);
+
+        let ranges = [interval(0, 99), interval(100, 100), interval(101, max)];
+        assert_eq!(ranges_of_starts(&[100, 101]), ranges);
+        assert_eq!(starts_of_ranges(&ranges), [100, 101]);
+
+        // The lowest and the highest start there can be.
+        let ranges = [interval(0, 0), interval(1, max - 1), interval(max, max)];
+        assert_eq!(ranges_of_starts(&[1, max]), ranges);
+        assert_eq!(starts_of_ranges(&ranges), [1, max]);
     }
 
     /// The bytes of a list of version 1 with these bucket files: the format
