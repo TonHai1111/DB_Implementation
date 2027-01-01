@@ -43,3 +43,30 @@ fn a_search_lists_the_buckets_whose_range_overlaps_in_order_of_id() {
         [BucketId(1), BucketId(2), BucketId(3), BucketId(4)]
     );
 }
+
+#[test]
+fn an_index_of_text_keys_lists_the_buckets_whose_range_overlaps() {
+    let text = |low: &str, high: &str| {
+        Interval::new(low.to_string(), high.to_string()).expect("low <= high")
+    };
+    let mut index: IntervalIndex<String> = IntervalIndex::new();
+    assert!(index.is_empty());
+    assert_eq!(index.search(&text("", "z")), []);
+
+    index.insert(text("pear", "plum"), BucketId(3));
+    index.insert(text("apple", "cherry"), BucketId(1));
+    index.insert(text("banana", "peach"), BucketId(2));
+    assert_eq!(index.len(), 3);
+
+    assert_eq!(index.search(&text("", "a")), []);
+    assert_eq!(index.search(&text("quince", "zucchini")), []);
+    assert_eq!(
+        index.search(&text("cherry", "cherry")),
+        [BucketId(1), BucketId(2)]
+    );
+    assert_eq!(index.search(&text("pear", "pear")), [BucketId(3)]);
+    assert_eq!(
+        index.search(&text("", "zucchini")),
+        [BucketId(1), BucketId(2), BucketId(3)]
+    );
+}

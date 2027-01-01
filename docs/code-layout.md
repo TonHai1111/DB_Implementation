@@ -5,8 +5,8 @@ them, whether a person or an agent writes it.
 
 Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with six
 modules, `interval`, `bucket`, `bucket_file`, `interval_index`, `log` and
-`key`, the key types of milestone 4, which only `interval` and `bucket` use
-yet, the `local`
+`key`, the key types of milestone 4, which only `interval`, `bucket` and
+`interval_index` use yet, the `local`
 crate with a `Store` that has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 counts the bucket files it reads, keeps its data across a clean close, writes
@@ -212,10 +212,14 @@ engine/
                    CRC-32 computed one bit at a time;
                    a file is written under a temporary name, its name
                    with `.tmp` at the end, and renamed when complete
-    interval_index.rs  IntervalIndex and BucketId: which buckets can hold
-                   keys in a range; inside it is the IB-Tree, an
-                   interval B-tree in memory, with its nodes and the
-                   constant NODE_CAPACITY in this same file
+    interval_index.rs  IntervalIndex<K> and BucketId: which buckets can
+                   hold keys in a range, with keys of any type K that
+                   is a Key; IntervalIndex alone is IntervalIndex<u64>;
+                   insert takes an Interval<K> and a BucketId, and
+                   search a reference to an Interval<K>; inside it is
+                   the IB-Tree, an interval B-tree in memory, with its
+                   nodes, which hold keys of type K, and the constant
+                   NODE_CAPACITY in this same file
     log.rs         the log: LogRecord, a put or a delete; LogWriter creates
                    a log file or opens one to add to it, adds a list of
                    records with one write, and forces the file to disk
@@ -239,8 +243,8 @@ engine/
                    an f64 that is not "not a number" and whose -0.0 is
                    0.0, written as its bits, and for String, its length
                    as a u32 and its bytes in UTF-8; KeyError; only
-                   interval.rs and bucket.rs use it yet, and the index
-                   and the files still work with u64 keys
+                   interval.rs, bucket.rs and interval_index.rs use it
+                   yet, and the files still work with u64 keys
   tests/
     interval.rs    integration tests, one file per behaviour
     bucket.rs      the bucket through the public API
@@ -715,7 +719,10 @@ e2e/
     bucket_file.rs     the bucket file: write, read back, refuse a damaged file
     interval_index.rs  the range index: a few hundred bucket ranges, and
                        100,000 of them from a fixed seed, searches checked
-                       against a direct comparison of every range
+                       against a direct comparison of every range; and
+                       50,000 ranges each of i64 keys, of FloatKey keys
+                       and of String keys from a fixed seed, checked the
+                       same way
     store_put_get.rs   the portable store: put keys, get them back
     store_flush.rs     the portable store with a small bucket capacity:
                        10,000 keys, bucket files in the folder, every key
