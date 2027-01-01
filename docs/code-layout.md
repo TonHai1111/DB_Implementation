@@ -5,8 +5,8 @@ them, whether a person or an agent writes it.
 
 Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with six
 modules, `interval`, `bucket`, `bucket_file`, `interval_index`, `log` and
-`key`, the key types of milestone 4, which only `interval`, `bucket` and
-`interval_index` use yet, the `local`
+`key`, the key types of milestone 4, which only `interval`, `bucket`,
+`interval_index` and `bucket_file` use yet, the `local`
 crate with a `Store` that has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 counts the bucket files it reads, keeps its data across a clean close, writes
@@ -39,6 +39,8 @@ and a test of eight threads writing to one store,
 and a test of the checksum in the files of the kept stores and of a store
 written now,
 and a test of the four key types and of intervals of each of them,
+and a test of a store with a bucket file of another key type, which is
+refused,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -784,6 +786,12 @@ e2e/
                        bytes, reopen; the leftovers are gone, no other
                        file is changed, and every key is read back with
                        get and scan
+    store_key_type.rs  the portable store and a bucket file of another key
+                       type: write, close, replace a bucket file the list
+                       names with a sound one of text keys; open fails
+                       with the error that names the file and both key
+                       types, check reports the file, and no file of the
+                       folder is changed
     log.rs             the log of the engine as a store will use it: add
                        records in several writes, read them back, cut the
                        file in the middle of the last record, read all but
