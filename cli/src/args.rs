@@ -2,55 +2,67 @@
 
 use std::path::PathBuf;
 
-use pli_local::Interval;
+use pli_local::KeyType;
 
 use crate::hex;
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
-    /// Store the value under the key.
-    Put {
+    /// Work on the store in `folder`. `key_type` is the key type that
+    /// `--key-type` names, when the option is given.
+    OnStore {
         folder: PathBuf,
-        key: u64,
-        value: Vec<u8>,
+        key_type: Option<KeyType>,
+        work: Work,
     },
-    /// Print the value of the key, as hexadecimal digits with `hex`.
-    Get {
-        folder: PathBuf,
-        key: u64,
-        hex: bool,
-    },
-    /// Delete the key.
-    Delete { folder: PathBuf, key: u64 },
-    /// Print the keys in the range with their values, the values as
-    /// hexadecimal digits with `hex`.
-    Scan {
-        folder: PathBuf,
-        range: Interval,
-        hex: bool,
-    },
-    /// Print what the store holds.
-    Stats { folder: PathBuf },
-    /// Check the store for damage.
-    Check { folder: PathBuf },
     /// Print the usage text.
     Help,
     /// Print the version.
     Version,
 }
 
+/// The work of a command on a store. A key is the text of the command
+/// line: it is read as a key when the key type of the store is known.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Work {
+    /// Store the value under the key.
+    Put { key: String, value: Vec<u8> },
+    /// Print the value of the key, as hexadecimal digits with `hex`.
+    Get { key: String, hex: bool },
+    /// Delete the key.
+    Delete { key: String },
+    /// Print the keys from `low` to `high` with their values, the values
+    /// as hexadecimal digits with `hex`.
+    Scan {
+        low: String,
+        high: String,
+        hex: bool,
+    },
+    /// Print what the store holds.
+    Stats,
+    /// Check the store for damage.
+    Check,
+}
+
+/// The names `--key-type` takes, as an error message lists them.
+const KEY_TYPE_NAMES: &str = "u64, i64, float or text";
+
 /// Reads the command line, without the name of the program. The message of
 /// an error is one line.
 ///
 /// An argument that starts with `--` is an option, wherever it stands:
-/// `--hex`, `--help` or `--version`. After an argument that is only `--`,
-/// nothing is an option, so a value can start with `--`.
+/// `--key-type`, `--hex`, `--help` or `--version`. The argument after
+/// `--key-type` is the name of the key type. After an argument that is only
+/// `--`, nothing is an option, so a value or a key can start with `--`. An
+/// argument with one `-` at its start is no option, so `-5` is a key.
 pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
     let mut hex = false;
+    let mut key_type = None;
     let mut words: Vec<&str> = Vec::new();
     let mut options_ended = false;
-    for argument in arguments {
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
         if options_ended || !argument.starts_with("--") {
             words.push(argument);
             continue;
@@ -60,6 +72,20 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
             "--help" => return Ok(Command::Help),
             "--version" => return Ok(Command::Version),
             "--hex" => hex = true,
+            "--key-type" => {
+                let Some(name) = arguments.next() else {
+                    return Err(format!(
+                        "the option --key-type has no key type after it: \
+                         it takes {KEY_TYPE_NAMES}"
+                    ));
+                };
+                let named = KeyType::from_name(name).ok_or_else(|| {
+                    format!("unknown key type {name:?}: --key-type takes {KEY_TYPE_NAMES}")
+                })?;
+                if key_type.replace(named).is_some() {
+                    return Err("the option --key-type is given twice".to_string());
+                }
+            }
             _ => return Err(format!("unknown option {argument}: see pli --help")),
         }
     }
@@ -84,11 +110,9 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
     if hex && !takes_hex {
         return Err(format!("the command {name} takes no --hex: {usage}"));
     }
-    let folder = PathBuf::from(given[0]);
-    Ok(match name {
-        "put" => Command::Put {
-            folder,
-            key: key(given[1])?,
+    let work = match name {
+        "put" => Work::Put {
+            key: given[1].to_string(),
             value: if hex {
                 hex::decode(given[2]).ok_or_else(|| {
                     format!(
@@ -100,36 +124,25 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
                 given[2].as_bytes().to_vec()
             },
         },
-        "get" => Command::Get {
-            folder,
-            key: key(given[1])?,
+        "get" => Work::Get {
+            key: given[1].to_string(),
             hex,
         },
-        "delete" => Command::Delete {
-            folder,
-            key: key(given[1])?,
+        "delete" => Work::Delete {
+            key: given[1].to_string(),
         },
-        "scan" => {
-            let (low, high) = (key(given[1])?, key(given[2])?);
-            let range = Interval::new(low, high).ok_or_else(|| {
-                format!("the low key {low} of the range is above its high key {high}")
-            })?;
-            Command::Scan { folder, range, hex }
-        }
-        "stats" => Command::Stats { folder },
-        _ => Command::Check { folder },
-    })
-}
-
-/// The key in `text`: a whole number from 0 to the highest `u64`, in
-/// decimal digits only.
-fn key(text: &str) -> Result<u64, String> {
-    let only_digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    text.parse().ok().filter(|_| only_digits).ok_or_else(|| {
-        format!(
-            "the key {text:?} is not a whole number from 0 to {}",
-            u64::MAX
-        )
+        "scan" => Work::Scan {
+            low: given[1].to_string(),
+            high: given[2].to_string(),
+            hex,
+        },
+        "stats" => Work::Stats,
+        _ => Work::Check,
+    };
+    Ok(Command::OnStore {
+        folder: PathBuf::from(given[0]),
+        key_type,
+        work,
     })
 }
 
@@ -148,54 +161,60 @@ mod tests {
         error
     }
 
-    fn folder() -> PathBuf {
-        PathBuf::from("some/folder")
+    /// The command with this work on the folder `some/folder`, with no
+    /// `--key-type`.
+    fn on_store(work: Work) -> Result<Command, String> {
+        Ok(Command::OnStore {
+            folder: PathBuf::from("some/folder"),
+            key_type: None,
+            work,
+        })
+    }
+
+    fn put(key: &str, value: &[u8]) -> Work {
+        Work::Put {
+            key: key.to_string(),
+            value: value.to_vec(),
+        }
+    }
+
+    fn get(key: &str, hex: bool) -> Work {
+        Work::Get {
+            key: key.to_string(),
+            hex,
+        }
+    }
+
+    fn scan(low: &str, high: &str, hex: bool) -> Work {
+        Work::Scan {
+            low: low.to_string(),
+            high: high.to_string(),
+            hex,
+        }
     }
 
     #[test]
     fn put_is_read_with_its_folder_key_and_value() {
         assert_eq!(
             parse_line("put some/folder 7 seven"),
-            Ok(Command::Put {
-                folder: folder(),
-                key: 7,
-                value: b"seven".to_vec(),
-            })
+            on_store(put("7", b"seven"))
         );
     }
 
     #[test]
     fn a_value_is_taken_as_it_is_with_spaces_and_when_it_is_empty() {
-        let arguments = ["put", "f", "1", "two words"].map(String::from);
-        assert_eq!(
-            parse(&arguments),
-            Ok(Command::Put {
-                folder: PathBuf::from("f"),
-                key: 1,
-                value: b"two words".to_vec(),
-            })
-        );
-        let arguments = ["put", "f", "1", ""].map(String::from);
-        assert_eq!(
-            parse(&arguments),
-            Ok(Command::Put {
-                folder: PathBuf::from("f"),
-                key: 1,
-                value: Vec::new(),
-            })
-        );
+        let arguments = ["put", "some/folder", "1", "two words"].map(String::from);
+        assert_eq!(parse(&arguments), on_store(put("1", b"two words")));
+        let arguments = ["put", "some/folder", "1", ""].map(String::from);
+        assert_eq!(parse(&arguments), on_store(put("1", b"")));
     }
 
     #[test]
     fn put_with_hex_takes_the_value_as_hexadecimal_digits() {
-        let expected = Ok(Command::Put {
-            folder: folder(),
-            key: 7,
-            value: vec![0x00, 0xff, 0x10],
-        });
-        assert_eq!(parse_line("put --hex some/folder 7 00ff10"), expected);
-        assert_eq!(parse_line("--hex put some/folder 7 00FF10"), expected);
-        assert_eq!(parse_line("put some/folder 7 00ff10 --hex"), expected);
+        let expected = || on_store(put("7", &[0x00, 0xff, 0x10]));
+        assert_eq!(parse_line("put --hex some/folder 7 00ff10"), expected());
+        assert_eq!(parse_line("--hex put some/folder 7 00FF10"), expected());
+        assert_eq!(parse_line("put some/folder 7 00ff10 --hex"), expected());
     }
 
     #[test]
@@ -209,96 +228,137 @@ mod tests {
 
     #[test]
     fn get_delete_stats_and_check_are_read() {
-        assert_eq!(
-            parse_line("get some/folder 7"),
-            Ok(Command::Get {
-                folder: folder(),
-                key: 7,
-                hex: false,
-            })
-        );
+        assert_eq!(parse_line("get some/folder 7"), on_store(get("7", false)));
         assert_eq!(
             parse_line("get some/folder 7 --hex"),
-            Ok(Command::Get {
-                folder: folder(),
-                key: 7,
-                hex: true,
-            })
+            on_store(get("7", true))
         );
         assert_eq!(
             parse_line("delete some/folder 7"),
-            Ok(Command::Delete {
-                folder: folder(),
-                key: 7,
+            on_store(Work::Delete {
+                key: "7".to_string()
             })
         );
-        assert_eq!(
-            parse_line("stats some/folder"),
-            Ok(Command::Stats { folder: folder() })
-        );
-        assert_eq!(
-            parse_line("check some/folder"),
-            Ok(Command::Check { folder: folder() })
-        );
+        assert_eq!(parse_line("stats some/folder"), on_store(Work::Stats));
+        assert_eq!(parse_line("check some/folder"), on_store(Work::Check));
     }
 
     #[test]
-    fn scan_is_read_with_its_range() {
-        let range = Interval::new(3, 9).expect("a range");
+    fn scan_is_read_with_the_two_ends_of_its_range() {
         assert_eq!(
             parse_line("scan some/folder 3 9"),
-            Ok(Command::Scan {
-                folder: folder(),
-                range,
-                hex: false,
-            })
+            on_store(scan("3", "9", false))
         );
         assert_eq!(
             parse_line("scan --hex some/folder 3 9"),
-            Ok(Command::Scan {
-                folder: folder(),
-                range,
-                hex: true,
-            })
+            on_store(scan("3", "9", true))
         );
     }
 
     #[test]
-    fn a_scan_with_its_low_key_above_its_high_key_is_refused() {
-        let error = error_of("scan f 9 3");
-        assert!(error.contains("low key 9"), "{error}");
-        assert!(error.contains("high key 3"), "{error}");
+    fn a_key_is_kept_as_the_text_of_the_command_line() {
+        // What the text is as a key is told when the key type of the
+        // store is known.
+        for key in ["seven", "+1", "1.5", "-inf", "18446744073709551616"] {
+            assert_eq!(
+                parse_line(&format!("get some/folder {key}")),
+                on_store(get(key, false))
+            );
+        }
+        let arguments = ["get", "some/folder", ""].map(String::from);
+        assert_eq!(parse(&arguments), on_store(get("", false)));
     }
 
     #[test]
-    fn the_lowest_and_the_highest_key_are_read() {
+    fn a_negative_number_is_a_key_and_not_an_option() {
         assert_eq!(
-            parse_line("scan f 0 18446744073709551615"),
-            Ok(Command::Scan {
-                folder: PathBuf::from("f"),
-                range: Interval::new(0, u64::MAX).expect("a range"),
-                hex: false,
+            parse_line("put some/folder -5 v"),
+            on_store(put("-5", b"v"))
+        );
+        assert_eq!(parse_line("get some/folder -5"), on_store(get("-5", false)));
+        assert_eq!(
+            parse_line("delete some/folder -5"),
+            on_store(Work::Delete {
+                key: "-5".to_string()
             })
+        );
+        assert_eq!(
+            parse_line("scan some/folder -10 -1.5"),
+            on_store(scan("-10", "-1.5", false))
         );
     }
 
     #[test]
-    fn a_key_that_is_not_a_number_is_refused() {
-        for key in ["seven", "-1", "+1", "1.5", "0x10", "18446744073709551616"] {
+    fn the_option_key_type_is_read_with_each_name_wherever_it_stands() {
+        for (name, named) in [
+            ("u64", KeyType::U64),
+            ("i64", KeyType::I64),
+            ("float", KeyType::Float),
+            ("text", KeyType::Text),
+        ] {
             for line in [
-                format!("put f {key} v"),
-                format!("get f {key}"),
-                format!("delete f {key}"),
-                format!("scan f {key} 9"),
-                format!("scan f 0 {key}"),
+                format!("--key-type {name} put some/folder k v"),
+                format!("put --key-type {name} some/folder k v"),
+                format!("put some/folder k v --key-type {name}"),
             ] {
-                let error = error_of(&line);
-                assert!(error.contains("is not a whole number"), "{error}");
-                assert!(error.contains(key), "{error}");
+                assert_eq!(
+                    parse_line(&line),
+                    Ok(Command::OnStore {
+                        folder: PathBuf::from("some/folder"),
+                        key_type: Some(named),
+                        work: put("k", b"v"),
+                    }),
+                    "{line}"
+                );
             }
         }
-        let arguments = ["get", "f", ""].map(String::from);
-        assert!(parse(&arguments).is_err());
+    }
+
+    #[test]
+    fn every_command_on_a_store_takes_the_option_key_type() {
+        for line in [
+            "put f k v",
+            "get f k",
+            "delete f k",
+            "scan f a b",
+            "stats f",
+            "check f",
+        ] {
+            let command = parse_line(&format!("{line} --key-type text")).expect("a command");
+            let Command::OnStore { key_type, .. } = command else {
+                panic!("{line}: not a command on a store");
+            };
+            assert_eq!(key_type, Some(KeyType::Text), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_option_key_type_without_a_name_is_refused_with_the_four_names() {
+        for line in ["put f 1 v --key-type", "--key-type"] {
+            let error = error_of(line);
+            assert!(error.contains("--key-type"), "{error}");
+            assert!(error.contains("u64, i64, float or text"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_option_key_type_with_an_unknown_name_is_refused_with_the_four_names() {
+        for name in ["string", "U64", "u32", "--hex", ""] {
+            let arguments = ["put", "--key-type", name, "f", "1", "v"].map(String::from);
+            let error = parse(&arguments).expect_err("an error");
+            assert!(!error.contains('\n'), "{error}");
+            assert!(
+                error.contains(&format!("unknown key type {name:?}")),
+                "{error}"
+            );
+            assert!(error.contains("u64, i64, float or text"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_option_key_type_given_twice_is_refused() {
+        let error = error_of("put f 1 v --key-type text --key-type text");
+        assert!(error.contains("--key-type is given twice"), "{error}");
     }
 
     #[test]
@@ -367,20 +427,16 @@ mod tests {
     #[test]
     fn after_two_dashes_nothing_is_an_option() {
         assert_eq!(
-            parse_line("put --hex f 1 -- 2d2d"),
-            Ok(Command::Put {
-                folder: PathBuf::from("f"),
-                key: 1,
-                value: b"--".to_vec(),
-            })
+            parse_line("put --hex some/folder 1 -- 2d2d"),
+            on_store(put("1", b"--"))
         );
         assert_eq!(
-            parse_line("put f 1 -- --help"),
-            Ok(Command::Put {
-                folder: PathBuf::from("f"),
-                key: 1,
-                value: b"--help".to_vec(),
-            })
+            parse_line("put some/folder 1 -- --help"),
+            on_store(put("1", b"--help"))
+        );
+        assert_eq!(
+            parse_line("get some/folder -- --key-type"),
+            on_store(get("--key-type", false))
         );
     }
 }

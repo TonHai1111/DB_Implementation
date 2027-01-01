@@ -134,3 +134,34 @@ fn an_argument_that_is_not_utf8_is_an_error_with_exit_code_2() {
         0
     );
 }
+
+#[test]
+fn a_store_of_signed_keys_takes_a_negative_number_as_a_key_and_not_as_an_option() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let store = folder.path().join("store");
+    let put = pli(&["put", "--key-type", "i64", path(&store), "-5", "minus five"]);
+    assert_eq!(put.status.code(), Some(0));
+    assert_eq!(text(&put.stderr), "");
+
+    let get = pli(&["get", path(&store), "-5"]);
+    assert_eq!(get.status.code(), Some(0));
+    assert_eq!(text(&get.stdout).trim_end(), "minus five");
+
+    let scan = pli(&["scan", path(&store), "-10", "10"]);
+    assert_eq!(scan.status.code(), Some(0));
+    assert_eq!(text(&scan.stdout).trim_end(), "-5\tminus five");
+
+    // Another key type than the store has, and no key type at all.
+    for arguments in [
+        vec!["get", "--key-type", "text", path(&store), "-5"],
+        vec!["get", path(&store), "-5", "--key-type"],
+        vec!["get", "--key-type", "number", path(&store), "-5"],
+    ] {
+        let output = pli(&arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert_eq!(text(&output.stdout), "");
+        let error_output = text(&output.stderr);
+        assert!(error_output.starts_with("pli: "), "{error_output}");
+        assert_eq!(error_output.lines().count(), 1, "{error_output}");
+    }
+}

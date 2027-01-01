@@ -109,7 +109,8 @@ bench/         crate pli-bench: the performance program, a library
                with one run and a program that prints its table
 cli/           crate pli-cli: the command-line program pli, a library
                with one function that runs a command and a program
-               that calls it: put, get, delete, scan, stats, check
+               that calls it: put, get, delete, scan, stats, check,
+               on a store of any of the four key types
 compare/       crate pli-compare: the comparison program, a library and
                a program that runs one workload against several
                key-value stores and prints one table; so far this
@@ -604,28 +605,46 @@ cli/
   Cargo.toml
   src/
     lib.rs         run, the one public function, and the usage text that
-                   --help prints; --version; an argument that is not
-                   valid UTF-8 text is an error
+                   --help prints, with the option --key-type, the four
+                   key types and how a key of each is written;
+                   --version; an argument that is not valid UTF-8 text
+                   is an error
     main.rs        the program pli: calls run with the command line, the
                    standard output and the error output, and ends with
                    the exit code it returns
-    args.rs        Command, what the command line asks for, and parse,
-                   which reads it by hand: the command, the folder, the
-                   keys, the value, the options --hex, --help and
-                   --version, and `--`, after which nothing is an option;
-                   an error is a message of one line
-    command.rs     execute: put, get, delete, scan and stats open the
-                   store, do their work and close it; put and delete with
-                   Store::open, which makes a store, the others with
-                   Store::open_existing, which never does; check calls
-                   the check of pli-local and prints its problems and a
-                   last line that says whether the store is sound
+    args.rs        Command, what the command line asks for, with Work,
+                   the work of a command on a store, and parse, which
+                   reads it by hand: the command, the folder, the keys,
+                   the value, the options --key-type with the name of a
+                   key type, --hex, --help and --version, and `--`,
+                   after which nothing is an option; a key is kept as
+                   the text of the command line, and an argument with
+                   one `-` at its start, such as -5, is a key; an error
+                   is a message of one line, and the one of --key-type
+                   without a name or with an unknown name lists the
+                   four names
+    command.rs     execute: finds the key type of the store in the
+                   folder with pli_local::key_type, refuses a --key-type
+                   that names another one before anything is touched,
+                   and does the work on a Store of that key type; put,
+                   get, delete, scan and stats read their keys with
+                   Key::from_text, open the store, do their work and
+                   close it; put and delete with Store::open, which
+                   makes a store, of the key type --key-type names or
+                   of u64 keys, the others with Store::open_existing,
+                   which never does; scan prints a key as Key::to_text
+                   gives it, with a tab, a line feed, a carriage return
+                   and a backslash of a text key as \t, \n, \r and \\;
+                   stats prints the key type as its first line; check
+                   calls the check of pli-local and prints its problems
+                   and a last line that says whether the store is sound
     hex.rs         bytes as hexadecimal digits, and back
   tests/
     program.rs     the real program run as a process: a put and a get in
                    two separate runs, a missing key and its exit code,
-                   errors and their exit code, --help and --version, and
-                   on Unix an argument that is not valid UTF-8
+                   errors and their exit code, --help and --version, on
+                   Unix an argument that is not valid UTF-8, and a store
+                   made with --key-type i64, where -5 is a key
 ```
 
 The `compare` crate is a library and a program as well. The library has one
@@ -981,7 +1000,17 @@ e2e/
                        folder, with puts, gets, a delete, scans, a value
                        given and read with --hex, stats, and check on the
                        sound store; then one byte of a bucket file is
-                       damaged, and check reports it with exit code 1
+                       damaged, and check reports it with exit code 1;
+                       and three sessions on stores made with --key-type:
+                       one of text keys, one of signed whole numbers with
+                       keys below zero and one of floating-point keys
+                       with -inf and inf, each with puts, gets, scans in
+                       the order of the key type, a delete, stats with
+                       the line of the key type and check, and each with
+                       a --key-type that differs from the store's and a
+                       key that is not of the type, which end with exit
+                       code 2, one line on the error output and no file
+                       of the folder changed
     compare.rs         the comparison program at a small size, through the
                        library function of pli-compare, with every store
                        in the one process (--in-process): one run of each
