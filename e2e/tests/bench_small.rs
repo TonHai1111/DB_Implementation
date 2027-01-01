@@ -168,7 +168,7 @@ fn entries_in_arrival_order(folder: &Path) -> Vec<(u64, bool)> {
         }
         let bucket = read_bucket_file(entry.path()).expect("read the bucket file");
         for entry in bucket.entries() {
-            entries.push((entry.sequence(), entry.key(), entry.is_delete()));
+            entries.push((entry.sequence(), *entry.key(), entry.is_delete()));
         }
     }
     entries.sort_unstable();

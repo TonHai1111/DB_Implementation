@@ -17,10 +17,10 @@ fn a_bucket_is_written_to_a_file_and_read_back_and_damage_is_refused() {
     let read = read_bucket_file(&path).expect("the file is read");
     assert_eq!(read.entries(), bucket.entries());
     assert_eq!(read.interval(), bucket.interval());
-    let newest = read.get(30).expect("an entry");
+    let newest = read.get(&30).expect("an entry");
     assert_eq!(newest.value(), Some(&b"thirty, newer"[..]));
     assert_eq!(newest.sequence(), 3);
-    assert!(read.get(10).expect("an entry").is_delete());
+    assert!(read.get(&10).expect("an entry").is_delete());
 
     // A bucket file is never changed: a second write to the path fails.
     assert!(write_bucket_file(&path, &bucket).is_err());

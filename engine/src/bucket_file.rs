@@ -543,7 +543,7 @@ mod tests {
         let bucket = bucket_of(&[(5, 1, b""), (1, 2, b""), (5, 3, b"")]);
         let read = round_trip(&bucket);
         assert_eq!(read.entries(), bucket.entries());
-        let newest = read.get(5).expect("an entry");
+        let newest = read.get(&5).expect("an entry");
         assert_eq!((newest.value(), newest.sequence()), (Some(&b""[..]), 3));
     }
 
@@ -563,7 +563,7 @@ mod tests {
         let entries: Vec<(u64, u64, Option<&[u8]>)> = read
             .entries()
             .iter()
-            .map(|entry| (entry.key(), entry.sequence(), entry.value()))
+            .map(|entry| (*entry.key(), entry.sequence(), entry.value()))
             .collect();
         assert_eq!(
             entries,
@@ -587,7 +587,7 @@ mod tests {
         let entries: Vec<(u64, u64, Option<&[u8]>)> = read
             .entries()
             .iter()
-            .map(|entry| (entry.key(), entry.sequence(), entry.value()))
+            .map(|entry| (*entry.key(), entry.sequence(), entry.value()))
             .collect();
         assert_eq!(
             entries,
@@ -603,10 +603,10 @@ mod tests {
         assert_eq!(read.interval(), bucket.interval());
         assert_eq!(read.capacity(), 6);
         // The three cases of `get`: a put, a delete, no entry.
-        assert_eq!(read.get(10).expect("an entry").value(), Some(&b""[..]));
-        assert!(read.get(30).expect("an entry").is_delete());
-        assert!(read.get(50).expect("an entry").is_delete());
-        assert_eq!(read.get(20), None);
+        assert_eq!(read.get(&10).expect("an entry").value(), Some(&b""[..]));
+        assert!(read.get(&30).expect("an entry").is_delete());
+        assert!(read.get(&50).expect("an entry").is_delete());
+        assert_eq!(read.get(&20), None);
     }
 
     #[test]
@@ -678,7 +678,7 @@ mod tests {
         let entries: Vec<(u64, u64, Option<&[u8]>)> = read
             .entries()
             .iter()
-            .map(|entry| (entry.key(), entry.sequence(), entry.value()))
+            .map(|entry| (*entry.key(), entry.sequence(), entry.value()))
             .collect();
         assert_eq!(
             entries,
