@@ -2,12 +2,12 @@
 
 Part of the [milestones](milestones.md). Drafted by Claude on 2027-01-01
 from a voice call with Hai that day. The choices marked "Hai" below are the
-ones he made on that call. The ones marked "Claude proposes" were not
-talked through; merging this page agrees to them.
+ones he made on that call. The ones marked "Claude proposes" were put to
+him as a list afterwards, and he had the page merged with them the same day.
 
-State: a plan. No issue is written yet. The issues are written after this
-page is merged, and each row of the tables below gets its GitHub number
-then.
+State: in progress since 2027-01-01. The issues of the first stage, #106 to
+#112, are written. The issues of each later stage are written when the stage
+before it is built, and its rows get their GitHub numbers then.
 
 ## The goal
 
@@ -143,15 +143,15 @@ is the factory unless the row says otherwise.
 
 ### The engine takes keys of any type
 
-| # | Issue | What it adds | End-to-end test |
-| - | ----- | ------------ | --------------- |
-| 1 | Key types | The trait `Key` and four key types: `u64`, a signed whole number, a floating-point number and text. For each: its order, and its bytes, written and read back the same on every machine. | Thousands of keys of each type from a fixed seed: written to bytes and read back, and sorted by the trait in the order a plain sort of the values gives. |
-| 2 | Intervals of any key type | `Interval` takes a key type. | Intervals of each key type: contains and overlaps, checked against a direct comparison. |
-| 3 | Buckets of any key type | `Bucket` and its entries take a key type. | A bucket of text keys and one of floating-point keys: fill, range, lookup. |
-| 4 | The range index for any key type | `IntervalIndex`, the IB-Tree, takes a key type. | 100,000 ranges of each key type from a fixed seed; searches checked against a comparison with every range. |
-| 5 | The bucket file, version 3 | The file names its key type and holds keys of any type. Versions 1 and 2 are still read, as `u64`. A file read with the wrong key type is refused. | A bucket file of each key type: written, read back, refused when damaged; the kept stores still open. |
-| 6 | The log, version 2 | A record holds a key of any type. Version 1 is still read. | A log of text keys: records added, read back, cut in the middle of the last record. |
-| 7 | The open buckets, in the engine | The open buckets, with their owned ranges, the routing of a key and the split at the median, move from `pli-local` into the engine and take any key type. A range no longer needs "the next key above": it has a lowest key, or none. The key-value store uses the moved code and behaves as before. | Every end-to-end test of the key-value store passes unchanged, and a new one routes and splits text keys and floating-point keys. |
+| # | GitHub | Issue | What it adds | End-to-end test |
+| - | ------ | ----- | ------------ | --------------- |
+| 1 | #106 | Key types | The trait `Key` and four key types: `u64`, a signed whole number, a floating-point number and text. For each: its order, and its bytes, written and read back the same on every machine. | Thousands of keys of each type from a fixed seed: written to bytes and read back, and sorted by the trait in the order a plain sort of the values gives. |
+| 2 | #107 | Intervals of any key type | `Interval` takes a key type. | Intervals of each key type: contains and overlaps, checked against a direct comparison. |
+| 3 | #108 | Buckets of any key type | `Bucket` and its entries take a key type. | A bucket of text keys and one of floating-point keys: fill, range, lookup. |
+| 4 | #109 | The interval index for any key type | `IntervalIndex`, the IB-Tree, takes a key type. | 100,000 ranges of each key type from a fixed seed; searches checked against a comparison with every range. |
+| 5 | #110 | The bucket file, version 3: the key type | The file names its key type and holds keys of any type. Versions 1 and 2 are still read, as `u64`. A file read with the wrong key type is refused. | A bucket file of each key type: written, read back, refused when damaged; the kept stores still open. |
+| 6 | #111 | The log, version 2: the key type | A record holds a key of any type. Version 1 is still read. | A log of text keys: records added, read back, cut in the middle of the last record. |
+| 7 | #112 | Open buckets in the engine, for any key type | The open buckets, with their owned ranges, the routing of a key and the split at the median, move from `pli-local` into the engine and take any key type. A range no longer needs "the next key above": it has a lowest key, or none. The key-value store uses the moved code and behaves as before. | Every end-to-end test of the key-value store passes unchanged, and a new one routes and splits text keys and floating-point keys. |
 
 ### The key-value store with any key type
 

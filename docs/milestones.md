@@ -9,8 +9,9 @@ Written 2026-12-27. Milestone 1 is built; its page is
 [`milestone-1.md`](milestone-1.md). Milestone 2 is built too; its page is
 [`milestone-2.md`](milestone-2.md). Milestone 3 is built as well, on
 2026-12-28; its page is [`milestone-3.md`](milestone-3.md) and its report is
-[`comparison-1.md`](comparison-1.md). Milestone 4 is planned; its page is
-[`milestone-4.md`](milestone-4.md), drafted on 2027-01-01. Milestones 5 to 9
+[`comparison-1.md`](comparison-1.md). Milestone 4 is being built; its page is
+[`milestone-4.md`](milestone-4.md), agreed by Hai on 2027-01-01, and the
+issues of its first stage are #106 to #112. Milestones 5 to 9
 are sketches: their content can still change, and each gets its own detailed
 page before its first issue is written. Their order was agreed by Hai on 2026-12-27; see
 [The order, and what changed](#the-order-and-what-changed). Between
@@ -227,12 +228,12 @@ first part uses RocksDB, as the LSM tree, and redb, as a B-tree store.
 Learned indexes such as PGM-index (Apache 2.0) and ALEX (MIT) are index
 structures, not stores. Comparing the IB-Tree with them belongs to milestone 6.
 
-## Milestone 4: portable columnar database (planned)
+## Milestone 4: portable columnar database (in progress)
 
 The PLI paper is about clustered indexes for databases, and the Min-Max and
 LDI papers are about column stores, so this is the papers' own setting. The
 detail is in [`milestone-4.md`](milestone-4.md), drafted on 2027-01-01 from
-a voice call with Hai.
+a voice call with Hai and merged at his word the same day.
 
 How the papers index a column store. A table is split into groups of columns,
 called projections. Each projection has one indexed column and its own index:
