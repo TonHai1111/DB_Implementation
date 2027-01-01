@@ -20,7 +20,9 @@ case "$which" in
 esac
 
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(git -C "$here" rev-parse --show-toplevel)
+# PLI_CHECKOUT names another checkout to check, as in run.sh. Its own list of
+# commands is the one that runs.
+root=$(git -C "${PLI_CHECKOUT:-$here}" rev-parse --show-toplevel)
 
 script=$(python3 - "$root/.sandcastle/factory.json" "$which" <<'PYTHON'
 import json

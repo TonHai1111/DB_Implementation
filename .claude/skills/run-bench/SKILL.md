@@ -30,6 +30,28 @@ The three load patterns: `sequential` puts keys in rising order, `random`
 in no order, `drifting` in an order that moves slowly upward, as a
 time-ordered key does.
 
+## Another commit
+
+A run builds and times the code of the checkout it is started in. To time
+another commit, for "did this change make it faster":
+
+1. Make a worktree of the commit: `git worktree add --detach <folder> <commit>`.
+2. Run this checkout's script on it: `PLI_CHECKOUT=<folder> B --keys 200000`.
+   Do not run the `bench.sh` inside the worktree. An older commit has older
+   scripts, and until January 2027 `run.sh` could time the build of another
+   checkout: two commits then printed the same speeds.
+3. Run `B` with the same options here, one run after the other, and set the
+   two summaries side by side. "Here" is the commit this checkout is at,
+   with its changes that are not committed; if that is not the other side
+   of the comparison, make a second worktree for it. In the container,
+   `run.sh` prints the commit and the folder of each run.
+4. Remove the worktree: `git worktree remove <folder>`.
+
+The build is shared between the checkouts, so each of these runs builds
+only the crates that differ, in a few seconds. An option that the older
+commit's `pli-bench` does not know fails there with the program's own
+message.
+
 ## Reading the table
 
 The first column of each row says what kind of number it is.
@@ -45,9 +67,9 @@ So a claim like "this change made lookups 5% faster" cannot rest on one run
 of the timings. A claim like "a lookup now reads 4 files, not 16" can.
 
 A timing that differs by a factor of two or more is a finding all the same,
-even with equal counts. Run it a second time; if it repeats, report it
-first, with its likely cause, and say whether the cause is checked or
-guessed.
+even with equal counts. Run it a second time, both sides when two commits
+are compared; if it repeats, report it first, with its likely cause, and
+say whether the cause is checked or guessed.
 
 Rows that need a word:
 
