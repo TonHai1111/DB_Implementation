@@ -63,7 +63,7 @@ fn a_run_reports_exact_counts_and_prints_them_in_its_table() {
     assert_eq!(row("keys deleted"), "0");
     assert_eq!(row("lookups not found"), "0");
     assert_eq!(row("log written to"), "300");
-    assert_eq!(row("log bytes at close"), "12");
+    assert_eq!(row("log bytes at close"), "13");
     assert_eq!(row("entries recovered"), "0");
     assert!(!table.contains("by timing"));
 }
@@ -169,14 +169,14 @@ fn a_run_with_four_readers_finds_every_key_beside_a_writing_thread() {
     assert_eq!(report.scan_entries, 100);
     assert_eq!(report.log_written_to, 600);
     // The records of the 300 new keys, 33 bytes each, behind the header.
-    assert_eq!(report.log_bytes_before_close, 12 + 300 * 33);
+    assert_eq!(report.log_bytes_before_close, 13 + 300 * 33);
     assert_eq!(report.entries_recovered, 0);
 
     let table = report.to_string();
     let count = |value: u64| ("count".to_string(), value.to_string());
     assert_eq!(row(&table, "reader threads").1, "4");
     assert_eq!(row(&table, "keys put"), count(600));
-    assert_eq!(row(&table, "log bytes at close"), count(9_912));
+    assert_eq!(row(&table, "log bytes at close"), count(9_913));
     assert_eq!(row(&table, "entries recovered"), count(0));
     assert!(!table.contains("by timing"));
 }
@@ -274,7 +274,7 @@ fn the_program_takes_the_new_options_and_prints_their_rows() {
     assert_eq!(row(&table, "keys put"), count(400));
     assert_eq!(row(&table, "keys deleted"), count(80));
     assert_eq!(row(&table, "scan entries"), count(30));
-    assert_eq!(row(&table, "log bytes at close"), count(12 + 200 * 33));
+    assert_eq!(row(&table, "log bytes at close"), count(13 + 200 * 33));
     assert_eq!(row(&table, "entries recovered"), count(0));
     let found: u64 = row(&table, "lookups found").1.parse().expect("a number");
     let not_found: u64 = row(&table, "lookups not found").1.parse().expect("number");

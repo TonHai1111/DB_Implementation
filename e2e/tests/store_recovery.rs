@@ -49,7 +49,7 @@ const SEED: u64 = 42;
 /// The name of the log in the folder of the store.
 const LOG: &str = "store-log";
 /// The bytes of a log with no record: its header.
-const EMPTY_LOG_LEN: u64 = 12;
+const EMPTY_LOG_LEN: u64 = 13;
 
 /// Numbers that look random and are the same on every run.
 struct Numbers(u64);

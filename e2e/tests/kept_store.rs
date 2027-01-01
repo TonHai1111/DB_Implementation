@@ -1,6 +1,7 @@
 //! The kept stores: store folders that were written once, are committed
 //! under `e2e/tests/data/`, and must be read by every build on every system.
-//! One is in the formats of today, one in the formats of issue 47, from
+//! One is in the formats of today, one in the formats of issue 110, from
+//! before a log named its key type, one in the formats of issue 47, from
 //! before a bucket file named its key type, and one in the formats of
 //! milestone 1.
 //!
@@ -16,11 +17,17 @@ use std::path::{Path, PathBuf};
 
 use pli_local::{check, Interval, Store};
 
+/// Written by the code of issue 111: bucket files of version 3, which name
+/// the key type `u64`, with puts and deletes, a list of version 2, and a
+/// log of version 2, which names the key type `u64` too and holds writes
+/// which are in no bucket file, as a store has after a crash.
+const TODAY: &str = "store-bucket-3-list-2-log-2";
+
 /// Written by the code of issue 110: bucket files of version 3, which name
 /// the key type `u64`, with puts and deletes, a list of version 2, and a
 /// log of version 1 that holds writes which are in no bucket file, as a
 /// store has after a crash.
-const TODAY: &str = "store-bucket-3-list-2-log-1";
+const ISSUE_110: &str = "store-bucket-3-list-2-log-1";
 
 /// Written by the code of issue 47: bucket files of version 2 with puts and
 /// deletes, a list of version 2, and a log of version 1 that holds writes
@@ -121,9 +128,131 @@ fn the_store_in_the_formats_of_today_is_read() {
         assert_eq!(fs::read(&path).expect("the file is read")[12], 1);
     }
     assert_eq!(version_of(&kept.join("store-list")), 2);
-    assert_eq!(version_of(&kept.join("store-log")), 1);
+    // The log names its key type too, in the byte after its version.
+    assert_eq!(version_of(&kept.join("store-log")), 2);
+    let log = fs::read(kept.join("store-log")).expect("the log is read");
+    assert_eq!(log[12], 1);
+    assert!(log.len() > 13, "the log holds records");
 
     let copy = copy_of(TODAY);
+    let expected: [(u64, &[u8]); 9] = [
+        (0, b"zero"),
+        (9, b""),
+        (1500, b"fifteen hundred"),
+        (2500, b"twenty-five\r\nhundred"),
+        (3000, b"three thousand again"),
+        (5000, b"five thousand again"),
+        (7000, b"seven thousand"),
+        (1 << 63, &[0x00, 0xFF, 0x0D, 0x0A]),
+        (u64::MAX, b"the highest key"),
+    ];
+    // 1000, 2000 and 4000 were put and deleted, 9999 was deleted and never
+    // put, and the others were never written. The deletes of 2000 and 4000
+    // are in bucket files. The log holds five records that are in no bucket
+    // file: the puts of 7000, 5000 and 1500 and the deletes of 1000 and
+    // 9999.
+    let absent = [1, 1000, 2000, 4000, 9999, 10_000];
+    assert_holds(copy.path(), &expected, &absent, 5);
+}
+
+/// A store that crashed under the code of issue 110 opens under the code of
+/// today and goes on: its log of version 1 is read, and added to as it is.
+#[test]
+fn a_store_with_a_log_of_version_1_is_written_to_and_dropped_and_opened_again() {
+    let copy = copy_of(ISSUE_110);
+    let log = copy.path().join("store-log");
+    assert_eq!(version_of(&log), 1);
+    let kept_log = fs::read(&log).expect("the log is read");
+    let everything = Interval::new(0, u64::MAX).expect("low <= high");
+
+    let store = Store::open_existing(copy.path()).expect("the kept store opens");
+    assert_eq!(store.counts().log_records_applied, 5);
+    // New writes: a new key, an old key with a new value, a delete of an
+    // old key, and a key with a value of no bytes.
+    store.put(800, b"eight hundred").expect("put");
+    store.put(300, b"three hundred a third time").expect("put");
+    store.delete(0).expect("delete");
+    store.put(1 << 62, b"").expect("put");
+    // No close: the four writes are in the log only, as after a crash.
+    drop(store);
+
+    // The log is still of version 1: the old records are as they were, and
+    // the new ones follow them.
+    assert_eq!(version_of(&log), 1);
+    let log_now = fs::read(&log).expect("the log is read");
+    assert!(log_now.len() > kept_log.len());
+    assert_eq!(log_now[..kept_log.len()], kept_log[..]);
+    assert_eq!(check(copy.path()).expect("the folder is checked"), []);
+
+    let store = Store::open_existing(copy.path()).expect("the store opens again");
+    // The five old records and the four new ones.
+    assert_eq!(store.counts().log_records_applied, 9);
+    let expected: [(u64, &[u8]); 10] = [
+        (7, b""),
+        (150, b"one fifty"),
+        (250, b"two\r\nfifty"),
+        (300, b"three hundred a third time"),
+        (500, b"five hundred again"),
+        (700, b"seven hundred"),
+        (800, b"eight hundred"),
+        (1 << 62, b""),
+        (1 << 63, &[0x00, 0xFF, 0x0D, 0x0A]),
+        (u64::MAX, b"the highest key"),
+    ];
+    for (key, value) in expected {
+        assert_eq!(
+            store.get(key).expect("get"),
+            Some(value.to_vec()),
+            "key {key}"
+        );
+    }
+    for key in [0, 1, 100, 200, 400, 999, 1000] {
+        assert_eq!(store.get(key).expect("get"), None, "key {key}");
+    }
+    let all: Vec<(u64, Vec<u8>)> = expected
+        .iter()
+        .map(|&(key, value)| (key, value.to_vec()))
+        .collect();
+    assert_eq!(store.scan(everything).expect("scan"), all);
+
+    // A close is a save point, which starts the log again: as version 2,
+    // with the key type `u64` and no record.
+    store.close().expect("the store closes");
+    assert_eq!(version_of(&log), 2);
+    let log_now = fs::read(&log).expect("the log is read");
+    assert_eq!(log_now.len(), 13);
+    assert_eq!(log_now[12], 1);
+    let store = Store::open_existing(copy.path()).expect("the store opens a third time");
+    assert_eq!(store.counts().log_records_applied, 0);
+    assert_eq!(store.scan(everything).expect("scan"), all);
+    store.close().expect("the store closes");
+}
+
+#[test]
+fn the_store_in_the_formats_of_issue_110_is_read() {
+    let kept = data_folder().join(ISSUE_110);
+    assert_eq!(
+        file_names(&kept),
+        [
+            "bucket-000001",
+            "bucket-000002",
+            "bucket-000003",
+            "bucket-000004",
+            "lock",
+            "store-list",
+            "store-log",
+        ]
+    );
+    for bucket in 1..=4 {
+        let path = kept.join(format!("bucket-{bucket:06}"));
+        assert_eq!(version_of(&path), 3);
+        // The byte after the format version is the key type: 1, `u64`.
+        assert_eq!(fs::read(&path).expect("the file is read")[12], 1);
+    }
+    assert_eq!(version_of(&kept.join("store-list")), 2);
+    assert_eq!(version_of(&kept.join("store-log")), 1);
+
+    let copy = copy_of(ISSUE_110);
     let expected: [(u64, &[u8]); 9] = [
         (0, b"zero"),
         (7, b""),

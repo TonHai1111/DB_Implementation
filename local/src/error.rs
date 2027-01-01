@@ -29,8 +29,10 @@ pub enum Error {
     /// nor a log: a store of the format before the log that was not closed,
     /// so it cannot be opened again.
     MissingList,
-    /// The log of the store is not a log: its marker is wrong, or it has a
-    /// version this code does not know.
+    /// The log of the store is not a log this store can use: its marker is
+    /// wrong, it has a version this code does not know, or it holds keys of
+    /// another key type than `u64` or names a key type this code does not
+    /// know.
     Log(LogError),
     /// The list of the store's state could not be read back.
     StoreList(StoreListError),
@@ -135,8 +137,8 @@ impl From<BucketFileError> for Error {
 
 impl From<LogError> for Error {
     /// A log that cannot be read from the folder is an error of the folder.
-    /// Only a file that is not a log of a known version is an error of the
-    /// log.
+    /// Only a file that is not a log of a known version and of the key type
+    /// of the store is an error of the log.
     fn from(error: LogError) -> Error {
         match error {
             LogError::Io(error) => Error::Io(error),

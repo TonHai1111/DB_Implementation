@@ -217,7 +217,7 @@ pub fn check(folder: impl AsRef<Path>) -> Result<Vec<Problem>, Error> {
     let file = LOG_FILE_NAME.to_string();
     // The entries the log holds, as pairs of key and sequence number, or
     // `None` for a log that cannot be used, which is a problem by itself.
-    let logged: Option<HashSet<(u64, u64)>> = match read_log(folder.join(LOG_FILE_NAME)) {
+    let logged: Option<HashSet<(u64, u64)>> = match read_log::<u64>(folder.join(LOG_FILE_NAME)) {
         Ok(contents) => {
             if contents.damaged_end {
                 problems.push(Problem::DamagedLogEnd {

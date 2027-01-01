@@ -32,7 +32,7 @@ dropped without a close, run under both settings of the option to force
 writes to disk, and a test of the lock on the store's folder, and a session of the
 command-line program, and a test that kills a program that writes to a
 store, at many moments, and checks the store each time, and a test that
-reads the three kept stores under `e2e/tests/data/`, and a check that no code
+reads the four kept stores under `e2e/tests/data/`, and a check that no code
 of a file format uses the byte order or the number sizes of the machine,
 and a test of one thread writing to a store while four threads read it,
 and a test of eight threads writing to one store,
@@ -231,21 +231,32 @@ engine/
                    the IB-Tree, an interval B-tree in memory, with its
                    nodes, which hold keys of type K, and the constant
                    NODE_CAPACITY in this same file
-    log.rs         the log: LogRecord, a put or a delete; LogWriter creates
+    log.rs         the log: LogRecord<K>, a put or a delete with a key of
+                   any type K that is a Key; LogRecord alone is
+                   LogRecord<u64>, and LogWriter and LogContents take
+                   the key type the same way; LogWriter creates
                    a log file or opens one to add to it, adds a list of
                    records with one write, and forces the file to disk
-                   with its own function; read_log returns every complete
+                   with its own function; read_log, which is told the
+                   key type it expects, returns every complete
                    record as LogContents, with whether the file ended
                    with a damaged or half-written part and how many of
                    its bytes are good; LogError; the writer cuts a
                    damaged end off when it opens a log, and cuts off
                    what a failed write left, or else refuses every
-                   later list of records; the file format,
-                   version 1, in which every record has its length and a
-                   CRC-32 checksum, is described at the top of the file;
+                   later list of records; the file format, in which
+                   every record has its length and a CRC-32 checksum,
+                   is described at the top of the file: version 2,
+                   which names the key type of the file and is the one
+                   a new log gets, and version 1, with no key type,
+                   which is still read, as a log of u64 keys, and
+                   added to as it is, because a record of a u64 key
+                   has the same bytes in both; a log of another key
+                   type than the one asked for, and one with an
+                   unknown key type, are refused and not changed;
                    file_len is the length of the log file, and clear
-                   starts the log again, empty; the store writes its log
-                   with this
+                   starts the log again, empty, as version 2; the store
+                   writes its log with this
     key.rs         what a key is: the trait Key, a total order and bytes
                    that are the same on every machine, with write_to and
                    read_from; KeyType, the four key types with the number
@@ -254,9 +265,8 @@ engine/
                    an f64 that is not "not a number" and whose -0.0 is
                    0.0, written as its bits, and for String, its length
                    as a u32 and its bytes in UTF-8; KeyError;
-                   interval.rs, bucket.rs, interval_index.rs and
-                   bucket_file.rs use it, and the log still works with
-                   u64 keys
+                   interval.rs, bucket.rs, interval_index.rs,
+                   bucket_file.rs and log.rs use it
   tests/
     interval.rs    integration tests, one file per behaviour
     bucket.rs      the bucket through the public API
@@ -310,7 +320,8 @@ local/
                    starts the log again, empty; close is a save point, and
                    the store makes one when the log has grown past a
                    limit; a dropped store makes none; open loads the list,
-                   reads the log, fails with Error::UnusableBucketFile,
+                   reads the log, as a log of u64 keys, which it writes
+                   in version 2, fails with Error::UnusableBucketFile,
                    which names the file, when a bucket file the list
                    names has a key type other than u64, for which it
                    reads only the start of each file, removes the bucket files that the list
@@ -792,10 +803,12 @@ e2e/
                        with the error that names the file and both key
                        types, check reports the file, and no file of the
                        folder is changed
-    log.rs             the log of the engine as a store will use it: add
-                       records in several writes, read them back, cut the
-                       file in the middle of the last record, read all but
-                       the last, add more and read everything
+    log.rs             the log of the engine as a store will use it, with
+                       u64 keys, with text keys and with floating-point
+                       keys: add records in several writes, read them
+                       back, cut the file in the middle of the last
+                       record, read all but the last, add more and read
+                       everything
     store_recovery.rs  the portable store across crashes: a small bucket
                        capacity and a small log limit, puts, deletes and
                        puts again from a fixed seed, checked against a
@@ -891,8 +904,12 @@ e2e/
                        opened, and every key and a scan of the whole key
                        range are compared with the content written out in
                        the test; the format versions of the kept files;
-                       the entry in .gitattributes; it never writes into
-                       the repository
+                       the copy of the kept store with a log of version 1
+                       is also opened, written to, dropped without a
+                       close and opened again, and holds the old and the
+                       new writes, with its log still of version 1 until
+                       a close; the entry in .gitattributes; it never
+                       writes into the repository
     kept_store_write.rs  the one test that is ignored in normal runs: it
                        wrote the folders under data/, writes only a
                        folder that is missing, and its documentation says
@@ -924,11 +941,15 @@ e2e/
     data/              the kept stores: small store folders, about one
                        kilobyte each, written once, committed, and never
                        written again; git treats them as binary
-      store-bucket-3-list-2-log-1/   the formats of today: bucket files of
+      store-bucket-3-list-2-log-2/   the formats of today: bucket files of
                        version 3, which name the key type u64, with puts
                        and deletes, the list, the file `lock`, and a log
+                       of version 2, which names the key type u64 too,
                        with writes that are in no bucket file, as after a
                        crash
+      store-bucket-3-list-2-log-1/   the formats of issue 110: the same
+                       with a log of version 1, from before a log named
+                       its key type
       store-bucket-2-list-2-log-1/   the formats of issue 47: bucket files of
                        version 2 with puts and deletes, the list, the
                        file `lock`, and a log with writes that are in no

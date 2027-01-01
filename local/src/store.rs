@@ -612,7 +612,7 @@ impl Store {
         let list = read_store_list(folder)?;
         let log_path = folder.join(LOG_FILE_NAME);
         // The records of the log, or `None` when the folder has no log.
-        let logged = match read_log(&log_path) {
+        let logged = match read_log::<u64>(&log_path) {
             Ok(contents) => Some(contents.records),
             Err(LogError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -2047,7 +2047,7 @@ mod tests {
     }
 
     /// The length of a log with no record: its header.
-    const EMPTY_LOG_LEN: usize = 12;
+    const EMPTY_LOG_LEN: usize = 13;
 
     #[test]
     fn a_store_dropped_without_close_has_what_was_written_since_it_was_opened() {
@@ -2225,12 +2225,12 @@ mod tests {
     fn a_save_point_is_not_counted_as_a_forcing_for_a_write() {
         let folder = folder();
         let options = Options {
-            max_log_bytes: 102,
+            max_log_bytes: 103,
             sync_writes: true,
             ..Options::default()
         };
         let store = Store::open_with(folder.path(), options).expect("open the store");
-        // Records of 30 bytes: the fourth leaves the log past 102 bytes,
+        // Records of 30 bytes: the fourth leaves the log past 103 bytes,
         // and the store makes a save point.
         for key in 0..4 {
             store.put(key, b"12345").expect("put");
@@ -2517,15 +2517,15 @@ mod tests {
     #[test]
     fn the_store_makes_a_save_point_when_the_log_has_grown_past_the_limit() {
         // A put with a value of 5 bytes is a record of 30 bytes. With the
-        // header of 12 bytes, the log is 102 bytes after three of them, and
-        // 132 after four.
+        // header of 13 bytes, the log is 103 bytes after three of them, and
+        // 133 after four.
         let folder = folder();
-        let store = open_with_log_limit(&folder, 102);
+        let store = open_with_log_limit(&folder, 103);
         for key in [10u64, 20, 30] {
             store.put(key, b"value").expect("put");
         }
         // At the limit, not past it: no save point.
-        assert_eq!(log_bytes(&folder).len(), 102);
+        assert_eq!(log_bytes(&folder).len(), 103);
         assert_eq!(all_files(&folder), [LOCK_FILE_NAME, LOG_FILE_NAME]);
         assert_eq!(store.writer().buckets_at_save_point, 0);
 
@@ -2574,7 +2574,7 @@ mod tests {
         // nothing: one record is in the log, the rest in the list.
         store.put(3, b"three").expect("put");
         drop(store);
-        let store = open_with_log_limit(&folder, 102);
+        let store = open_with_log_limit(&folder, 103);
         assert_eq!(store.counts().log_records_applied, 1);
         assert_eq!(store.scan(range(0, u64::MAX)).expect("scan").len(), 9);
         assert_eq!(store.get(3).expect("get"), Some(b"three".to_vec()));
@@ -2828,13 +2828,48 @@ mod tests {
         dropped_store(&folder);
         let log = folder.path().join(LOG_FILE_NAME);
         let mut bytes = fs::read(&log).expect("read the log");
-        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
         fs::write(&log, &bytes).expect("write the log");
         let error = refused(&folder);
-        assert!(matches!(error, Error::Log(LogError::UnknownVersion(2))));
+        assert!(matches!(error, Error::Log(LogError::UnknownVersion(3))));
         assert_eq!(
             error.to_string(),
-            "the log of the store: the log file has the unknown version 2"
+            "the log of the store: the log file has the unknown version 3"
+        );
+    }
+
+    #[test]
+    fn open_refuses_a_log_of_another_key_type_and_changes_nothing() {
+        // The store holds `u64` keys. The key type of a log of version 2 is
+        // the byte after its version.
+        let folder = folder();
+        dropped_store(&folder);
+        let log = folder.path().join(LOG_FILE_NAME);
+        let mut bytes = fs::read(&log).expect("read the log");
+        assert_eq!(bytes[8..13], [2, 0, 0, 0, KeyType::U64.tag()]);
+        bytes[12] = KeyType::Text.tag();
+        fs::write(&log, &bytes).expect("write the log");
+        let error = refused(&folder);
+        assert!(matches!(
+            error,
+            Error::Log(LogError::WrongKeyType {
+                file: KeyType::Text,
+                expected: KeyType::U64
+            })
+        ));
+        assert_eq!(
+            error.to_string(),
+            "the log of the store: the log file holds keys of the type text, \
+             and keys of the type u64 were expected"
+        );
+
+        bytes[12] = 9;
+        fs::write(&log, &bytes).expect("write the log");
+        let error = refused(&folder);
+        assert!(matches!(error, Error::Log(LogError::UnknownKeyType(9))));
+        assert_eq!(
+            error.to_string(),
+            "the log of the store: the log file has the unknown key type 9"
         );
     }
 
@@ -4347,13 +4382,13 @@ mod tests {
     }
 
     /// A store with a capacity of 2, up to 4 open buckets and a log limit
-    /// of 102 bytes: with values of 5 bytes, every second put fills a
+    /// of 103 bytes: with values of 5 bytes, every second put fills a
     /// bucket, and every fourth write is followed by a save point.
     fn open_small(folder: &tempfile::TempDir) -> Store {
         let options = Options {
             bucket_capacity: 2,
             max_open_buckets: 4,
-            max_log_bytes: 102,
+            max_log_bytes: 103,
             ..Options::default()
         };
         Store::open_with(folder.path(), options).expect("open the store")
