@@ -33,7 +33,7 @@ dropped without a close, run under both settings of the option to force
 writes to disk, and a test of the lock on the store's folder, and a session of the
 command-line program, and a test that kills a program that writes to a
 store, at many moments, and checks the store each time, and a test that
-reads the four kept stores under `e2e/tests/data/`, and a check that no code
+reads the five kept stores under `e2e/tests/data/`, and a check that no code
 of a file format uses the byte order or the number sizes of the machine,
 and a test of one thread writing to a store while four threads read it,
 and a test of eight threads writing to one store,
@@ -413,23 +413,31 @@ local/
                    range the list gives for it, a log with a damaged end,
                    bucket files with no list whose entries the log does
                    not hold, a file that is unusable for another reason,
-                   a bucket file with a key type other than u64 among
-                   them;
+                   a bucket file or a list with a key type other than
+                   u64 among them;
                    it changes
                    nothing in the folder, takes the lock when the file
                    `lock` is there, and fails with Error::InUse on an
                    open store and Error::NoStore on a folder with none
     store_list.rs  the store list, the file `store-list` in the folder,
                    written at a save point:
-                   every bucket file with its id and key range, the owned
-                   ranges of the open buckets, the next bucket id and the
-                   next sequence number; the file format, version 2, is
-                   described at the top of the file, and version 1, with
-                   no owned ranges, is still read; the owned ranges are
-                   pairs of u64: ranges_of_starts works them out from the
-                   starts of the open buckets when the list is written,
-                   and starts_of_ranges turns them into starts when it is
-                   read; StoreListError; the
+                   StoreList<K> for any key type K, a plain StoreList
+                   being one of u64 keys: the key type of the store,
+                   every bucket file with its id and its key range, an
+                   Interval<K>, the starts of the open buckets as
+                   OpenBuckets::starts gives them, the next bucket id and
+                   the next sequence number; the file format, version 3,
+                   with the key type in the byte after the version and
+                   keys in the bytes Key::write_to writes, is described
+                   at the top of the file; version 2, with no key type
+                   and with owned ranges in place of starts, and version
+                   1, with no owned ranges either, are still read, as
+                   lists of u64 keys, and their owned ranges become
+                   starts; the list is read with the key type it is
+                   expected to have; StoreListError, with WrongKeyType,
+                   UnknownKeyType and BadKey for a list of another key
+                   type, of an unknown one, and with a key whose bytes
+                   cannot be read; the
                    list is written as `store-list.tmp`, forced to disk,
                    closed and renamed to `store-list`
     options.rs     Options: the bucket capacity, the highest number of
@@ -497,7 +505,9 @@ local/
                    dropped, has no problem; every kind of damage is
                    reported, a closed store whose list is missing
                    included; nothing in the folder is changed; a folder
-                   with no store and a store in use are errors
+                   with no store and a store in use are errors; a list
+                   of another key type than u64 is reported as unusable,
+                   and the store does not open
 ```
 
 The `bench` crate is a library and a program. The library has one public
@@ -818,7 +828,14 @@ e2e/
     store_reopen.rs    the portable store across a clean close: write,
                        close, reopen, read everything back with get and
                        scan; write more, overwrite, close, reopen again;
-                       a damaged list is refused
+                       a damaged list is refused; a second test fills a
+                       store with several open buckets, closes it and
+                       reads the bytes of `store-list`: version 3, the
+                       key type u64 and the starts; the store opens again
+                       with every key; with the key type changed to text
+                       and the right checksum, open fails with the error
+                       for a wrong key type, check reports the list, and
+                       no file of the folder has changed
     bench_small.rs     the performance program at a small size: one run of
                        each load pattern, its exact counts checked against
                        values worked out in the test, the bucket files
@@ -1006,12 +1023,16 @@ e2e/
     data/              the kept stores: small store folders, about one
                        kilobyte each, written once, committed, and never
                        written again; git treats them as binary
-      store-bucket-3-list-2-log-2/   the formats of today: bucket files of
+      store-bucket-3-list-3-log-2/   the formats of today: bucket files of
                        version 3, which name the key type u64, with puts
-                       and deletes, the list, the file `lock`, and a log
-                       of version 2, which names the key type u64 too,
-                       with writes that are in no bucket file, as after a
-                       crash
+                       and deletes, a list of version 3, which names the
+                       key type u64 too and holds the starts of four open
+                       buckets, the file `lock`, and a log of version 2,
+                       which names the key type as well, with writes that
+                       are in no bucket file, as after a crash
+      store-bucket-3-list-2-log-2/   the formats of issue 111: the same
+                       with a list of version 2, from before the list
+                       named its key type
       store-bucket-3-list-2-log-1/   the formats of issue 110: the same
                        with a log of version 1, from before a log named
                        its key type

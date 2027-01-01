@@ -196,13 +196,13 @@ fn open_refuses_a_list_with_an_unknown_version() -> Result<(), Error> {
     let list = folder.path().join(LIST);
     let mut bytes = fs::read(&list).expect("read the list");
     // The version is the four bytes after the marker of eight bytes.
-    bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&4u32.to_le_bytes());
     fs::write(&list, &bytes).expect("write the list");
 
     let error = refused(folder.path());
     assert!(matches!(
         error,
-        Error::StoreList(StoreListError::UnknownVersion(3))
+        Error::StoreList(StoreListError::UnknownVersion(4))
     ));
     Ok(())
 }

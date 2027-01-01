@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use pli_local::{check, Error, Options, Problem, Store};
+use pli_engine::KeyType;
+use pli_local::{check, Error, Options, Problem, Store, StoreListError};
 
 /// A closed store with 40 keys in bucket files of 8 entries, written by
 /// one open bucket: `bucket-000001` holds the keys 0 to 7, and so on.
@@ -127,9 +128,11 @@ fn a_damaged_list_is_reported() {
     closed_store(folder.path());
     let list = folder.path().join("store-list");
     let mut bytes = fs::read(&list).expect("read the list");
-    // The byte before the four of the checksum.
-    let last_of_content = bytes.len() - 5;
-    bytes[last_of_content] ^= 0x01;
+    // The last byte of the highest key of the last bucket file: after it
+    // come the number of open buckets, 8 bytes, and the checksum, 4 bytes.
+    // The store has one open bucket, so the list has no start.
+    let last_of_a_key = bytes.len() - 4 - 8 - 1;
+    bytes[last_of_a_key] ^= 0x01;
     fs::write(&list, &bytes).expect("write the list");
     assert_eq!(
         check(folder.path()).expect("check"),
@@ -172,5 +175,50 @@ fn a_closed_store_whose_list_is_missing_is_not_sound() {
     let problems = check(folder.path()).expect("check");
     assert_eq!(problems, [Problem::MissingList]);
     assert!(problems[0].to_string().starts_with("store-list: "));
+    assert_eq!(contents(folder.path()), before);
+}
+
+#[test]
+fn a_list_of_another_key_type_is_reported_and_the_store_does_not_open() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    closed_store(folder.path());
+    let list = folder.path().join("store-list");
+    let mut bytes = fs::read(&list).expect("read the list");
+    // The byte after the marker and the version is the key type. With the
+    // tag of `i64` and a checksum that matches, the list is whole.
+    assert_eq!(bytes[12], KeyType::U64.tag());
+    bytes[12] = KeyType::I64.tag();
+    let content = bytes.len() - 4;
+    let checksum = pli_engine::crc32(&bytes[..content]);
+    bytes[content..].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(&list, &bytes).expect("write the list");
+    let before = contents(folder.path());
+
+    let reason = "the list holds keys of the type i64, and keys of the type u64 were expected";
+    assert_eq!(
+        check(folder.path()).expect("check"),
+        [Problem::Unusable {
+            file: file("store-list"),
+            reason: reason.to_string(),
+        }]
+    );
+    for opened in [
+        Store::open(folder.path()),
+        Store::open_existing(folder.path()),
+    ] {
+        let Err(error) = opened else {
+            panic!("the store opened with a list of i64 keys");
+        };
+        assert!(
+            matches!(
+                error,
+                Error::StoreList(StoreListError::WrongKeyType {
+                    file: KeyType::I64,
+                    expected: KeyType::U64,
+                })
+            ),
+            "{error:?}"
+        );
+    }
     assert_eq!(contents(folder.path()), before);
 }

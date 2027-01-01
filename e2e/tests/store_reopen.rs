@@ -3,12 +3,18 @@
 //! `scan`. Then more keys are written and some are overwritten, the store is
 //! closed and opened once more, and all of it is checked against a sorted map
 //! kept beside the store. At the end a damaged list is refused.
+//!
+//! A second test reads the bytes of the list of a store with several open
+//! buckets: it is of version 3 and names the key type `u64`. With the key
+//! type changed to text, and a checksum that matches, the list is refused
+//! and nothing in the folder is changed.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use pli_local::{Error, Interval, Options, Store};
+use pli_engine::{crc32, KeyType};
+use pli_local::{Error, Interval, Options, Problem, Store, StoreListError};
 
 /// Not a divisor of the number of puts of either round, so each close writes
 /// an open bucket that is partly filled.
@@ -151,6 +157,133 @@ fn the_data_is_there_after_close_and_open_and_a_damaged_list_is_refused() {
     // So is a list that is cut short.
     fs::write(&list, &good[..good.len() - 1]).expect("cut the list");
     assert!(matches!(Store::open(&path), Err(Error::StoreList(_))));
+
+    // With the list as it was written, the store opens again.
+    fs::write(&list, &good).expect("restore the list");
+    let store = Store::open(&path).expect("open with the good list");
+    check(&store, &expected);
+    store.close().expect("close");
+}
+
+/// The `u64` in the eight bytes at `at`, in little-endian byte order.
+fn number_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
+}
+
+/// The error of a store that must not open.
+fn refused(opened: Result<Store, Error>) -> Error {
+    match opened {
+        Ok(_) => panic!("the store opened with a list of text keys"),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn the_list_names_the_key_type_u64_and_a_list_of_text_keys_is_refused() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let path = folder.path().join("store");
+    let options = Options {
+        bucket_capacity: BUCKET_CAPACITY,
+        max_open_buckets: 4,
+        ..Options::default()
+    };
+    let mut expected: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+
+    // Fill a store with four open buckets and close it.
+    let store = Store::open_with(&path, options).expect("open a new store");
+    for position in 0..FIRST_KEYS {
+        let key = mixed(position, FIRST_KEYS) * 3;
+        store.put(key, &value_of(key, 1)).expect("put");
+        expected.insert(key, value_of(key, 1));
+    }
+    assert_eq!(store.stats().expect("stats").open_buckets, 4);
+    store.close().expect("close");
+
+    // The list: the marker, the version 3, and the key type in the byte
+    // after it, which is the tag of `u64`.
+    let list = path.join(LIST);
+    let good = fs::read(&list).expect("read the list");
+    assert_eq!(good[..8], *b"PLISTORE");
+    assert_eq!(good[8..12], 3u32.to_le_bytes());
+    assert_eq!(good[12], KeyType::U64.tag());
+    // After three numbers of 8 bytes, the third of which is the number of
+    // bucket files, come the bucket files, 24 bytes each with `u64` keys.
+    // Then the number of open buckets, 4, their three starts in ascending
+    // order, 8 bytes each, and the checksum of every byte before it.
+    let bucket_files = number_at(&good, 29);
+    let named = contents(&path)
+        .keys()
+        .filter(|name| name.starts_with("bucket-"))
+        .count();
+    assert_eq!(bucket_files, named as u64);
+    let open_buckets = 37 + named * 24;
+    assert_eq!(number_at(&good, open_buckets), 4);
+    let starts: Vec<u64> = (1..4)
+        .map(|start| number_at(&good, open_buckets + start * 8))
+        .collect();
+    assert!(starts[0] < starts[1] && starts[1] < starts[2], "{starts:?}");
+    let content = open_buckets + 4 * 8;
+    assert_eq!(good.len(), content + 4);
+    assert_eq!(good[content..], crc32(&good[..content]).to_le_bytes());
+
+    // The store opens again and finds every key.
+    let store = Store::open_with(&path, options).expect("open the closed store");
+    assert_eq!(store.stats().expect("stats").open_buckets, 4);
+    check(&store, &expected);
+    drop(store);
+
+    // The key type changed to text, with the right checksum at the end: the
+    // list is whole, and it is the list of a store of text keys.
+    let mut of_text = good.clone();
+    of_text[12] = KeyType::Text.tag();
+    let checksum = crc32(&of_text[..content]);
+    of_text[content..].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(&list, &of_text).expect("write the list of text keys");
+    let before = contents(&path);
+
+    let wrong = StoreListError::WrongKeyType {
+        file: KeyType::Text,
+        expected: KeyType::U64,
+    };
+    let message = "the list holds keys of the type text, and keys of the type u64 were expected";
+    assert_eq!(wrong.to_string(), message);
+    for opened in [
+        Store::open(&path),
+        Store::open_with(&path, options),
+        Store::open_existing(&path),
+    ] {
+        let error = refused(opened);
+        assert!(
+            matches!(error, Error::StoreList(found) if found == wrong),
+            "{error:?}"
+        );
+        assert_eq!(error.to_string().lines().count(), 1, "{error}");
+        assert!(error.to_string().ends_with(message), "{error}");
+        assert_eq!(contents(&path), before, "open changed the folder");
+    }
+    // The check of the store reports the list, by its name.
+    assert_eq!(
+        pli_local::check(&path).expect("check"),
+        [Problem::Unusable {
+            file: LIST.to_string(),
+            reason: message.to_string(),
+        }]
+    );
+    assert_eq!(contents(&path), before, "the check changed the folder");
+
+    // A byte that is the tag of no key type is refused too.
+    let mut unknown = good.clone();
+    unknown[12] = 9;
+    let checksum = crc32(&unknown[..content]);
+    unknown[content..].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(&list, &unknown).expect("write the list of an unknown key type");
+    let before = contents(&path);
+    let error = refused(Store::open(&path));
+    assert!(
+        matches!(error, Error::StoreList(StoreListError::UnknownKeyType(9))),
+        "{error:?}"
+    );
+    assert_eq!(contents(&path), before, "open changed the folder");
 
     // With the list as it was written, the store opens again.
     fs::write(&list, &good).expect("restore the list");

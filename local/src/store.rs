@@ -50,7 +50,7 @@
 //! written since the last save point are forced to disk, the state of the
 //! store is written into the folder as the store list and forced to disk,
 //! and then the log is started again, empty. The list holds every bucket
-//! file with its key range, the owned ranges of the open buckets, the next
+//! file with its key range, the starts of the open buckets, the next
 //! bucket id and the next sequence number. Its format is described in
 //! `store_list.rs`. [`Store::close`] is a save point, and the store makes
 //! one by itself when the log has grown past [`Options::max_log_bytes`].
@@ -117,9 +117,7 @@ use pli_engine::{
     OpenBuckets, BUCKET_FILE_TEMPORARY_SUFFIX,
 };
 
-use crate::store_list::{
-    self, ranges_of_starts, read_store_list, starts_of_ranges, write_store_list, StoreList,
-};
+use crate::store_list::{self, read_store_list, write_store_list, StoreList};
 use crate::{Error, Options};
 
 /// What the name of every bucket file starts with. The bucket id follows.
@@ -565,7 +563,8 @@ impl Store {
     /// holds bucket files but neither a list nor a log, which is a store of
     /// the format before the log that was not closed
     /// ([`Error::MissingList`]); the list is damaged, cut short or of an
-    /// unknown version ([`Error::StoreList`]); the list names a bucket file
+    /// unknown version, or holds keys of another key type than `u64`
+    /// ([`Error::StoreList`]); the list names a bucket file
     /// that is missing ([`Error::MissingBucketFile`]), or one with a key
     /// type other than `u64`, of which only the start is read
     /// ([`Error::UnusableBucketFile`]); the log has a wrong marker or an
@@ -602,7 +601,8 @@ impl Store {
         fs::create_dir_all(folder)?;
         // Before anything in the folder is read, removed or written.
         let lock = lock_folder(folder)?;
-        let list = read_store_list(folder)?;
+        // The store holds `u64` keys: a list of another key type is refused.
+        let list = read_store_list::<u64>(folder)?;
         let log_path = folder.join(LOG_FILE_NAME);
         // The records of the log, or `None` when the folder has no log.
         let logged = match read_log::<u64>(&log_path) {
@@ -624,7 +624,7 @@ impl Store {
                 }
                 StoreList {
                     buckets: Vec::new(),
-                    open_ranges: ranges_of_starts(&[]),
+                    open_starts: Vec::new(),
                     next_bucket_id: 1,
                     next_sequence: 1,
                 }
@@ -684,11 +684,11 @@ impl Store {
         };
         let state = State {
             open: OpenBuckets::from_starts(
-                starts_of_ranges(&list.open_ranges),
+                list.open_starts,
                 options.max_open_buckets,
                 options.bucket_capacity,
             )
-            .expect("the ranges of a list are in ascending order"),
+            .expect("the starts of a list are in ascending order"),
             next_bucket_id: list.next_bucket_id,
             index,
             buckets: list.buckets,
@@ -1179,7 +1179,7 @@ impl Store {
         let list = {
             let state = self.state();
             StoreList {
-                open_ranges: ranges_of_starts(state.open.starts()),
+                open_starts: state.open.starts().to_vec(),
                 next_bucket_id: state.next_bucket_id,
                 next_sequence: state.last_sequence + 1,
                 buckets: state.buckets.clone(),
@@ -1681,10 +1681,10 @@ mod tests {
             ["bucket-000001", "bucket-000002", store_list::FILE_NAME]
         );
         assert_eq!(entries_of(&folder, "bucket-000002"), [(30, 3)]);
-        let list = read_store_list(folder.path()).expect("read the list");
+        let list = read_store_list::<u64>(folder.path()).expect("read the list");
         let expected = StoreList {
             buckets: vec![(BucketId(1), range(10, 40)), (BucketId(2), range(30, 30))],
-            open_ranges: vec![range(0, u64::MAX)],
+            open_starts: Vec::new(),
             next_bucket_id: 3,
             next_sequence: 4,
         };
@@ -1698,10 +1698,10 @@ mod tests {
         let empty = folder();
         open(&empty).close().expect("close");
         assert_eq!(files(&empty), [store_list::FILE_NAME]);
-        let list = read_store_list(empty.path()).expect("read the list");
+        let list = read_store_list::<u64>(empty.path()).expect("read the list");
         let expected = StoreList {
             buckets: Vec::new(),
-            open_ranges: vec![range(0, u64::MAX)],
+            open_starts: Vec::new(),
             next_bucket_id: 1,
             next_sequence: 1,
         };
@@ -1877,11 +1877,11 @@ mod tests {
         closed_store(&folder);
         let list = folder.path().join(store_list::FILE_NAME);
         let mut bytes = fs::read(&list).expect("read the list");
-        bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&4u32.to_le_bytes());
         fs::write(&list, &bytes).expect("write the list");
         assert!(matches!(
             refused(&folder),
-            Error::StoreList(crate::StoreListError::UnknownVersion(3))
+            Error::StoreList(crate::StoreListError::UnknownVersion(4))
         ));
     }
 
@@ -1999,7 +1999,7 @@ mod tests {
         // The bucket file of the first two entries is there. The list is
         // the old one and does not name it.
         assert_eq!(entries_of(&folder, "bucket-000003"), [(10, 4), (70, 5)]);
-        let list = read_store_list(folder.path()).expect("read the list");
+        let list = read_store_list::<u64>(folder.path()).expect("read the list");
         assert_eq!(list.expect("a list").next_bucket_id, 3);
 
         let store = open_with_capacity(&folder, 2);
@@ -2484,11 +2484,11 @@ mod tests {
         assert_eq!(store.writer().buckets_at_save_point, 1);
         let expected = StoreList {
             buckets: vec![(BucketId(1), range(10, 40))],
-            open_ranges: vec![range(0, 29), range(30, u64::MAX)],
+            open_starts: vec![30],
             next_bucket_id: 2,
             next_sequence: 5,
         };
-        let list = read_store_list(folder.path()).expect("read the list");
+        let list = read_store_list::<u64>(folder.path()).expect("read the list");
         assert_eq!(list, Some(expected));
 
         // Four more puts, two for each open bucket: the save point writes
@@ -2503,7 +2503,7 @@ mod tests {
         assert!(store.state().open.buckets().iter().all(Bucket::is_empty));
         assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
         assert!(store.written_since_save_point(&store.writer()).is_empty());
-        let list = read_store_list(folder.path()).expect("read the list");
+        let list = read_store_list::<u64>(folder.path()).expect("read the list");
         let list = list.expect("a list");
         assert_eq!((list.next_bucket_id, list.next_sequence), (4, 9));
         assert_eq!(list.buckets.len(), 3);
@@ -2687,7 +2687,7 @@ mod tests {
         assert_eq!(entries_of(&folder, "bucket-000005"), [(80, 8), (90, 9)]);
         assert_eq!(entries_of(&folder, "bucket-000006"), [(100, 10), (110, 11)]);
         store.close().expect("close");
-        let list = read_store_list(folder.path()).expect("read the list");
+        let list = read_store_list::<u64>(folder.path()).expect("read the list");
         let list = list.expect("a list");
         assert_eq!((list.next_bucket_id, list.next_sequence), (7, 12));
     }
@@ -3340,7 +3340,13 @@ mod tests {
 
     /// The ranges the open buckets own, in the order the store keeps them.
     fn owned(store: &Store) -> Vec<Interval> {
-        ranges_of_starts(store.state().open.starts())
+        let state = store.state();
+        let starts = state.open.starts();
+        let lows = std::iter::once(0).chain(starts.iter().copied());
+        let highs = starts.iter().map(|start| start - 1).chain([u64::MAX]);
+        lows.zip(highs)
+            .map(|(low, high)| range(low, high))
+            .collect()
     }
 
     /// Fails unless the owned ranges cover every key, without overlap.
@@ -3551,7 +3557,7 @@ mod tests {
         );
         assert_eq!(entries_of(&folder, "bucket-000003"), [(5, 6)]);
         assert_eq!(entries_of(&folder, "bucket-000004"), [(45, 5)]);
-        let list = read_store_list(folder.path()).expect("read the list");
+        let list = read_store_list::<u64>(folder.path()).expect("read the list");
         let expected = StoreList {
             buckets: vec![
                 (BucketId(1), range(10, 20)),
@@ -3559,7 +3565,7 @@ mod tests {
                 (BucketId(3), range(5, 5)),
                 (BucketId(4), range(45, 45)),
             ],
-            open_ranges: vec![range(0, 19), range(20, 39), range(40, u64::MAX)],
+            open_starts: vec![20, 40],
             next_bucket_id: 5,
             next_sequence: 7,
         };
@@ -3629,12 +3635,14 @@ mod tests {
         let folder = folder();
         closed_store(&folder);
         // The list of the closed store in the format of version 1: the
-        // version is 1, and the checksum follows the bucket files. The
-        // store has one owned range: its number and the range are 24 bytes.
+        // version is 1, no key type follows it, and the checksum follows
+        // the bucket files. The store has one open bucket and so no start:
+        // the number of open buckets is 8 bytes.
         let list = folder.path().join(store_list::FILE_NAME);
         let bytes = fs::read(&list).expect("read the list");
-        let mut old = bytes[..bytes.len() - 24 - 4].to_vec();
+        let mut old = bytes[..bytes.len() - 8 - 4].to_vec();
         old[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(old.remove(12), KeyType::U64.tag());
         let checksum = pli_engine::crc32(&old);
         old.extend_from_slice(&checksum.to_le_bytes());
         fs::write(&list, &old).expect("write the list");

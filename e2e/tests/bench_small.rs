@@ -68,8 +68,8 @@ impl Expected {
     ///
     /// A bucket file is a header of 21 bytes, 25 bytes and the value for
     /// every entry, which is a put, and a checksum of 4 bytes. The store list is a header
-    /// of 36 bytes, 24 bytes for every bucket file, 8 bytes for the number
-    /// of open buckets, 16 bytes for the owned range of each, and a
+    /// of 37 bytes, 24 bytes for every bucket file, 8 bytes for the number
+    /// of open buckets, 8 bytes for the start of each but the first, and a
     /// checksum of 4 bytes. The log is empty after the close, which is a
     /// save point: the 13 bytes of its header, a marker of 8 bytes, a
     /// version of 4 and a key type of 1.
@@ -82,7 +82,7 @@ impl Expected {
     /// of one.
     fn bytes_on_disk_with_deletes(&self, keys: u64, deletes: u64) -> u64 {
         let bucket_files = self.bucket_files * (21 + 4) + keys * (25 + 8) + deletes * 17;
-        let store_list = 36 + self.bucket_files * 24 + 8 + self.open_buckets * 16 + 4;
+        let store_list = 37 + self.bucket_files * 24 + 8 + (self.open_buckets - 1) * 8 + 4;
         let log = 8 + 4 + 1;
         bucket_files + store_list + log
     }
