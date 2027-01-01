@@ -1349,7 +1349,7 @@ const LOCK_POISONED: &str = "a thread panicked while it changed the store";
 fn owner(open: &[OpenBucket], key: u64) -> usize {
     // The ranges are in ascending order and the first starts at 0, so
     // the owner is the last bucket whose range starts at or below the key.
-    open.partition_point(|open| open.range.low() <= key) - 1
+    open.partition_point(|open| *open.range.low() <= key) - 1
 }
 
 /// Adds `records` to the log, with one write to the file.
@@ -1416,8 +1416,8 @@ fn split(range: Interval, bucket: &Bucket) -> Option<(Interval, Interval)> {
     };
     // The keys are in the range, so the start of the upper half is above
     // the low end of the range and not above its high end.
-    let lower = Interval::new(range.low(), start - 1)?;
-    let upper = Interval::new(start, range.high())?;
+    let lower = Interval::new(*range.low(), start - 1)?;
+    let upper = Interval::new(start, *range.high())?;
     Some((lower, upper))
 }
 
@@ -1564,7 +1564,7 @@ fn folder_above(path: &Path) -> &Path {
 /// key only when its sequence number is higher.
 fn collect_newest(newest: &mut Newest, bucket: &Bucket, range: &Interval) {
     for entry in bucket.entries() {
-        if !range.contains(entry.key()) {
+        if !range.contains(&entry.key()) {
             continue;
         }
         let held = newest.get(&entry.key());
@@ -3284,10 +3284,10 @@ mod tests {
     /// Fails unless the owned ranges cover every key, without overlap.
     fn assert_every_key_has_one_owner(store: &Store) {
         let ranges = owned(store);
-        assert_eq!(ranges.first().expect("an open bucket").low(), 0);
-        assert_eq!(ranges.last().expect("an open bucket").high(), u64::MAX);
+        assert_eq!(*ranges.first().expect("an open bucket").low(), 0);
+        assert_eq!(*ranges.last().expect("an open bucket").high(), u64::MAX);
         for pair in ranges.windows(2) {
-            assert_eq!(pair[0].high() + 1, pair[1].low(), "{ranges:?}");
+            assert_eq!(*pair[0].high() + 1, *pair[1].low(), "{ranges:?}");
         }
     }
 
@@ -3492,7 +3492,9 @@ mod tests {
             assert!(store.state().open.len() <= 8);
             for open in &store.state().open {
                 let entries = open.bucket.entries();
-                assert!(entries.iter().all(|entry| open.range.contains(entry.key())));
+                assert!(entries
+                    .iter()
+                    .all(|entry| open.range.contains(&entry.key())));
             }
         }
         assert_eq!(store.state().open.len(), 8);
@@ -3717,7 +3719,7 @@ mod tests {
             store.put(key, b"value").expect("put");
         }
         assert_eq!(store.state().open.len(), 2);
-        assert_eq!(store.state().open[1].range.low(), 30);
+        assert_eq!(*store.state().open[1].range.low(), 30);
 
         store.delete(40).expect("delete");
         store.delete(10).expect("delete");

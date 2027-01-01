@@ -5,7 +5,7 @@ them, whether a person or an agent writes it.
 
 Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with six
 modules, `interval`, `bucket`, `bucket_file`, `interval_index`, `log` and
-`key`, the key types of milestone 4, which nothing uses yet, the `local`
+`key`, the key types of milestone 4, which only `interval` uses yet, the `local`
 crate with a `Store` that has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 counts the bucket files it reads, keeps its data across a clean close, writes
@@ -37,7 +37,7 @@ and a test of one thread writing to a store while four threads read it,
 and a test of eight threads writing to one store,
 and a test of the checksum in the files of the kept stores and of a store
 written now,
-and a test of the four key types,
+and a test of the four key types and of intervals of each of them,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -187,7 +187,11 @@ engine/
   Cargo.toml
   src/
     lib.rs         declares the modules and the public API; little logic
-    interval.rs    one module per concept, one file per module
+    interval.rs    one module per concept, one file per module;
+                   Interval<K>, a range of keys of any type K that is a
+                   Key, closed at both ends; Interval alone is
+                   Interval<u64>; low and high return a reference to
+                   the key, and contains takes one
     bucket.rs      Bucket: entries in arrival order, up to a capacity; an
                    entry is a put with a value or a delete with no value
     bucket_file.rs write a Bucket to a file and read it back; the file
@@ -227,8 +231,9 @@ engine/
                    for u64 and i64, 8 bytes little-endian, for FloatKey,
                    an f64 that is not "not a number" and whose -0.0 is
                    0.0, written as its bits, and for String, its length
-                   as a u32 and its bytes in UTF-8; KeyError; nothing
-                   else in the engine uses it yet
+                   as a u32 and its bytes in UTF-8; KeyError; only
+                   interval.rs uses it yet, and the buckets, the index
+                   and the files still work with u64 keys
   tests/
     interval.rs    integration tests, one file per behaviour
     bucket.rs      the bucket through the public API
@@ -253,7 +258,8 @@ local/
   src/
     lib.rs         declares the modules and the public API; exports
                    Interval from pli-engine, so a user of the store needs
-                   only this crate
+                   only this crate; the store's intervals are of u64
+                   keys, which is what Interval alone means
     store.rs       Store: open, open_with, open_existing,
                    open_existing_with, put, delete, get, scan, counts,
                    stats, close;
@@ -865,7 +871,10 @@ e2e/
                        one list of bytes and read back in order, and a
                        sort of the keys by Ord is checked against a sort
                        of the plain values, with f64::total_cmp for the
-                       floating-point numbers and the bytes for the text
+                       floating-point numbers and the bytes for the text;
+                       and 4000 intervals of each key type from a fixed
+                       seed, whose contains and overlaps are checked
+                       against a direct comparison of the ends
     data/              the kept stores: small store folders, about one
                        kilobyte each, written once, committed, and never
                        written again; git treats them as binary

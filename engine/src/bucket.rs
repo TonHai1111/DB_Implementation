@@ -99,7 +99,7 @@ impl Bucket {
             value,
         });
         self.interval = match self.interval {
-            Some(held) => Interval::new(held.low().min(key), held.high().max(key)),
+            Some(held) => Interval::new((*held.low()).min(key), (*held.high()).max(key)),
             None => Interval::new(key, key),
         };
         Ok(())
