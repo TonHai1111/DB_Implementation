@@ -3,8 +3,9 @@
 These are the rules for the Rust code in this repository. Every change follows
 them, whether a person or an agent writes it.
 
-Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with five
-modules, `interval`, `bucket`, `bucket_file`, `interval_index` and `log`, the `local`
+Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with six
+modules, `interval`, `bucket`, `bucket_file`, `interval_index`, `log` and
+`key`, the key types of milestone 4, which nothing uses yet, the `local`
 crate with a `Store` that has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 counts the bucket files it reads, keeps its data across a clean close, writes
@@ -36,6 +37,7 @@ and a test of one thread writing to a store while four threads read it,
 and a test of eight threads writing to one store,
 and a test of the checksum in the files of the kept stores and of a store
 written now,
+and a test of the four key types,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -218,12 +220,22 @@ engine/
                    file_len is the length of the log file, and clear
                    starts the log again, empty; the store writes its log
                    with this
+    key.rs         what a key is: the trait Key, a total order and bytes
+                   that are the same on every machine, with write_to and
+                   read_from; KeyType, the four key types with the number
+                   a file stores for each, 1 to 4, and their names; Key
+                   for u64 and i64, 8 bytes little-endian, for FloatKey,
+                   an f64 that is not "not a number" and whose -0.0 is
+                   0.0, written as its bits, and for String, its length
+                   as a u32 and its bytes in UTF-8; KeyError; nothing
+                   else in the engine uses it yet
   tests/
     interval.rs    integration tests, one file per behaviour
     bucket.rs      the bucket through the public API
     bucket_file.rs the bucket file through the public API
     interval_index.rs  the range index through the public API
     log.rs         the log through the public API
+    key.rs         the key types through the public API
     put_get.rs     (later)
     data/          small test inputs (later)
   benches/         performance measurements (later)
@@ -844,7 +856,16 @@ e2e/
     portable_bytes.rs  a check of the source text of pli-engine and
                        pli-local: no to_ne_bytes or from_ne_bytes, no
                        usize written or read as it is, every number read
-                       is a u32 or a u64 in little-endian byte order
+                       is a u32, a u64 or an i64 in little-endian byte
+                       order; a floating-point number goes through
+                       to_bits and from_bits, as a u64
+    key_types.rs       the four key types, through the public interface
+                       of pli-engine only: 5000 keys of each type from a
+                       fixed seed are written one after the other into
+                       one list of bytes and read back in order, and a
+                       sort of the keys by Ord is checked against a sort
+                       of the plain values, with f64::total_cmp for the
+                       floating-point numbers and the bytes for the text
     data/              the kept stores: small store folders, about one
                        kilobyte each, written once, committed, and never
                        written again; git treats them as binary
