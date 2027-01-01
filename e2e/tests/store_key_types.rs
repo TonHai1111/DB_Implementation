@@ -49,7 +49,8 @@ fn options() -> Options {
     }
 }
 
-/// The name and the bytes of every file in the folder, sorted by name.
+/// The name and the bytes of every file in the folder, sorted by name. It
+/// is called only while no store is open on the folder.
 fn contents(folder: &Path) -> BTreeMap<String, Vec<u8>> {
     fs::read_dir(folder)
         .expect("the folder is read")
@@ -61,10 +62,14 @@ fn contents(folder: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// How many bucket files the folder holds. It reads the names only: this is
+/// asked while the store is open, and on Windows the file `lock` cannot be
+/// read while the store holds the lock on it.
 fn bucket_files(folder: &Path) -> usize {
-    contents(folder)
-        .keys()
-        .filter(|name| name.starts_with("bucket-"))
+    fs::read_dir(folder)
+        .expect("the folder is read")
+        .map(|entry| entry.expect("an entry of the folder").file_name())
+        .filter(|name| name.to_string_lossy().starts_with("bucket-"))
         .count()
 }
 
