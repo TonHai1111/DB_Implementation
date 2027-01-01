@@ -14,7 +14,7 @@ fn a_bucket_is_written_to_a_file_and_read_back_and_damage_is_refused() {
     bucket.delete(10, 4).expect("room");
 
     write_bucket_file(&path, &bucket).expect("the file is written");
-    let read = read_bucket_file(&path).expect("the file is read");
+    let read: Bucket = read_bucket_file(&path).expect("the file is read");
     assert_eq!(read.entries(), bucket.entries());
     assert_eq!(read.interval(), bucket.interval());
     let newest = read.get(&30).expect("an entry");
@@ -27,13 +27,13 @@ fn a_bucket_is_written_to_a_file_and_read_back_and_damage_is_refused() {
 
     let whole = fs::read(&path).expect("the file is there");
 
-    let missing = read_bucket_file(folder.path().join("missing"));
+    let missing = read_bucket_file::<u64>(folder.path().join("missing"));
     assert!(matches!(missing, Err(BucketFileError::Io(_))));
 
     let cut = folder.path().join("cut");
     fs::write(&cut, &whole[..whole.len() - 3]).expect("written");
     assert!(matches!(
-        read_bucket_file(&cut),
+        read_bucket_file::<u64>(&cut),
         Err(BucketFileError::Truncated)
     ));
 
@@ -43,7 +43,7 @@ fn a_bucket_is_written_to_a_file_and_read_back_and_damage_is_refused() {
     let damaged = folder.path().join("damaged");
     fs::write(&damaged, &bytes).expect("written");
     assert!(matches!(
-        read_bucket_file(&damaged),
+        read_bucket_file::<u64>(&damaged),
         Err(BucketFileError::ChecksumMismatch)
     ));
 
@@ -52,16 +52,16 @@ fn a_bucket_is_written_to_a_file_and_read_back_and_damage_is_refused() {
     let other = folder.path().join("other");
     fs::write(&other, &bytes).expect("written");
     assert!(matches!(
-        read_bucket_file(&other),
+        read_bucket_file::<u64>(&other),
         Err(BucketFileError::BadMarker)
     ));
 
     let mut bytes = whole;
-    bytes[8] = 3;
+    bytes[8] = 4;
     let newer = folder.path().join("newer");
     fs::write(&newer, &bytes).expect("written");
     assert!(matches!(
-        read_bucket_file(&newer),
-        Err(BucketFileError::UnknownVersion(3))
+        read_bucket_file::<u64>(&newer),
+        Err(BucketFileError::UnknownVersion(4))
     ));
 }

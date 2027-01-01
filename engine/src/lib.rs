@@ -9,7 +9,8 @@ mod log;
 
 pub use bucket::{Bucket, BucketFull, Entry};
 pub use bucket_file::{
-    crc32, read_bucket_file, write_bucket_file, BucketFileError, BUCKET_FILE_TEMPORARY_SUFFIX,
+    crc32, read_bucket_file, read_bucket_file_key_type, write_bucket_file, BucketFileError,
+    BUCKET_FILE_TEMPORARY_SUFFIX,
 };
 pub use interval::Interval;
 pub use interval_index::{BucketId, IntervalIndex};

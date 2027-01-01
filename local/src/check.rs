@@ -461,13 +461,62 @@ mod tests {
     }
 
     #[test]
+    fn a_bucket_file_of_another_key_type_cannot_be_used_and_is_named() {
+        let folder = folder();
+        closed_store(&folder);
+        // A sound bucket file of text keys under the name of the second,
+        // which the list names, and one more the list does not name.
+        let mut bucket = Bucket::new(1);
+        bucket.insert("ten".to_string(), 1, b"value").expect("room");
+        let path = folder.path().join("bucket-000002");
+        fs::remove_file(&path).expect("remove");
+        write_bucket_file(&path, &bucket).expect("write the bucket file");
+        write_bucket_file(folder.path().join("bucket-000009"), &bucket)
+            .expect("write the bucket file");
+        let reason = "the bucket file holds keys of the type text, \
+                      and keys of the type u64 were expected";
+        assert_eq!(
+            problems(&folder),
+            [
+                Problem::Unusable {
+                    file: name("bucket-000002"),
+                    reason: name(reason),
+                },
+                Problem::Unusable {
+                    file: name("bucket-000009"),
+                    reason: name(reason),
+                },
+            ]
+        );
+        assert_eq!(
+            problems(&folder)[0].to_string(),
+            format!("bucket-000002: {reason}")
+        );
+    }
+
+    #[test]
+    fn a_bucket_file_of_an_unknown_key_type_cannot_be_used_and_is_named() {
+        let folder = folder();
+        closed_store(&folder);
+        // The byte after the format version is the key type.
+        change(&folder, "bucket-000001", |bytes| bytes[12] = 9);
+        assert_eq!(
+            problems(&folder),
+            [Problem::Unusable {
+                file: name("bucket-000001"),
+                reason: name("the bucket file has the unknown key type 9"),
+            }]
+        );
+    }
+
+    #[test]
     fn a_key_outside_the_range_of_the_list_is_reported_once_for_a_file() {
         let folder = folder();
         closed_store(&folder);
         // A sound bucket file with other keys under the name of the first.
         let path = folder.path().join("bucket-000001");
         fs::remove_file(&path).expect("remove");
-        let mut bucket = Bucket::new(3);
+        let mut bucket = Bucket::<u64>::new(3);
         bucket.insert(15, 1, b"inside").expect("insert");
         bucket.insert(21, 2, b"above").expect("insert");
         bucket.insert(9, 3, b"below").expect("insert");
@@ -599,7 +648,7 @@ mod tests {
         // No save point yet: every entry of a bucket file is in the log.
         assert_eq!(problems(&folder), []);
         // One more bucket file, with an entry the log does not hold.
-        let mut bucket = Bucket::new(2);
+        let mut bucket = Bucket::<u64>::new(2);
         bucket.insert(77, 99, b"lost").expect("insert");
         write_bucket_file(folder.path().join("bucket-000009"), &bucket)
             .expect("write the bucket file");

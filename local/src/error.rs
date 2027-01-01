@@ -37,6 +37,15 @@ pub enum Error {
     /// The list of the store's state names a bucket file that is not in the
     /// folder. This is the name of that file.
     MissingBucketFile(String),
+    /// A bucket file the list of the store's state names cannot be used by
+    /// this store: it holds keys of another key type than `u64`, or names a
+    /// key type this code does not know.
+    UnusableBucketFile {
+        /// The name of the file.
+        name: String,
+        /// Why the file cannot be used.
+        error: BucketFileError,
+    },
     /// An earlier put or delete could not force the log to disk, with
     /// `Options::sync_writes`, so the log on disk may have a hole and the
     /// store takes no more writes. Nothing was written and the store is
@@ -72,6 +81,9 @@ impl fmt::Display for Error {
                 f,
                 "the list of the store's state names the bucket file {name}, which is missing"
             ),
+            Error::UnusableBucketFile { name, error } => {
+                write!(f, "the bucket file {name} cannot be used: {error}")
+            }
             Error::LogNotForced => write!(
                 f,
                 "an earlier write could not force the log to disk: \
@@ -96,6 +108,7 @@ impl std::error::Error for Error {
             Error::BucketFile(error) => Some(error),
             Error::StoreList(error) => Some(error),
             Error::Log(error) => Some(error),
+            Error::UnusableBucketFile { error, .. } => Some(error),
             Error::InUse
             | Error::NoStore
             | Error::MissingList
@@ -236,6 +249,20 @@ mod tests {
         let error = Error::MissingBucketFile("bucket-000007".to_string());
         assert!(error.to_string().contains("bucket-000007"));
         assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn the_unusable_bucket_file_error_names_the_file_and_keeps_its_cause() {
+        let error = Error::UnusableBucketFile {
+            name: "bucket-000007".to_string(),
+            error: BucketFileError::UnknownKeyType(9),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the bucket file bucket-000007 cannot be used: \
+             the bucket file has the unknown key type 9"
+        );
+        assert!(error.source().is_some());
     }
 
     #[test]

@@ -112,8 +112,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use pli_engine::{
-    read_bucket_file, read_log, write_bucket_file, Bucket, BucketId, Interval, IntervalIndex,
-    LogError, LogRecord, LogWriter, BUCKET_FILE_TEMPORARY_SUFFIX,
+    read_bucket_file, read_bucket_file_key_type, read_log, write_bucket_file, Bucket,
+    BucketFileError, BucketId, Interval, IntervalIndex, KeyType, LogError, LogRecord, LogWriter,
+    BUCKET_FILE_TEMPORARY_SUFFIX,
 };
 
 use crate::store_list::{self, read_store_list, write_store_list, StoreList};
@@ -521,8 +522,9 @@ impl Store {
     ///
     /// 1. The list of the store's state, which the last save point wrote,
     ///    is loaded: its bucket files go into the index with the key ranges
-    ///    in the list, and the open buckets own the ranges in the list. No
-    ///    bucket file is read for this. A list written before the store had
+    ///    in the list, and the open buckets own the ranges in the list. Of
+    ///    a bucket file only the start is read for this, for its key type:
+    ///    the store holds `u64` keys. A list written before the store had
     ///    several open buckets gives one open bucket that owns every key. A
     ///    folder with a log and no list is a store that stopped before its
     ///    first save point: it starts as a new store does.
@@ -571,8 +573,10 @@ impl Store {
     /// the format before the log that was not closed
     /// ([`Error::MissingList`]); the list is damaged, cut short or of an
     /// unknown version ([`Error::StoreList`]); the list names a bucket file
-    /// that is missing ([`Error::MissingBucketFile`]); the log has a wrong
-    /// marker or an unknown version ([`Error::Log`]). Files are removed only
+    /// that is missing ([`Error::MissingBucketFile`]), or one with a key
+    /// type other than `u64`, of which only the start is read
+    /// ([`Error::UnusableBucketFile`]); the log has a wrong marker or an
+    /// unknown version ([`Error::Log`]). Files are removed only
     /// after the list and the log have been read without an error. The file
     /// `lock` may have been created; the lock on it is released again.
     pub fn open(folder: impl AsRef<Path>) -> Result<Store, Error> {
@@ -638,6 +642,21 @@ impl Store {
             let name = bucket_file_name(id);
             if !folder.join(&name).is_file() {
                 return Err(Error::MissingBucketFile(name));
+            }
+            // The store holds `u64` keys. Only the start of the file is
+            // read for this: the rest is read when a key is looked for in
+            // it, and any other damage is found then.
+            let unusable = match read_bucket_file_key_type(folder.join(&name)) {
+                Ok(KeyType::U64) => None,
+                Ok(file) => Some(BucketFileError::WrongKeyType {
+                    file,
+                    expected: KeyType::U64,
+                }),
+                Err(error @ BucketFileError::UnknownKeyType(_)) => Some(error),
+                Err(_) => None,
+            };
+            if let Some(error) = unusable {
+                return Err(Error::UnusableBucketFile { name, error });
             }
             index.insert(interval, id);
         }
@@ -1928,6 +1947,76 @@ mod tests {
         ));
     }
 
+    /// A sound bucket file of text keys, written in place of the file
+    /// `name` of the folder.
+    fn write_a_bucket_file_of_text_keys(folder: &tempfile::TempDir, name: &str) {
+        let path = folder.path().join(name);
+        fs::remove_file(&path).expect("remove the bucket file");
+        let mut bucket = Bucket::new(1);
+        bucket.insert("ten".to_string(), 1, b"v10").expect("room");
+        write_bucket_file(&path, &bucket).expect("write the bucket file");
+    }
+
+    #[test]
+    fn open_refuses_a_bucket_file_of_another_key_type_and_names_it() {
+        let folder = folder();
+        closed_store(&folder);
+        write_a_bucket_file_of_text_keys(&folder, "bucket-000002");
+        let error = refused(&folder);
+        assert!(matches!(
+            &error,
+            Error::UnusableBucketFile {
+                name,
+                error: pli_engine::BucketFileError::WrongKeyType {
+                    file: pli_engine::KeyType::Text,
+                    expected: pli_engine::KeyType::U64,
+                },
+            } if name == "bucket-000002"
+        ));
+        assert_eq!(
+            error.to_string(),
+            "the bucket file bucket-000002 cannot be used: the bucket file holds keys of \
+             the type text, and keys of the type u64 were expected"
+        );
+        assert!(matches!(
+            Store::open_existing(folder.path()),
+            Err(Error::UnusableBucketFile { .. })
+        ));
+    }
+
+    #[test]
+    fn open_refuses_a_bucket_file_of_an_unknown_key_type_and_names_it() {
+        let folder = folder();
+        closed_store(&folder);
+        // The byte after the format version is the key type.
+        let path = folder.path().join("bucket-000001");
+        let mut bytes = fs::read(&path).expect("read the bucket file");
+        assert_eq!(bytes[8..13], [3, 0, 0, 0, 1]);
+        bytes[12] = 9;
+        fs::write(&path, bytes).expect("overwrite");
+        let error = refused(&folder);
+        assert!(matches!(
+            &error,
+            Error::UnusableBucketFile {
+                name,
+                error: pli_engine::BucketFileError::UnknownKeyType(9),
+            } if name == "bucket-000001"
+        ));
+        assert!(error.to_string().contains("bucket-000001"));
+    }
+
+    #[test]
+    fn the_store_writes_bucket_files_of_version_3_with_u64_keys() {
+        let folder = folder();
+        closed_store(&folder);
+        for name in ["bucket-000001", "bucket-000002"] {
+            let bytes = fs::read(folder.path().join(name)).expect("read the bucket file");
+            assert_eq!(&bytes[..8], b"PLIBUCKT");
+            assert_eq!(bytes[8..12], [3, 0, 0, 0]);
+            assert_eq!(bytes[12], 1);
+        }
+    }
+
     #[test]
     fn open_refuses_a_list_that_names_a_missing_bucket_file() {
         let folder = folder();
@@ -2953,7 +3042,7 @@ mod tests {
 
     /// Which values of `key` a bucket file holds, in arrival order.
     fn values_in_file(folder: &tempfile::TempDir, name: &str, key: u64) -> Vec<Vec<u8>> {
-        read_bucket_file(folder.path().join(name))
+        read_bucket_file::<u64>(folder.path().join(name))
             .expect("read the bucket file")
             .entries()
             .iter()
@@ -3700,7 +3789,7 @@ mod tests {
 
     /// Whether every entry of a bucket file is a delete, in arrival order.
     fn deletes_of(folder: &tempfile::TempDir, name: &str) -> Vec<bool> {
-        read_bucket_file(folder.path().join(name))
+        read_bucket_file::<u64>(folder.path().join(name))
             .expect("read the bucket file")
             .entries()
             .iter()

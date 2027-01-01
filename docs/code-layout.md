@@ -32,7 +32,7 @@ dropped without a close, run under both settings of the option to force
 writes to disk, and a test of the lock on the store's folder, and a session of the
 command-line program, and a test that kills a program that writes to a
 store, at many moments, and checks the store each time, and a test that
-reads the two kept stores under `e2e/tests/data/`, and a check that no code
+reads the three kept stores under `e2e/tests/data/`, and a check that no code
 of a file format uses the byte order or the number sizes of the machine,
 and a test of one thread writing to a store while four threads read it,
 and a test of eight threads writing to one store,
@@ -200,12 +200,21 @@ engine/
                    Entry<u64>; insert and delete take a key, get takes
                    a reference to one, Entry::key returns a reference,
                    and interval returns an Interval<K>
-    bucket_file.rs write a Bucket of u64 keys to a file and read it
-                   back; the file
-                   format, version 2, in which every entry says whether
-                   it is a put or a delete, is described at the top of
-                   the file, and version 1, with puts only, is still
-                   read; crc32, the checksum of the files, is public;
+    bucket_file.rs write a Bucket<K> of any key type to a file and read
+                   it back: read_bucket_file is told the key type it
+                   expects as a type parameter; the file format, version
+                   3, in which one byte after the format version names
+                   the key type and a key is the bytes Key::write_to
+                   writes, is described at the top of the file, and
+                   version 2, with no key type, and version 1, with puts
+                   only, are still read, as files of u64 keys;
+                   BucketFileError has WrongKeyType for a file read as
+                   another key type than its own, UnknownKeyType for a
+                   key type the code does not know, and BadKey for a key
+                   whose bytes cannot be read, and the checksum is
+                   checked before any key is read;
+                   read_bucket_file_key_type reads only the start of a
+                   file and returns its key type; crc32, the checksum of the files, is public;
                    it takes 8 bytes of its input in one step, with 8
                    tables that the compiler works out from the polynomial
                    in a const, and its unit tests compare it with the
@@ -242,9 +251,10 @@ engine/
                    for u64 and i64, 8 bytes little-endian, for FloatKey,
                    an f64 that is not "not a number" and whose -0.0 is
                    0.0, written as its bits, and for String, its length
-                   as a u32 and its bytes in UTF-8; KeyError; only
-                   interval.rs, bucket.rs and interval_index.rs use it
-                   yet, and the files still work with u64 keys
+                   as a u32 and its bytes in UTF-8; KeyError;
+                   interval.rs, bucket.rs, interval_index.rs and
+                   bucket_file.rs use it, and the log still works with
+                   u64 keys
   tests/
     interval.rs    integration tests, one file per behaviour
     bucket.rs      the bucket through the public API
@@ -298,7 +308,10 @@ local/
                    starts the log again, empty; close is a save point, and
                    the store makes one when the log has grown past a
                    limit; a dropped store makes none; open loads the list,
-                   reads the log, removes the bucket files that the list
+                   reads the log, fails with Error::UnusableBucketFile,
+                   which names the file, when a bucket file the list
+                   names has a key type other than u64, for which it
+                   reads only the start of each file, removes the bucket files that the list
                    does not name and the leftover temporary files, the
                    names `store-list.tmp` and `bucket-000001.tmp`, and no
                    other file, and applies the records of the log that
@@ -341,7 +354,9 @@ local/
                    that is missing, a bucket file with a key outside the
                    range the list gives for it, a log with a damaged end,
                    bucket files with no list whose entries the log does
-                   not hold, a file that is unusable for another reason;
+                   not hold, a file that is unusable for another reason,
+                   a bucket file with a key type other than u64 among
+                   them;
                    it changes
                    nothing in the folder, takes the lock when the file
                    `lock` is there, and fails with Error::InUse on an
@@ -716,7 +731,12 @@ e2e/
                        FloatKey keys, 2000 entries each from a fixed
                        seed: the interval is checked against the lowest
                        and the highest key and every key is looked up
-    bucket_file.rs     the bucket file: write, read back, refuse a damaged file
+    bucket_file.rs     the bucket file: write, read back, refuse a damaged
+                       file, with u64 keys by hand and, for each of the
+                       four key types, with 200 puts and deletes from a
+                       fixed seed, every entry compared; a file of text
+                       keys read as u64 gives the error that names both
+                       key types
     interval_index.rs  the range index: a few hundred bucket ranges, and
                        100,000 of them from a fixed seed, searches checked
                        against a direct comparison of every range; and
@@ -896,7 +916,12 @@ e2e/
     data/              the kept stores: small store folders, about one
                        kilobyte each, written once, committed, and never
                        written again; git treats them as binary
-      store-bucket-2-list-2-log-1/   the formats of today: bucket files of
+      store-bucket-3-list-2-log-1/   the formats of today: bucket files of
+                       version 3, which name the key type u64, with puts
+                       and deletes, the list, the file `lock`, and a log
+                       with writes that are in no bucket file, as after a
+                       crash
+      store-bucket-2-list-2-log-1/   the formats of issue 47: bucket files of
                        version 2 with puts and deletes, the list, the
                        file `lock`, and a log with writes that are in no
                        bucket file, as after a crash
