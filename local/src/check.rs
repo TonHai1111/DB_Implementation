@@ -174,9 +174,9 @@ pub fn check(folder: impl AsRef<Path>) -> Result<Vec<Problem>, Error> {
                 let outside = bucket
                     .entries()
                     .iter()
-                    .find(|entry| !range.contains(&entry.key()));
+                    .find(|entry| !range.contains(entry.key()));
                 if let Some(entry) = outside {
-                    let key = entry.key();
+                    let key = *entry.key();
                     problems.push(Problem::KeyOutsideRange { file, key, range });
                 }
             }
@@ -208,7 +208,7 @@ pub fn check(folder: impl AsRef<Path>) -> Result<Vec<Problem>, Error> {
                 bucket
                     .entries()
                     .iter()
-                    .map(|entry| (entry.key(), entry.sequence())),
+                    .map(|entry| (*entry.key(), entry.sequence())),
             ),
             Err(error) => problems.push(bucket_file_problem(file, error)),
         }

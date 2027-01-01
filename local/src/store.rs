@@ -1405,7 +1405,7 @@ fn every_key() -> Interval {
 /// When the median is the lowest key, the upper half starts at the next key
 /// above it instead, so that the lower half is not left without a key.
 fn split(range: Interval, bucket: &Bucket) -> Option<(Interval, Interval)> {
-    let mut keys: Vec<u64> = bucket.entries().iter().map(|entry| entry.key()).collect();
+    let mut keys: Vec<u64> = bucket.entries().iter().map(|entry| *entry.key()).collect();
     keys.sort_unstable();
     let lowest = *keys.first()?;
     let median = keys[keys.len() / 2];
@@ -1564,13 +1564,13 @@ fn folder_above(path: &Path) -> &Path {
 /// key only when its sequence number is higher.
 fn collect_newest(newest: &mut Newest, bucket: &Bucket, range: &Interval) {
     for entry in bucket.entries() {
-        if !range.contains(&entry.key()) {
+        if !range.contains(entry.key()) {
             continue;
         }
-        let held = newest.get(&entry.key());
+        let held = newest.get(entry.key());
         if held.is_none_or(|&(_, sequence)| entry.sequence() > sequence) {
             let value = entry.value().map(<[u8]>::to_vec);
-            newest.insert(entry.key(), (value, entry.sequence()));
+            newest.insert(*entry.key(), (value, entry.sequence()));
         }
     }
 }
@@ -1634,7 +1634,7 @@ mod tests {
             .expect("read the bucket file")
             .entries()
             .iter()
-            .map(|entry| (entry.key(), entry.sequence()))
+            .map(|entry| (*entry.key(), entry.sequence()))
             .collect()
     }
 
@@ -2957,7 +2957,7 @@ mod tests {
             .expect("read the bucket file")
             .entries()
             .iter()
-            .filter(|entry| entry.key() == key)
+            .filter(|entry| *entry.key() == key)
             .map(|entry| entry.value().expect("a put").to_vec())
             .collect()
     }
@@ -2984,7 +2984,7 @@ mod tests {
         store.put(1, b"new").expect("put");
         assert_eq!(files(&folder), ["bucket-000001"]);
         assert_eq!(values_in_file(&folder, "bucket-000001", 1), [b"old"]);
-        let newest = store.state().open[0].bucket.get(1).cloned();
+        let newest = store.state().open[0].bucket.get(&1).cloned();
         let newest = newest.expect("an entry");
         assert_eq!((newest.value(), newest.sequence()), (Some(&b"new"[..]), 3));
         assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
@@ -3405,7 +3405,7 @@ mod tests {
         let keys_of = |at: usize| -> Vec<u64> {
             let state = store.state();
             let entries = state.open[at].bucket.entries();
-            entries.iter().map(|entry| entry.key()).collect()
+            entries.iter().map(|entry| *entry.key()).collect()
         };
         assert_eq!(keys_of(0), [29, 0, 5]);
         assert_eq!(keys_of(1), [30, u64::MAX]);
@@ -3492,9 +3492,7 @@ mod tests {
             assert!(store.state().open.len() <= 8);
             for open in &store.state().open {
                 let entries = open.bucket.entries();
-                assert!(entries
-                    .iter()
-                    .all(|entry| open.range.contains(&entry.key())));
+                assert!(entries.iter().all(|entry| open.range.contains(entry.key())));
             }
         }
         assert_eq!(store.state().open.len(), 8);
@@ -3726,11 +3724,11 @@ mod tests {
         assert_eq!(store.state().last_sequence, 6);
         let lower = store.state().open[0].bucket.entries().to_vec();
         assert_eq!(lower.len(), 1);
-        assert_eq!((lower[0].key(), lower[0].sequence()), (10, 6));
+        assert_eq!((*lower[0].key(), lower[0].sequence()), (10, 6));
         assert!(lower[0].is_delete());
         let upper = store.state().open[1].bucket.entries().to_vec();
         assert_eq!(upper.len(), 1);
-        assert_eq!((upper[0].key(), upper[0].sequence()), (40, 5));
+        assert_eq!((*upper[0].key(), upper[0].sequence()), (40, 5));
         assert!(upper[0].is_delete());
 
         // A put after the deletes goes on with the sequence numbers.

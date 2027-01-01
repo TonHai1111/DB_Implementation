@@ -35,7 +35,7 @@ fn a_bucket_is_written_read_back_and_refused_once_damaged() {
     }
     assert_eq!(read.interval(), bucket.interval());
     for key in 0..50 {
-        assert_eq!(read.get(key), bucket.get(key));
+        assert_eq!(read.get(&key), bucket.get(&key));
     }
 
     // Damage on disk: one byte in the middle of the file is changed.

@@ -5,7 +5,8 @@ them, whether a person or an agent writes it.
 
 Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with six
 modules, `interval`, `bucket`, `bucket_file`, `interval_index`, `log` and
-`key`, the key types of milestone 4, which only `interval` uses yet, the `local`
+`key`, the key types of milestone 4, which only `interval` and `bucket` use
+yet, the `local`
 crate with a `Store` that has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 counts the bucket files it reads, keeps its data across a clean close, writes
@@ -192,9 +193,15 @@ engine/
                    Key, closed at both ends; Interval alone is
                    Interval<u64>; low and high return a reference to
                    the key, and contains takes one
-    bucket.rs      Bucket: entries in arrival order, up to a capacity; an
-                   entry is a put with a value or a delete with no value
-    bucket_file.rs write a Bucket to a file and read it back; the file
+    bucket.rs      Bucket<K>: entries in arrival order, up to a capacity,
+                   with keys of any type K that is a Key; an Entry<K>
+                   is a put with a value or a delete with no value;
+                   Bucket alone is Bucket<u64> and Entry alone is
+                   Entry<u64>; insert and delete take a key, get takes
+                   a reference to one, Entry::key returns a reference,
+                   and interval returns an Interval<K>
+    bucket_file.rs write a Bucket of u64 keys to a file and read it
+                   back; the file
                    format, version 2, in which every entry says whether
                    it is a put or a delete, is described at the top of
                    the file, and version 1, with puts only, is still
@@ -232,7 +239,7 @@ engine/
                    an f64 that is not "not a number" and whose -0.0 is
                    0.0, written as its bits, and for String, its length
                    as a u32 and its bytes in UTF-8; KeyError; only
-                   interval.rs uses it yet, and the buckets, the index
+                   interval.rs and bucket.rs use it yet, and the index
                    and the files still work with u64 keys
   tests/
     interval.rs    integration tests, one file per behaviour
@@ -700,7 +707,11 @@ e2e/
   Cargo.toml
   tests/
     smoke.rs           end-to-end tests, one file per behaviour
-    bucket.rs          the bucket as a store will use it: fill, range, lookup
+    bucket.rs          the bucket as a store will use it: fill, range, lookup;
+                       with u64 keys by hand, and with String keys and
+                       FloatKey keys, 2000 entries each from a fixed
+                       seed: the interval is checked against the lowest
+                       and the highest key and every key is looked up
     bucket_file.rs     the bucket file: write, read back, refuse a damaged file
     interval_index.rs  the range index: a few hundred bucket ranges, and
                        100,000 of them from a fixed seed, searches checked
