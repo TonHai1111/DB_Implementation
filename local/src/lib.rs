@@ -9,6 +9,6 @@ mod store_list;
 pub use check::{check, Problem};
 pub use error::Error;
 pub use options::Options;
-pub use pli_engine::Interval;
+pub use pli_engine::{FloatKey, Interval, Key, KeyType};
 pub use store::{Counts, Stats, Store};
 pub use store_list::StoreListError;

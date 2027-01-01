@@ -92,13 +92,13 @@ fn assert_holds(folder: &Path, expected: &[(u64, &[u8])], absent: &[u64], log_re
     assert_eq!(store.counts().log_records_applied, log_records);
     for &(key, value) in expected {
         assert_eq!(
-            store.get(key).expect("get"),
+            store.get(&key).expect("get"),
             Some(value.to_vec()),
             "key {key}"
         );
     }
     for &key in absent {
-        assert_eq!(store.get(key).expect("get"), None, "key {key}");
+        assert_eq!(store.get(&key).expect("get"), None, "key {key}");
     }
     let everything = Interval::new(0, u64::MAX).expect("low <= high");
     let all: Vec<(u64, Vec<u8>)> = expected
@@ -251,7 +251,7 @@ fn a_store_with_a_log_of_version_1_is_written_to_and_dropped_and_opened_again() 
     let kept_log = fs::read(&log).expect("the log is read");
     let everything = Interval::new(0, u64::MAX).expect("low <= high");
 
-    let store = Store::open_existing(copy.path()).expect("the kept store opens");
+    let store = Store::<u64>::open_existing(copy.path()).expect("the kept store opens");
     assert_eq!(store.counts().log_records_applied, 5);
     // New writes: a new key, an old key with a new value, a delete of an
     // old key, and a key with a value of no bytes.
@@ -287,13 +287,13 @@ fn a_store_with_a_log_of_version_1_is_written_to_and_dropped_and_opened_again() 
     ];
     for (key, value) in expected {
         assert_eq!(
-            store.get(key).expect("get"),
+            store.get(&key).expect("get"),
             Some(value.to_vec()),
             "key {key}"
         );
     }
     for key in [0, 1, 100, 200, 400, 999, 1000] {
-        assert_eq!(store.get(key).expect("get"), None, "key {key}");
+        assert_eq!(store.get(&key).expect("get"), None, "key {key}");
     }
     let all: Vec<(u64, Vec<u8>)> = expected
         .iter()

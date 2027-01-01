@@ -55,7 +55,7 @@ fn lock_len(folder: &Path) -> u64 {
 fn assert_in_use(folder: &Path) {
     let before = contents(folder);
     for result in [
-        Store::open(folder),
+        Store::<u64>::open(folder),
         Store::open_with(folder, Options::default()),
     ] {
         let error = result.expect_err("the folder is open");
@@ -69,17 +69,17 @@ fn assert_in_use(folder: &Path) {
 #[test]
 fn a_second_open_fails_until_the_first_store_is_closed() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let first = Store::open(folder.path())?;
+    let first = Store::<u64>::open(folder.path())?;
     first.put(1, b"one")?;
     assert_in_use(folder.path());
 
     // The store that holds the lock is not disturbed.
     first.put(2, b"two")?;
-    assert_eq!(first.get(1)?, Some(b"one".to_vec()));
+    assert_eq!(first.get(&1)?, Some(b"one".to_vec()));
     first.close()?;
 
-    let second = Store::open(folder.path())?;
-    assert_eq!(second.get(2)?, Some(b"two".to_vec()));
+    let second = Store::<u64>::open(folder.path())?;
+    assert_eq!(second.get(&2)?, Some(b"two".to_vec()));
     assert_in_use(folder.path());
     second.close()
 }
@@ -87,23 +87,26 @@ fn a_second_open_fails_until_the_first_store_is_closed() -> Result<(), Error> {
 #[test]
 fn a_second_open_fails_until_the_first_store_is_dropped() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let first = Store::open(folder.path())?;
+    let first = Store::<u64>::open(folder.path())?;
     first.put(1, b"one")?;
     assert_in_use(folder.path());
     drop(first);
 
-    let second = Store::open(folder.path())?;
-    assert_eq!(second.get(1)?, Some(b"one".to_vec()));
+    let second = Store::<u64>::open(folder.path())?;
+    assert_eq!(second.get(&1)?, Some(b"one".to_vec()));
     Ok(())
 }
 
 #[test]
 fn a_refused_open_does_not_wait() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let _first = Store::open(folder.path())?;
+    let _first = Store::<u64>::open(folder.path())?;
     let start = Instant::now();
     for _ in 0..100 {
-        assert!(matches!(Store::open(folder.path()), Err(Error::InUse)));
+        assert!(matches!(
+            Store::<u64>::open(folder.path()),
+            Err(Error::InUse)
+        ));
     }
     // A hundred refusals take far less than this when none of them waits.
     assert!(start.elapsed() < Duration::from_secs(10));
@@ -149,14 +152,14 @@ fn the_lock_is_taken_before_anything_in_the_folder_is_read_or_removed() -> Resul
     // changed nothing either, and holds no lock afterwards.
     let before = contents(folder.path());
     for _ in 0..2 {
-        let error = Store::open(folder.path()).expect_err("the list is not a list");
+        let error = Store::<u64>::open(folder.path()).expect_err("the list is not a list");
         assert!(matches!(error, Error::StoreList(_)), "{error:?}");
     }
     assert_eq!(contents(folder.path()), before);
     assert_eq!(lock_len(folder.path()), 0);
 
     fs::remove_file(folder.path().join("store-list")).expect("remove the list");
-    let store = Store::open_with(folder.path(), options)?;
+    let store = Store::<u64>::open_with(folder.path(), options)?;
     assert_eq!(store.counts().log_records_applied, 3);
     store.close()
 }
@@ -166,22 +169,22 @@ fn the_lock_file_holds_no_data_and_is_never_removed() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
     let path = folder.path().join("store");
 
-    let store = Store::open(&path)?;
+    let store = Store::<u64>::open(&path)?;
     assert_eq!(lock_len(&path), 0);
     store.put(1, b"one")?;
     store.close()?;
     assert_eq!(lock_len(&path), 0);
 
-    let store = Store::open(&path)?;
+    let store = Store::<u64>::open(&path)?;
     store.put(2, b"two")?;
     drop(store);
     assert_eq!(lock_len(&path), 0);
 
     // A lock file that is there already, with or without a lock on it in
     // the past, does not stop an open.
-    let store = Store::open(&path)?;
-    assert_eq!(store.get(1)?, Some(b"one".to_vec()));
-    assert_eq!(store.get(2)?, Some(b"two".to_vec()));
+    let store = Store::<u64>::open(&path)?;
+    assert_eq!(store.get(&1)?, Some(b"one".to_vec()));
+    assert_eq!(store.get(&2)?, Some(b"two".to_vec()));
     assert_eq!(lock_len(&path), 0);
     Ok(())
 }
@@ -189,12 +192,12 @@ fn the_lock_file_holds_no_data_and_is_never_removed() -> Result<(), Error> {
 #[test]
 fn two_folders_are_two_locks() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let one = Store::open(folder.path().join("one"))?;
-    let two = Store::open(folder.path().join("two"))?;
+    let one = Store::<u64>::open(folder.path().join("one"))?;
+    let two = Store::<u64>::open(folder.path().join("two"))?;
     one.put(1, b"in one")?;
     two.put(1, b"in two")?;
-    assert_eq!(one.get(1)?, Some(b"in one".to_vec()));
-    assert_eq!(two.get(1)?, Some(b"in two".to_vec()));
+    assert_eq!(one.get(&1)?, Some(b"in one".to_vec()));
+    assert_eq!(two.get(&1)?, Some(b"in two".to_vec()));
     one.close()?;
     assert_in_use(&folder.path().join("two"));
     two.close()
@@ -211,7 +214,7 @@ fn the_other_program() {
     else {
         return;
     };
-    let store = Store::open(folder).expect("open the store in the other program");
+    let store = Store::<u64>::open(folder).expect("open the store in the other program");
     store.put(7, b"from the other program").expect("put");
     fs::write(ready, b"ready").expect("say that the store is open");
     // Longer than the test waits, and not for ever: a test that failed must
@@ -244,7 +247,7 @@ fn another_program_holds_a_store_open() {
     }
 
     // The other program holds the store open: this one is refused.
-    let refused = Store::open(&path).map(drop);
+    let refused = Store::<u64>::open(&path).map(drop);
     let before = contents(&path);
 
     // The other program ends without a close and without a drop, as in a
@@ -260,14 +263,14 @@ fn another_program_holds_a_store_open() {
     // of the program that ended, which can be a moment after its end.
     let start = Instant::now();
     let store = loop {
-        match Store::open(&path) {
+        match Store::<u64>::open(&path) {
             Ok(store) => break store,
             Err(Error::InUse) if start.elapsed() < PATIENCE => sleep(Duration::from_millis(10)),
             Err(error) => panic!("open after the other program ended: {error}"),
         }
     };
     assert_eq!(
-        store.get(7).expect("get"),
+        store.get(&7).expect("get"),
         Some(b"from the other program".to_vec())
     );
     assert_eq!(store.counts().log_records_applied, 1);

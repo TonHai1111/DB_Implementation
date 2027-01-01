@@ -68,15 +68,15 @@ fn ten_thousand_keys_are_flushed_to_bucket_files_and_all_come_back() {
     assert!(files.iter().all(|name| name.starts_with("bucket-")));
 
     for &key in &keys {
-        assert_eq!(store.get(key).expect("get"), Some(value_of(key)));
+        assert_eq!(store.get(&key).expect("get"), Some(value_of(key)));
     }
 
     // Keys that were not put: between the keys, and above all of them.
     for key in (0..KEYS * 3).filter(|key| key % 3 != 0).step_by(7) {
-        assert_eq!(store.get(key).expect("get"), None, "key {key}");
+        assert_eq!(store.get(&key).expect("get"), None, "key {key}");
     }
     for key in [KEYS * 3, KEYS * 3 + 1, 1 << 40, u64::MAX] {
-        assert_eq!(store.get(key).expect("get"), None, "key {key}");
+        assert_eq!(store.get(&key).expect("get"), None, "key {key}");
     }
 
     store.close().expect("close the store");

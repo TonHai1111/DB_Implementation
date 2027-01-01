@@ -73,7 +73,7 @@ impl KvStore for PliStore {
     }
 
     fn get(&mut self, key: u64) -> Result<Option<Vec<u8>>, String> {
-        self.opened()?.get(key).map_err(message)
+        self.opened()?.get(&key).map_err(message)
     }
 
     fn scan(&mut self, low: u64, high: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {

@@ -62,12 +62,22 @@ Windows, so every build on every system must read them.
 | `store-bucket-2-list-2-log-1/` | bucket files of version 2, a list of version 2, a log of version 1 | Written by the store itself as it was at the end of issue 47. Four bucket files with puts and deletes, the list, the file `lock`, and a log with five writes that are in no bucket file, as a store has after a crash. |
 | `store-bucket-1-list-2/` | bucket files of version 1, a list of version 2, no log | The formats of milestone 1. Three bucket files and the list, with no log and no file `lock`. The code no longer writes bucket files of version 1, so the bytes were laid out by hand, following the descriptions of the formats. |
 
-The store holds `u64` keys. A bucket file of version 3 with another key
-type is a file it cannot use: `Store::open` fails with an error that names
-the file, and `pli check` reports the file. A log of version 2 with another
-key type is refused in the same way, and is not changed. So is a list of
-version 3 with another key type: `Store::open` fails with
-`StoreListError::WrongKeyType`, and `pli check` reports `store-list`.
+A store holds keys of one key type, the one it was made with, and writes
+its bucket files, its list and its log with it. A folder whose list and log
+both name another key type than the one it is opened with, or in which the
+one of the two that is there does, holds a store of that key type:
+`Store::open` fails with `Error::WrongKeyType`, which holds both key types,
+and nothing is changed. The kept stores are stores of `u64` keys, and a
+file from before the formats named their key type is one of `u64` keys.
+
+A bucket file of version 3 with another key type than the store is a file
+the store cannot use: `Store::open` fails with an error that names the
+file. A log of version 2 that names another key type than the list does is
+refused as a log, and is not changed, and a list of version 3 that names
+another key type than the log does is refused with
+`StoreListError::WrongKeyType`. `pli check` reads a store of `u64` keys
+only: it reports a bucket file, a list or a log of another key type as a
+file that cannot be used.
 
 A folder is named after the versions of the formats in it.
 

@@ -16,7 +16,7 @@ fn value_of(key: u64, round: u32) -> Vec<u8> {
 
 /// Checks that the folder cannot be opened now, and why.
 fn assert_in_use(folder: &Path) {
-    let error = Store::open(folder).expect_err("the folder is open");
+    let error = Store::<u64>::open(folder).expect_err("the folder is open");
     assert!(matches!(error, Error::InUse), "{error:?}");
     assert_eq!(
         error.to_string(),
@@ -70,18 +70,18 @@ fn a_folder_is_open_in_one_store_at_a_time() {
 
     // Two different folders at once: both open, and each is in use.
     let other_path = folder.path().join("other store");
-    let one = Store::open(&path).expect("open the first folder");
-    let other = Store::open(&other_path).expect("open the second folder");
+    let one = Store::<u64>::open(&path).expect("open the first folder");
+    let other = Store::<u64>::open(&other_path).expect("open the second folder");
     one.put(0, b"in the first folder").expect("put");
     other.put(0, b"in the second folder").expect("put");
     assert_in_use(&path);
     assert_in_use(&other_path);
     assert_eq!(
-        one.get(0).expect("get"),
+        one.get(&0).expect("get"),
         Some(b"in the first folder".to_vec())
     );
     assert_eq!(
-        other.get(0).expect("get"),
+        other.get(&0).expect("get"),
         Some(b"in the second folder".to_vec())
     );
     one.close().expect("close");

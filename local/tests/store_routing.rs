@@ -43,7 +43,7 @@ fn a_limit_of_zero_open_buckets_is_refused() {
         max_open_buckets: 0,
         ..Options::default()
     };
-    let error = match Store::open_with(folder.path(), options) {
+    let error = match Store::<u64>::open_with(folder.path(), options) {
         Ok(_) => panic!("the options must be refused"),
         Err(error) => error,
     };
@@ -79,8 +79,8 @@ fn keys_go_to_the_bucket_that_owns_them_before_and_after_a_reopen() -> Result<()
     }
     assert_eq!(bucket_files_in(folder.path()), 2);
     assert_eq!(store.scan(everything())?.len(), 14);
-    assert_eq!(store.get(29)?, Some(b"third".to_vec()));
-    assert_eq!(store.get(70)?, Some(b"second".to_vec()));
+    assert_eq!(store.get(&29)?, Some(b"third".to_vec()));
+    assert_eq!(store.get(&70)?, Some(b"second".to_vec()));
 
     // Close writes both open buckets, each with three entries.
     store.close()?;
@@ -102,7 +102,7 @@ fn keys_go_to_the_bucket_that_owns_them_before_and_after_a_reopen() -> Result<()
         0u64, 1, 2, 3, 4, 5, 6, 7, 10, 15, 20, 29, 30, 40, 50, 60, 70, 80, 90, 100,
     ];
     assert_eq!(keys, expected);
-    assert_eq!(store.get(30)?, Some(b"fourth".to_vec()));
+    assert_eq!(store.get(&30)?, Some(b"fourth".to_vec()));
     store.close()
 }
 
@@ -155,14 +155,14 @@ fn the_store_counts_the_bucket_files_it_reads_and_the_ones_on_disk() -> Result<(
     // The range of a bucket file is that of the keys it holds, not the
     // range its bucket owned: the first bucket owned every key, and still a
     // lookup outside 10 to 40 does not read its file.
-    assert_eq!(store.get(50)?, Some(b"value".to_vec()));
-    assert_eq!(store.get(5)?, None);
-    assert_eq!(store.get(u64::MAX)?, None);
+    assert_eq!(store.get(&50)?, Some(b"value".to_vec()));
+    assert_eq!(store.get(&5)?, None);
+    assert_eq!(store.get(&u64::MAX)?, None);
     assert_eq!(store.counts().files_read_by_get, 0);
-    assert_eq!(store.get(2)?, Some(b"value".to_vec()));
+    assert_eq!(store.get(&2)?, Some(b"value".to_vec()));
     assert_eq!(store.counts().files_read_by_get, 1);
-    assert_eq!(store.get(20)?, Some(b"value".to_vec()));
-    assert_eq!(store.get(25)?, None);
+    assert_eq!(store.get(&20)?, Some(b"value".to_vec()));
+    assert_eq!(store.get(&25)?, None);
     assert_eq!(store.counts().files_read_by_get, 3);
 
     assert_eq!(store.scan(range(41, 1_000))?.len(), 2);
@@ -176,7 +176,7 @@ fn the_store_counts_the_bucket_files_it_reads_and_the_ones_on_disk() -> Result<(
 
     // The counts of files read start again when the store is opened. The
     // close wrote the bucket with 50 and 60.
-    let store = Store::open(folder.path())?;
+    let store = Store::<u64>::open(folder.path())?;
     let reopened = Counts {
         files_read_by_get: 0,
         files_read_by_scan: 0,
@@ -186,7 +186,7 @@ fn the_store_counts_the_bucket_files_it_reads_and_the_ones_on_disk() -> Result<(
         log_forced_to_disk: 0,
     };
     assert_eq!(store.counts(), reopened);
-    assert_eq!(store.get(60)?, Some(b"value".to_vec()));
+    assert_eq!(store.get(&60)?, Some(b"value".to_vec()));
     assert_eq!(store.counts().files_read_by_get, 1);
     store.close()
 }

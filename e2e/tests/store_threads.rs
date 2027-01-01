@@ -155,7 +155,7 @@ fn read(store: &Store, after: &[Model], done: &AtomicBool, reader: u64) -> u64 {
         }
 
         let key = numbers.below(KEYS) * KEY_STEP;
-        let got = store.get(key).expect("get");
+        let got = store.get(&key).expect("get");
         seen = writes_seen(
             after,
             seen,
@@ -163,7 +163,7 @@ fn read(store: &Store, after: &[Model], done: &AtomicBool, reader: u64) -> u64 {
             &format!("reader {reader}: the key {key} gave {got:?}"),
         );
         // A key that is never put is never there.
-        assert_eq!(store.get(key + 1).expect("get"), None);
+        assert_eq!(store.get(&(key + 1)).expect("get"), None);
     }
     // The scan of every key after the last write saw all of them.
     assert_eq!(seen, after.len() - 1, "reader {reader} misses a write");
@@ -223,7 +223,7 @@ fn one_thread_writes_while_four_read() {
         );
         for key in 0..KEYS * KEY_STEP {
             assert_eq!(
-                store.get(key).expect("get").as_ref(),
+                store.get(&key).expect("get").as_ref(),
                 model.get(&key),
                 "{when}"
             );

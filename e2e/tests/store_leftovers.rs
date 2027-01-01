@@ -41,11 +41,11 @@ fn range(low: u64, high: u64) -> Interval {
 /// never put, a scan of everything and scans of narrow ranges.
 fn check(store: &Store, expected: &BTreeMap<u64, Vec<u8>>) {
     for (&key, value) in expected {
-        assert_eq!(store.get(key).expect("get"), Some(value.clone()), "{key}");
+        assert_eq!(store.get(&key).expect("get"), Some(value.clone()), "{key}");
     }
     // The keys are multiples of 3: the keys between them were never put.
     for key in (0..1_500u64).filter(|key| key % 3 != 0).step_by(11) {
-        assert_eq!(store.get(key).expect("get"), None, "key {key}");
+        assert_eq!(store.get(&key).expect("get"), None, "key {key}");
     }
 
     let all: Vec<(u64, Vec<u8>)> = expected.iter().map(|(&k, v)| (k, v.clone())).collect();

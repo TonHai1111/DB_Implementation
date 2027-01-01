@@ -98,7 +98,7 @@ fn read(store: &Store, after: &[BTreeMap<u64, Vec<u8>>], done: &AtomicBool, read
             &format!("the scan {scanned:?}"),
         );
         key = (key + 5) % KEYS;
-        let got = store.get(key).expect("get");
+        let got = store.get(&key).expect("get");
         seen = writes_seen(
             after,
             seen,
@@ -213,9 +213,9 @@ fn a_store_in_an_arc_is_written_by_one_thread_and_read_by_another() {
     // Every thread has given its `Arc` back, so the store can be closed.
     let store = Arc::try_unwrap(store).expect("the only owner");
     assert_eq!(store.scan(everything()).expect("scan").len(), 100);
-    assert_eq!(store.get(198).expect("get"), None);
+    assert_eq!(store.get(&198).expect("get"), None);
     assert_eq!(
-        store.get(199).expect("get"),
+        store.get(&199).expect("get"),
         Some(199u64.to_le_bytes().to_vec())
     );
     store.close().expect("close");

@@ -108,7 +108,7 @@ fn overwritten_keys_return_their_newest_value_in_memory_and_on_disk() {
         // Every key, also the ones not put yet, which the map does not have.
         for key in 0..KEYS {
             assert_eq!(
-                store.get(key).expect("get"),
+                store.get(&key).expect("get"),
                 expected.get(&key).cloned(),
                 "key {key} after {puts} puts"
             );

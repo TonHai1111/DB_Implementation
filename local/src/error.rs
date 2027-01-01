@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io;
 
-use pli_engine::{BucketFileError, LogError};
+use pli_engine::{BucketFileError, KeyType, LogError};
 
 use crate::StoreListError;
 
@@ -29,21 +29,31 @@ pub enum Error {
     /// nor a log: a store of the format before the log that was not closed,
     /// so it cannot be opened again.
     MissingList,
+    /// The folder holds a store of another key type than the one it was
+    /// opened with: its list and its log, or the one of the two that is
+    /// there, name that key type. A store keeps the key type it was made
+    /// with. Nothing in the folder was changed.
+    WrongKeyType {
+        /// The key type of the store in the folder.
+        store: KeyType,
+        /// The key type the folder was opened with.
+        opened: KeyType,
+    },
     /// The log of the store is not a log this store can use: its marker is
     /// wrong, it has a version this code does not know, or it holds keys of
-    /// another key type than `u64` or names a key type this code does not
-    /// know.
+    /// another key type than the list of the store does, or names a key
+    /// type this code does not know.
     Log(LogError),
     /// The list of the store's state could not be read back, or is not a
-    /// list this store can use: it holds keys of another key type than `u64`
-    /// or names a key type this code does not know.
+    /// list this store can use: it holds keys of another key type than the
+    /// log of the store does, or names a key type this code does not know.
     StoreList(StoreListError),
     /// The list of the store's state names a bucket file that is not in the
     /// folder. This is the name of that file.
     MissingBucketFile(String),
     /// A bucket file the list of the store's state names cannot be used by
-    /// this store: it holds keys of another key type than `u64`, or names a
-    /// key type this code does not know.
+    /// this store: it holds keys of another key type than the store, or
+    /// names a key type this code does not know.
     UnusableBucketFile {
         /// The name of the file.
         name: String,
@@ -78,6 +88,13 @@ impl fmt::Display for Error {
                 f,
                 "the folder holds bucket files but no list of them and no log: \
                  the store was not closed"
+            ),
+            Error::WrongKeyType { store, opened } => write!(
+                f,
+                "the store holds keys of the type {}, and it was opened as a store of keys \
+                 of the type {}",
+                store.name(),
+                opened.name()
             ),
             Error::Log(error) => write!(f, "the log of the store: {error}"),
             Error::StoreList(error) => write!(f, "the list of the store's state: {error}"),
@@ -116,6 +133,7 @@ impl std::error::Error for Error {
             Error::InUse
             | Error::NoStore
             | Error::MissingList
+            | Error::WrongKeyType { .. }
             | Error::LogNotForced
             | Error::MissingBucketFile(_)
             | Error::ZeroBucketCapacity
@@ -193,6 +211,21 @@ mod tests {
     fn the_in_use_error_says_that_the_store_is_in_use() {
         let error = Error::InUse;
         assert!(error.to_string().contains("the store is in use"));
+        assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn the_wrong_key_type_error_is_one_line_that_names_both_key_types() {
+        let error = Error::WrongKeyType {
+            store: KeyType::Text,
+            opened: KeyType::U64,
+        };
+        assert_eq!(
+            error.to_string(),
+            "the store holds keys of the type text, and it was opened as a store of keys \
+             of the type u64"
+        );
+        assert_eq!(error.to_string().lines().count(), 1);
         assert!(error.source().is_none());
     }
 

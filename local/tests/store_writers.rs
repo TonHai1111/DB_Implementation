@@ -149,13 +149,13 @@ fn several_threads_write(sync_writes: bool) {
     assert!(counts.bucket_files > WRITES / 3);
 
     check(&store, "after the threads");
-    let shared = store.get(SHARED_KEY).expect("get");
+    let shared = store.get(&SHARED_KEY).expect("get");
     // A store that is dropped without a close gives the same back, from
     // its log: the order after a recovery is the order of the writes.
     drop(store);
     let store = Store::open_with(folder.path(), options(sync_writes)).expect("open again");
     check(&store, "after a drop and an open");
-    assert_eq!(store.get(SHARED_KEY).expect("get"), shared);
+    assert_eq!(store.get(&SHARED_KEY).expect("get"), shared);
     assert_eq!(store.stats().expect("stats").next_sequence, WRITES + 1);
     store.close().expect("close");
 }

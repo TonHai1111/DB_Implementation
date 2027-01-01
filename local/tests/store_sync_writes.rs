@@ -24,7 +24,7 @@ fn everything() -> Interval {
 fn writes_are_not_forced_to_disk_unless_the_option_is_on() -> Result<(), Error> {
     assert!(!Options::default().sync_writes);
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let store = Store::open(folder.path())?;
+    let store = Store::<u64>::open(folder.path())?;
     store.put(1, b"one")?;
     store.delete(1)?;
     assert_eq!(store.counts().log_forced_to_disk, 0);
@@ -56,8 +56,8 @@ fn the_count_of_forcings_is_0_with_the_option_off_and_the_writes_with_it_on() ->
         assert!(store.counts().bucket_files >= 2);
 
         // Reading forces nothing.
-        assert_eq!(store.get(3)?, Some(3u64.to_le_bytes().to_vec()));
-        assert_eq!(store.get(5)?, None);
+        assert_eq!(store.get(&3)?, Some(3u64.to_le_bytes().to_vec()));
+        assert_eq!(store.get(&5)?, None);
         assert_eq!(store.scan(everything())?.len(), 8);
         assert_eq!(store.counts().log_forced_to_disk, forced);
         store.close()?;
@@ -96,13 +96,13 @@ fn a_dropped_store_has_its_writes_under_both_settings_and_counts_from_0_again() 
 #[test]
 fn the_setting_is_that_of_the_open_and_a_folder_takes_either() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let store = Store::open_with(folder.path(), options(true))?;
+    let store = Store::<u64>::open_with(folder.path(), options(true))?;
     store.put(1, b"one")?;
     store.put(2, b"two")?;
     assert_eq!(store.counts().log_forced_to_disk, 2);
     drop(store);
 
-    let store = Store::open_with(folder.path(), options(false))?;
+    let store = Store::<u64>::open_with(folder.path(), options(false))?;
     store.put(3, b"three")?;
     assert_eq!(store.counts().log_forced_to_disk, 0);
     store.close()?;
@@ -147,19 +147,19 @@ fn an_open_with_the_option_does_not_build_on_the_log_of_the_store_before() -> Re
     for sync_writes in [false, true] {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let empty = {
-            let store = Store::open_with(folder.path(), options(false))?;
+            let store = Store::<u64>::open_with(folder.path(), options(false))?;
             let empty = log_len(folder.path());
             drop(store);
             empty
         };
-        let store = Store::open_with(folder.path(), options(false))?;
+        let store = Store::<u64>::open_with(folder.path(), options(false))?;
         store.put(1, b"one")?;
         store.delete(2)?;
         drop(store);
         let left = log_len(folder.path());
         assert!(left > empty);
 
-        let store = Store::open_with(folder.path(), options(sync_writes))?;
+        let store = Store::<u64>::open_with(folder.path(), options(sync_writes))?;
         assert_eq!(store.counts().log_records_applied, 2);
         assert_eq!(store.counts().log_forced_to_disk, 0);
         let list = folder.path().join("store-list");
@@ -172,7 +172,7 @@ fn an_open_with_the_option_does_not_build_on_the_log_of_the_store_before() -> Re
             assert!(!list.exists());
             assert_eq!(store.counts().bucket_files, 0);
         }
-        assert_eq!(store.get(1)?, Some(b"one".to_vec()));
+        assert_eq!(store.get(&1)?, Some(b"one".to_vec()));
         store.put(3, b"three")?;
         drop(store);
 
@@ -192,11 +192,11 @@ fn a_new_store_in_folders_that_are_missing_opens_under_both_settings() -> Result
     for sync_writes in [false, true] {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let path = folder.path().join("a").join("b");
-        let store = Store::open_with(&path, options(sync_writes))?;
+        let store = Store::<u64>::open_with(&path, options(sync_writes))?;
         store.put(1, b"one")?;
         drop(store);
-        let store = Store::open_with(&path, options(sync_writes))?;
-        assert_eq!(store.get(1)?, Some(b"one".to_vec()));
+        let store = Store::<u64>::open_with(&path, options(sync_writes))?;
+        assert_eq!(store.get(&1)?, Some(b"one".to_vec()));
         store.close()?;
     }
     Ok(())

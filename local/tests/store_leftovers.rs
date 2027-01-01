@@ -41,7 +41,7 @@ fn contents(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 /// files `bucket-000001`, `bucket-000002`, `store-list` and the empty log,
 /// `store-log`.
 fn closed_store(folder: &Path) -> Result<(), Error> {
-    let store = Store::open_with(folder, options())?;
+    let store = Store::<u64>::open_with(folder, options())?;
     store.put(1, b"one")?;
     store.put(2, b"two")?;
     store.put(3, b"three")?;
@@ -120,6 +120,9 @@ fn a_folder_with_leftovers_and_nothing_else_of_a_store_opens_as_a_new_store() ->
     assert_eq!(store.scan(everything())?, []);
     store.put(7, b"seven")?;
     store.close()?;
-    assert_eq!(Store::open(folder.path())?.get(7)?, Some(b"seven".to_vec()));
+    assert_eq!(
+        Store::<u64>::open(folder.path())?.get(&7)?,
+        Some(b"seven".to_vec())
+    );
     Ok(())
 }

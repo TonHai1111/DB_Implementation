@@ -8,7 +8,7 @@ modules, `interval`, `bucket`, `bucket_file`, `interval_index`, `log`,
 `open_buckets`, the open buckets with their owned ranges, which the store
 keeps its open buckets in, and
 `key`, the key types of milestone 4, which the other six use, the `local`
-crate with a `Store` that has several open buckets, each owning a part of the
+crate with a `Store` that takes a key type, has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 counts the bucket files it reads, keeps its data across a clean close, writes
 every bucket file and list under a temporary name first and removes leftover
@@ -42,6 +42,9 @@ written now,
 and a test of the four key types and of intervals of each of them,
 and a test of a store with a bucket file of another key type, which is
 refused,
+and a test of a store of text keys, one of floating-point keys and one of
+signed whole numbers, each refused when it is opened as a store of `u64`
+keys,
 and a test of the open buckets of the engine with text keys and with
 floating-point keys,
 and the
@@ -332,12 +335,23 @@ local/
   Cargo.toml
   src/
     lib.rs         declares the modules and the public API; exports
-                   Interval from pli-engine, so a user of the store needs
-                   only this crate; the store's intervals are of u64
-                   keys, which is what Interval alone means
-    store.rs       Store: open, open_with, open_existing,
-                   open_existing_with, put, delete, get, scan, counts,
-                   stats, close;
+                   Interval, Key, KeyType and FloatKey from pli-engine,
+                   so a user of the store needs only this crate
+    store.rs       Store<K>, a store of keys of any type K that is a
+                   Key; Store alone is Store<u64>: open, open_with,
+                   open_existing, open_existing_with, put, delete, get,
+                   scan, counts, stats, close; put and delete take a
+                   key, get takes a reference to one, and scan takes an
+                   Interval<K> and returns the keys as K; a new store
+                   gets the key type of the Store that made it, and its
+                   log, its store list and its bucket files are written
+                   with that key type; open fails with
+                   Error::WrongKeyType, which holds the key type of the
+                   store and the one it was opened with, and changes
+                   nothing, when the list and the log of the folder
+                   both name another key type than K, or the one of the
+                   two that is there does; when only one of two does,
+                   that file is refused with its own error;
                    several open buckets in memory, each owning a part of
                    the key space, and a key goes to the one that owns it;
                    full buckets as files in the folder, found through the
@@ -365,10 +379,11 @@ local/
                    starts the log again, empty; close is a save point, and
                    the store makes one when the log has grown past a
                    limit; a dropped store makes none; open loads the list,
-                   reads the log, as a log of u64 keys, which it writes
+                   reads the log, as a log of keys of the type K, which
+                   it writes
                    in version 2, fails with Error::UnusableBucketFile,
                    which names the file, when a bucket file the list
-                   names has a key type other than u64, for which it
+                   names has a key type other than K, for which it
                    reads only the start of each file, removes the bucket files that the list
                    does not name and the leftover temporary files, the
                    names `store-list.tmp` and `bucket-000001.tmp`, and no
@@ -414,7 +429,7 @@ local/
                    bucket files with no list whose entries the log does
                    not hold, a file that is unusable for another reason,
                    a bucket file or a list with a key type other than
-                   u64 among them;
+                   u64 among them: check reads a store of u64 keys only;
                    it changes
                    nothing in the folder, takes the lock when the file
                    `lock` is there, and fails with Error::InUse on an
@@ -446,7 +461,8 @@ local/
                    put or a delete forces the log to disk before it
                    returns, with a table of what each setting survives
     error.rs       Error, the error type of every Store function and of
-                   check
+                   check; WrongKeyType for a store that is opened with
+                   another key type than its own
   tests/
     store.rs       integration test of the public API
     store_flush.rs full buckets become files, and the keys are still found
@@ -869,6 +885,16 @@ e2e/
                        with the error that names the file and both key
                        types, check reports the file, and no file of the
                        folder is changed
+    store_key_types.rs the portable store with String keys, with FloatKey
+                       keys and with i64 keys: a small bucket capacity and
+                       four open buckets, thousands of puts, deletes and
+                       puts again from a fixed seed, checked against a
+                       sorted map with get for every key and scans of
+                       ranges from the seed, again after a drop without a
+                       close and a reopen, and again after a close and a
+                       reopen; then the folder is opened as a store of u64
+                       keys, which fails with Error::WrongKeyType, and no
+                       file of the folder has changed
     log.rs             the log of the engine as a store will use it, with
                        u64 keys, with text keys and with floating-point
                        keys: add records in several writes, read them

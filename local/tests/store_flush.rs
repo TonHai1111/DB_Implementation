@@ -40,13 +40,13 @@ fn full_buckets_become_files_and_every_key_is_still_found() -> Result<(), Error>
     assert_eq!(files_in(folder.path()), 2);
 
     for key in (0..=90u64).step_by(10) {
-        assert_eq!(store.get(key)?, Some(format!("value {key}").into_bytes()));
+        assert_eq!(store.get(&key)?, Some(format!("value {key}").into_bytes()));
     }
-    assert_eq!(store.get(55)?, None);
-    assert_eq!(store.get(1000)?, None);
+    assert_eq!(store.get(&55)?, None);
+    assert_eq!(store.get(&1000)?, None);
 
     // A newer value in memory wins over the older one in a file.
     store.put(50, b"newer")?;
-    assert_eq!(store.get(50)?, Some(b"newer".to_vec()));
+    assert_eq!(store.get(&50)?, Some(b"newer".to_vec()));
     store.close()
 }

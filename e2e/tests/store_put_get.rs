@@ -19,9 +19,9 @@ fn keys_put_into_a_store_come_back_and_a_missing_key_gives_none() {
     }
 
     for (key, value) in entries {
-        assert_eq!(store.get(key).expect("get"), Some(value.to_vec()));
+        assert_eq!(store.get(&key).expect("get"), Some(value.to_vec()));
     }
-    assert_eq!(store.get(7).expect("get"), None);
+    assert_eq!(store.get(&7).expect("get"), None);
 
     store.close().expect("close the store");
 }

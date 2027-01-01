@@ -96,7 +96,7 @@ fn check(store: &Store, last: &[Vec<Vec<u8>>], when: &str) -> Vec<(u64, Vec<u8>)
     for thread in 0..THREADS {
         for count in (0..PUTS).step_by(2) {
             assert_eq!(
-                store.get(key(thread, count)).expect("get"),
+                store.get(&key(thread, count)).expect("get"),
                 Some(value(thread, count)),
                 "{when}: the put {count} of the thread {thread}"
             );
@@ -104,7 +104,7 @@ fn check(store: &Store, last: &[Vec<Vec<u8>>], when: &str) -> Vec<(u64, Vec<u8>)
     }
     // Every shared key holds the last value that some thread wrote to it.
     for shared in 0..SHARED_KEYS {
-        let held = store.get(shared).expect("get").expect("a shared key");
+        let held = store.get(&shared).expect("get").expect("a shared key");
         assert!(
             last.iter().any(|last| last[shared as usize] == held),
             "{when}: the shared key {shared} holds {:?}, which is the last value of no thread",

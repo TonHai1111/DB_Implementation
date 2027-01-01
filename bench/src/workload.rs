@@ -249,7 +249,7 @@ fn put_all(store: &Store, keys: impl Iterator<Item = u64>) -> Result<(), Error> 
 fn look_up(store: &Store, keys: impl Iterator<Item = u64>) -> Result<Found, Error> {
     let mut found = Found::default();
     for key in keys {
-        match store.get(key)? {
+        match store.get(&key)? {
             Some(value) if value == value_of(key) => found.found += 1,
             Some(_) => {}
             None => found.not_found += 1,
@@ -402,7 +402,7 @@ mod tests {
         let mut rng = Rng::new(!config.seed);
         for _ in 0..config.lookups {
             let key = keys[rng.below(keys.len() as u64) as usize];
-            store.get(key).expect("get");
+            store.get(&key).expect("get");
         }
         for _ in 0..config.scans {
             let first = rng.below((sorted.len() - config.scan_width + 1) as u64) as usize;
