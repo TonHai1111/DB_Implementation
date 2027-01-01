@@ -71,8 +71,8 @@ impl Expected {
     /// of 36 bytes, 24 bytes for every bucket file, 8 bytes for the number
     /// of open buckets, 16 bytes for the owned range of each, and a
     /// checksum of 4 bytes. The log is empty after the close, which is a
-    /// save point: the 12 bytes of its header, a marker of 8 bytes and a
-    /// version of 4.
+    /// save point: the 13 bytes of its header, a marker of 8 bytes, a
+    /// version of 4 and a key type of 1.
     fn bytes_on_disk(&self, keys: u64) -> u64 {
         self.bytes_on_disk_with_deletes(keys, 0)
     }
@@ -83,7 +83,7 @@ impl Expected {
     fn bytes_on_disk_with_deletes(&self, keys: u64, deletes: u64) -> u64 {
         let bucket_files = self.bucket_files * (21 + 4) + keys * (25 + 8) + deletes * 17;
         let store_list = 36 + self.bucket_files * 24 + 8 + self.open_buckets * 16 + 4;
-        let log = 8 + 4;
+        let log = 8 + 4 + 1;
         bucket_files + store_list + log
     }
 }
@@ -268,11 +268,11 @@ fn a_small_run_of_each_pattern_reports_the_expected_counts() {
         // One thread put the keys: one write to the log for every key.
         assert_eq!(report.log_written_to, KEYS, "{pattern}");
         // Nothing was deleted, and nothing was written after the reopen:
-        // the log is its header of 12 bytes before the last close. The
+        // the log is its header of 13 bytes before the last close. The
         // store was closed before the reopen, which recovered nothing.
         assert_eq!(report.keys_deleted, 0, "{pattern}");
         assert_eq!(report.lookups_not_found, 0, "{pattern}");
-        assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+        assert_eq!(report.log_bytes_before_close, 13, "{pattern}");
         assert_eq!(report.entries_recovered, 0, "{pattern}");
 
         // The bucket files and the open buckets, worked out from the keys
@@ -363,7 +363,7 @@ fn a_small_run_with_sync_writes_forces_the_log_to_disk_once_for_every_key() {
         assert_eq!(report.log_forced_to_disk, 1_000, "{pattern}");
         // Each forcing follows one write to the log.
         assert_eq!(report.log_written_to, KEYS, "{pattern}");
-        assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+        assert_eq!(report.log_bytes_before_close, 13, "{pattern}");
         assert_eq!(report.entries_recovered, 0, "{pattern}");
 
         // The exact counts beside it, worked out as for a run without the
@@ -551,7 +551,7 @@ fn a_small_run_with_deletes_counts_the_lookups_found_and_not_found() {
         // them forced. Nothing was written after the reopen.
         assert_eq!(report.log_written_to, KEYS + DELETES, "{pattern}");
         assert_eq!(report.log_forced_to_disk, 0, "{pattern}");
-        assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+        assert_eq!(report.log_bytes_before_close, 13, "{pattern}");
         assert_eq!(report.entries_recovered, 0, "{pattern}");
 
         // The files read are whole numbers of files, and at least one for
@@ -597,7 +597,7 @@ fn a_small_run_with_four_writers_puts_every_key_once() {
         assert_eq!(report.lookups_found, LOOKUPS, "{pattern}");
         assert_eq!(report.lookups_not_found, 0, "{pattern}");
         assert_eq!(report.scan_entries, SCANS * SCAN_WIDTH, "{pattern}");
-        assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+        assert_eq!(report.log_bytes_before_close, 13, "{pattern}");
         assert_eq!(report.entries_recovered, 0, "{pattern}");
 
         // Every key was put once: the store holds the keys of the run with
@@ -699,10 +699,10 @@ fn a_small_run_with_four_readers_finds_every_key_beside_a_writing_thread() {
         // to the log for every key. The 1,000 puts after the reopen are in
         // the log before the last close: a record is 8 bytes of length and
         // checksum, 17 of kind, key and sequence number, and the value of
-        // 8, behind the header of 12.
+        // 8, behind the header of 13.
         assert_eq!(report.log_written_to, 2 * KEYS, "{pattern}");
         assert_eq!(report.log_forced_to_disk, 0, "{pattern}");
-        let log_bytes = 12 + KEYS * (8 + 17 + 8);
+        let log_bytes = 13 + KEYS * (8 + 17 + 8);
         assert_eq!(report.log_bytes_before_close, log_bytes, "{pattern}");
         assert_eq!(report.entries_recovered, 0, "{pattern}");
 
@@ -717,7 +717,7 @@ fn a_small_run_with_four_readers_finds_every_key_beside_a_writing_thread() {
         assert_eq!(row(&table, "keys put"), count(2 * KEYS));
         assert_eq!(row(&table, "lookups found"), count(LOOKUPS));
         assert_eq!(row(&table, "log written to"), count(2 * KEYS));
-        assert_eq!(row(&table, "log bytes at close"), count(33_012));
+        assert_eq!(row(&table, "log bytes at close"), count(33_013));
         assert_eq!(row(&table, "entries recovered"), count(0));
         assert!(!table.contains("by timing"), "{pattern}");
 
@@ -795,7 +795,7 @@ fn a_small_run_with_writers_deletes_and_sync_writes_together_works() {
         assert_eq!(report.log_forced_to_disk, report.log_written_to);
         assert_eq!(one.log_written_to, KEYS + DELETES, "{pattern}");
         assert_eq!(one.log_forced_to_disk, KEYS + DELETES, "{pattern}");
-        assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+        assert_eq!(report.log_bytes_before_close, 13, "{pattern}");
         assert_eq!(report.entries_recovered, 0, "{pattern}");
 
         // Both runs left the same keys.

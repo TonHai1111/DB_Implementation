@@ -98,11 +98,11 @@ fn the_data_is_there_after_close_and_open_and_a_damaged_list_is_refused() {
 
     // 300 entries in buckets of 16: 18 full buckets, one bucket with the
     // last 12 entries, the list, and the log, which is empty after a close:
-    // the 12 bytes of its header.
+    // the 13 bytes of its header.
     let files = contents(&path);
     assert_eq!(files.len(), 21);
     assert!(files.contains_key(LIST));
-    assert_eq!(files["store-log"].len(), 12);
+    assert_eq!(files["store-log"].len(), 13);
     assert_eq!(
         files.keys().filter(|n| n.starts_with("bucket-")).count(),
         19

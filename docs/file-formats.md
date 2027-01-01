@@ -9,7 +9,7 @@ second time here.
 | ---- | ------------- | -------------- | ------------ |
 | `bucket-000001`, `bucket-000002`, ... | A bucket file: the entries of one full bucket, puts and deletes, in arrival order. The number in the name is the bucket id in decimal digits, at least six of them. It is written once and never changed. | 3 is written: it names the key type of the file, and the store writes `u64`. 2, with no key type, and 1, in which every entry is a put, are still read, as files of `u64` keys. | `engine/src/bucket_file.rs` (`pli_engine::bucket_file`) |
 | `store-list` | The store list, the state of the store at its last save point: every bucket file with its id and key range, the owned range of every open bucket, the next bucket id and the next sequence number. | 2 is written. 1, with no owned ranges, is still read. | `local/src/store_list.rs` (`pli_local::store_list`) |
-| `store-log` | The log: one record for every put and delete since the last save point, added to its end before the write is confirmed. A store that was closed has a log with no record. | 1 is written and read. | `engine/src/log.rs` (`pli_engine::log`) |
+| `store-log` | The log: one record for every put and delete since the last save point, added to its end before the write is confirmed. A store that was closed has a log with no record. | 2 is written: it names the key type of the file, and the store writes `u64`. 1, with no key type, is still read, as a log of `u64` keys. A log of version 1 is added to and not rewritten, because a record of a `u64` key has the same bytes in both versions; it becomes a file of version 2 at the next save point, which starts the log again. | `engine/src/log.rs` (`pli_engine::log`) |
 | `lock` | Nothing. The file is empty: the store holds a lock of the operating system on it while it is open, so that one program at a time uses the folder. | None: it has no bytes. | `local/src/store.rs` (`pli_local::store`) |
 | `bucket-000001.tmp`, `store-list.tmp` | A bucket file or a store list that is being written. It gets its real name when it is complete. One that a crash left is removed when the store is opened, and is never read. | That of the file it becomes. | `engine/src/bucket_file.rs` and `local/src/store_list.rs` |
 
@@ -35,6 +35,11 @@ and nothing else, an `f64` read from bytes as it is included, is accepted.
 1. A change of a format gets a new version number. The bytes of a version
    that was once on `main` never get a second meaning.
 2. Every older version is still read. The store may write only the newest.
+   The one exception is the log, a file that is added to: records are
+   added to a log of version 1 as it is, because a record of a `u64` key
+   has the same bytes in version 1 and in version 2, so the file is not
+   rewritten. The store starts it again, as version 2, at its next save
+   point.
 3. A new kept store folder is added next to the old ones, which stay. No
    kept store is ever written again or removed.
 
@@ -51,13 +56,15 @@ Windows, so every build on every system must read them.
 
 | Folder | Formats | What it is |
 | ------ | ------- | ---------- |
-| `store-bucket-3-list-2-log-1/` | bucket files of version 3, a list of version 2, a log of version 1 | Written by the store itself as it was at the end of issue 110. Four bucket files of the key type `u64` with puts and deletes, the list, the file `lock`, and a log with five writes that are in no bucket file, as a store has after a crash. |
+| `store-bucket-3-list-2-log-2/` | bucket files of version 3, a list of version 2, a log of version 2 | Written by the store itself as it was at the end of issue 111. Four bucket files of the key type `u64` with puts and deletes, the list, the file `lock`, and a log of the key type `u64` with five writes that are in no bucket file, as a store has after a crash. |
+| `store-bucket-3-list-2-log-1/` | bucket files of version 3, a list of version 2, a log of version 1 | Written by the store itself as it was at the end of issue 110. Four bucket files of the key type `u64` with puts and deletes, the list, the file `lock`, and a log with five writes that are in no bucket file, as a store has after a crash. `kept_store.rs` also opens a copy of it, writes to it, drops it without a close and opens it again: the log of version 1 is added to, and the old and the new writes are there. |
 | `store-bucket-2-list-2-log-1/` | bucket files of version 2, a list of version 2, a log of version 1 | Written by the store itself as it was at the end of issue 47. Four bucket files with puts and deletes, the list, the file `lock`, and a log with five writes that are in no bucket file, as a store has after a crash. |
 | `store-bucket-1-list-2/` | bucket files of version 1, a list of version 2, no log | The formats of milestone 1. Three bucket files and the list, with no log and no file `lock`. The code no longer writes bucket files of version 1, so the bytes were laid out by hand, following the descriptions of the formats. |
 
 The store holds `u64` keys. A bucket file of version 3 with another key
 type is a file it cannot use: `Store::open` fails with an error that names
-the file, and `pli check` reports the file.
+the file, and `pli check` reports the file. A log of version 2 with another
+key type is refused in the same way, and is not changed.
 
 A folder is named after the versions of the formats in it.
 

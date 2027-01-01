@@ -15,7 +15,7 @@ const LIST: &str = "store-list";
 const LOG: &str = "store-log";
 
 /// The bytes of a log with no record: its header.
-const EMPTY_LOG_LEN: usize = 12;
+const EMPTY_LOG_LEN: usize = 13;
 
 /// A store with buckets of 4 entries and up to 3 open buckets, which makes
 /// no save point by itself in these tests.

@@ -548,7 +548,7 @@ mod tests {
             assert_eq!(report.lookups_not_found, 0);
             assert_eq!(report.log_written_to, 250, "{pattern}");
             // The reopened store wrote nothing: its log is only a header.
-            assert_eq!(report.log_bytes_before_close, 12, "{pattern}");
+            assert_eq!(report.log_bytes_before_close, 13, "{pattern}");
             assert_eq!(report.entries_recovered, 0, "{pattern}");
             assert_eq!(report.deletes_per_second, 0.0);
         }
@@ -734,9 +734,9 @@ mod tests {
                 // their files: a lookup reads the files it read without them.
                 assert_eq!(report.files_read_per_lookup, plain.files_read_per_lookup);
                 // One thread put the 250 new keys: one write to the log for
-                // each, and a record of 33 bytes behind the header of 12.
+                // each, and a record of 33 bytes behind the header of 13.
                 assert_eq!(report.log_written_to, 500, "{pattern}");
-                assert_eq!(report.log_bytes_before_close, 12 + 250 * 33);
+                assert_eq!(report.log_bytes_before_close, 13 + 250 * 33);
                 assert_eq!(report.entries_recovered, 0);
 
                 // The store holds the keys and the same keys moved up.
