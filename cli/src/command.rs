@@ -32,7 +32,7 @@ pub(crate) fn execute(command: &Command) -> Result<Outcome, String> {
         }
         Command::Get { folder, key, hex } => {
             let store = Store::open_existing(folder).map_err(|error| failed(folder, error))?;
-            let value = store.get(*key);
+            let value = store.get(key);
             match finish(folder, store, value)? {
                 Some(value) => Ok((format!("{}\n", text(*key, &value, *hex)?), 0)),
                 None => Ok((String::new(), 1)),
@@ -306,7 +306,7 @@ mod tests {
     #[test]
     fn stats_counts_the_entries_that_wait_in_memory_after_a_store_was_dropped() {
         let folder = folder();
-        let store = Store::open(folder.path()).expect("open the store");
+        let store = Store::<u64>::open(folder.path()).expect("open the store");
         store.put(1, b"one").expect("put");
         store.put(2, b"two").expect("put");
         drop(store);
@@ -338,7 +338,7 @@ mod tests {
             max_open_buckets: 1,
             ..Options::default()
         };
-        let store = Store::open_with(folder.path(), options).expect("open the store");
+        let store = Store::<u64>::open_with(folder.path(), options).expect("open the store");
         for key in [10, 20, 30, 40, 50, 60, 70, 80] {
             store.put(key, b"value").expect("put");
         }
@@ -404,7 +404,7 @@ mod tests {
     #[test]
     fn a_store_that_is_in_use_is_an_error_for_every_command() {
         let folder = folder();
-        let held = Store::open(folder.path()).expect("open the store");
+        let held = Store::<u64>::open(folder.path()).expect("open the store");
         let store = path(folder.path());
         for arguments in [
             vec!["put", store, "1", "one"],

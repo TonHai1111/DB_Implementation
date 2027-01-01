@@ -22,7 +22,7 @@ fn bucket_files(folder: &std::path::Path) -> usize {
 }
 
 fn get(store: &Store, key: u64) -> Result<Option<String>, Error> {
-    let value = store.get(key)?;
+    let value = store.get(&key)?;
     Ok(value.map(|bytes| String::from_utf8(bytes).expect("the values are text")))
 }
 

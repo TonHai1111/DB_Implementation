@@ -162,7 +162,7 @@ fn check(store: &Store, expected: &BTreeMap<u64, Vec<u8>>, when: &str) {
     let between = (0..KEYS).step_by(7).map(|key| key * KEY_STEP + 5);
     for key in used.chain(between) {
         assert_eq!(
-            store.get(key).expect("get"),
+            store.get(&key).expect("get"),
             expected.get(&key).cloned(),
             "key {key}, {when}"
         );
@@ -271,7 +271,7 @@ fn scenario(sync_writes: bool) {
             // and sequence number, and the 14 of the value.
             assert_eq!(log_len(&path), before + 8 + 17 + 14, "{when}");
             assert_eq!(
-                store.get(last_key).expect("get").as_deref(),
+                store.get(&last_key).expect("get").as_deref(),
                 Some(&b"the last write"[..])
             );
             assert_eq!(

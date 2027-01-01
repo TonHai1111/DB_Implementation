@@ -24,7 +24,7 @@ fn files_in(folder: &std::path::Path) -> usize {
 }
 
 fn get(store: &Store, key: u64) -> Result<Option<String>, Error> {
-    let value = store.get(key)?;
+    let value = store.get(&key)?;
     Ok(value.map(|bytes| String::from_utf8(bytes).expect("the values are text")))
 }
 
@@ -82,13 +82,13 @@ fn a_key_put_many_times_across_many_flushes_returns_the_last_value() -> Result<(
 #[test]
 fn a_newer_value_can_be_shorter_longer_or_empty() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let store = Store::open_with(folder.path(), one_open_bucket(2))?;
+    let store = Store::<u64>::open_with(folder.path(), one_open_bucket(2))?;
     store.put(1, b"a value of some length")?;
     store.put(1, b"x")?;
-    assert_eq!(store.get(1)?, Some(b"x".to_vec()));
+    assert_eq!(store.get(&1)?, Some(b"x".to_vec()));
     store.put(1, b"")?;
-    assert_eq!(store.get(1)?, Some(Vec::new()));
+    assert_eq!(store.get(&1)?, Some(Vec::new()));
     store.put(1, b"a longer value again")?;
-    assert_eq!(store.get(1)?, Some(b"a longer value again".to_vec()));
+    assert_eq!(store.get(&1)?, Some(b"a longer value again".to_vec()));
     store.close()
 }

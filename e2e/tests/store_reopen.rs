@@ -52,11 +52,11 @@ fn range(low: u64, high: u64) -> Interval {
 /// never put, a scan of everything and scans of narrow ranges.
 fn check(store: &Store, expected: &BTreeMap<u64, Vec<u8>>) {
     for (&key, value) in expected {
-        assert_eq!(store.get(key).expect("get"), Some(value.clone()), "{key}");
+        assert_eq!(store.get(&key).expect("get"), Some(value.clone()), "{key}");
     }
     // The keys are multiples of 3: the keys between them were never put.
     for key in (0..2_000u64).filter(|key| key % 3 != 0).step_by(11) {
-        assert_eq!(store.get(key).expect("get"), None, "key {key}");
+        assert_eq!(store.get(&key).expect("get"), None, "key {key}");
     }
 
     let all: Vec<(u64, Vec<u8>)> = expected.iter().map(|(&k, v)| (k, v.clone())).collect();
@@ -151,12 +151,18 @@ fn the_data_is_there_after_close_and_open_and_a_damaged_list_is_refused() {
     damaged[middle] ^= 0x40;
     fs::write(&list, &damaged).expect("damage the list");
     let before = contents(&path);
-    assert!(matches!(Store::open(&path), Err(Error::StoreList(_))));
+    assert!(matches!(
+        Store::<u64>::open(&path),
+        Err(Error::StoreList(_))
+    ));
     assert_eq!(contents(&path), before, "open changed the folder");
 
     // So is a list that is cut short.
     fs::write(&list, &good[..good.len() - 1]).expect("cut the list");
-    assert!(matches!(Store::open(&path), Err(Error::StoreList(_))));
+    assert!(matches!(
+        Store::<u64>::open(&path),
+        Err(Error::StoreList(_))
+    ));
 
     // With the list as it was written, the store opens again.
     fs::write(&list, &good).expect("restore the list");

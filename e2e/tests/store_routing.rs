@@ -74,12 +74,12 @@ fn check(store: &Store, expected: &BTreeMap<u64, Vec<u8>>) -> f64 {
     let read = after.files_read_by_scan - before.files_read_by_scan;
 
     for (&key, value) in expected.iter().step_by(expected.len() / LOOKUPS) {
-        assert_eq!(store.get(key).expect("get"), Some(value.clone()), "{key}");
+        assert_eq!(store.get(&key).expect("get"), Some(value.clone()), "{key}");
         // The keys are spread over all of u64: the key next to one that was
         // put was not put itself.
         let absent = key ^ 1;
         assert!(!expected.contains_key(&absent));
-        assert_eq!(store.get(absent).expect("get"), None, "key {absent}");
+        assert_eq!(store.get(&absent).expect("get"), None, "key {absent}");
     }
     let counts = store.counts();
     assert!(counts.files_read_by_get > after.files_read_by_get);

@@ -46,7 +46,7 @@ fn contents(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 /// A closed store with a capacity of 2 that holds the keys 1, 2 and 3: two
 /// bucket files, the list and the empty log.
 fn closed_store(folder: &Path) -> Result<(), Error> {
-    let store = Store::open_with(folder, one_open_bucket(2))?;
+    let store = Store::<u64>::open_with(folder, one_open_bucket(2))?;
     store.put(1, b"one")?;
     store.put(2, b"two")?;
     store.put(3, b"three")?;
@@ -57,7 +57,7 @@ fn closed_store(folder: &Path) -> Result<(), Error> {
 /// nothing in the folder.
 fn refused(folder: &Path) -> Error {
     let before = contents(folder);
-    let error = match Store::open(folder) {
+    let error = match Store::<u64>::open(folder) {
         Ok(_) => panic!("the folder must be refused"),
         Err(error) => error,
     };
@@ -79,21 +79,21 @@ fn a_closed_store_gives_its_data_back_when_it_is_opened_again() -> Result<(), Er
 
     let store = Store::open_with(folder.path(), options)?;
     for key in (0..=90u64).step_by(10) {
-        assert_eq!(store.get(key)?, Some(format!("value {key}").into_bytes()));
+        assert_eq!(store.get(&key)?, Some(format!("value {key}").into_bytes()));
     }
-    assert_eq!(store.get(55)?, None);
+    assert_eq!(store.get(&55)?, None);
     assert_eq!(store.scan(everything())?.len(), 10);
 
     // A value put after the reopen is newer than every value put before it.
     store.put(50, b"newer")?;
     store.put(55, b"new key")?;
-    assert_eq!(store.get(50)?, Some(b"newer".to_vec()));
+    assert_eq!(store.get(&50)?, Some(b"newer".to_vec()));
     store.close()?;
 
     let store = Store::open(folder.path())?;
-    assert_eq!(store.get(50)?, Some(b"newer".to_vec()));
-    assert_eq!(store.get(55)?, Some(b"new key".to_vec()));
-    assert_eq!(store.get(10)?, Some(b"value 10".to_vec()));
+    assert_eq!(store.get(&50)?, Some(b"newer".to_vec()));
+    assert_eq!(store.get(&55)?, Some(b"new key".to_vec()));
+    assert_eq!(store.get(&10)?, Some(b"value 10".to_vec()));
     assert_eq!(store.scan(everything())?.len(), 11);
     store.close()
 }
@@ -101,7 +101,7 @@ fn a_closed_store_gives_its_data_back_when_it_is_opened_again() -> Result<(), Er
 #[test]
 fn an_empty_store_is_closed_and_opened_again() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    Store::open(folder.path())?.close()?;
+    Store::<u64>::open(folder.path())?.close()?;
     let store = Store::open(folder.path())?;
     assert_eq!(store.scan(everything())?, []);
     store.close()
@@ -113,7 +113,7 @@ fn a_store_that_is_dropped_without_close_keeps_what_it_wrote_since_open() -> Res
     closed_store(folder.path())?;
 
     // Three more entries, two of them in a bucket file, and no close.
-    let store = Store::open_with(folder.path(), one_open_bucket(2))?;
+    let store = Store::<u64>::open_with(folder.path(), one_open_bucket(2))?;
     store.put(1, b"newer")?;
     store.put(7, b"seven")?;
     store.put(8, b"eight")?;
@@ -138,8 +138,8 @@ fn a_store_that_is_dropped_without_close_keeps_what_it_wrote_since_open() -> Res
     let store = Store::open(folder.path())?;
     assert_eq!(store.counts().log_records_applied, 0);
     assert_eq!(store.scan(everything())?.len(), 8);
-    assert_eq!(store.get(1)?, Some(b"newer".to_vec()));
-    assert_eq!(store.get(7)?, Some(b"seven".to_vec()));
+    assert_eq!(store.get(&1)?, Some(b"newer".to_vec()));
+    assert_eq!(store.get(&7)?, Some(b"seven".to_vec()));
     store.close()
 }
 

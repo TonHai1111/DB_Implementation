@@ -116,7 +116,7 @@ fn check(store: &Store, expected: &BTreeMap<u64, Vec<u8>>, when: &str) {
     let between = (0..KEYS).step_by(7).map(|key| key * KEY_STEP + 5);
     for key in used.chain(between) {
         assert_eq!(
-            store.get(key).expect("get"),
+            store.get(&key).expect("get"),
             expected.get(&key).cloned(),
             "key {key}, {when}"
         );

@@ -72,7 +72,7 @@ fn pairs(keys: &[u64]) -> Vec<(u64, Vec<u8>)> {
 /// nothing in the folder.
 fn refused(folder: &Path) -> Error {
     let before = contents(folder);
-    let error = match Store::open_with(folder, options()) {
+    let error = match Store::<u64>::open_with(folder, options()) {
         Ok(_) => panic!("the folder must be refused"),
         Err(error) => error,
     };
@@ -125,8 +125,8 @@ fn a_store_dropped_before_its_first_save_point_holds_what_its_log_holds() -> Res
     let mut expected = pairs(&[5, 10, 20, 30, 35]);
     expected[1].1 = b"newer".to_vec();
     assert_eq!(store.scan(everything())?, expected);
-    assert_eq!(store.get(40)?, None);
-    assert_eq!(store.get(10)?, Some(b"newer".to_vec()));
+    assert_eq!(store.get(&40)?, None);
+    assert_eq!(store.get(&10)?, Some(b"newer".to_vec()));
     // The folder is as it was: the bucket file was written again from the
     // log, with the same bytes, and the log is kept.
     assert_eq!(names(folder.path()), ["bucket-000001", LOG]);
@@ -150,7 +150,7 @@ fn a_store_dropped_after_a_save_point_holds_the_list_and_the_log() -> Result<(),
     // Only the six writes since the close are applied.
     assert_eq!(store.counts().log_records_applied, 6);
     assert_eq!(store.scan(everything())?, kept_by_the_dropped_store());
-    assert_eq!(store.get(10)?, None);
+    assert_eq!(store.get(&10)?, None);
     // The recovery left the folder as the dropped store had it: the bucket
     // file that the list does not name was removed and written again.
     assert_eq!(contents(folder.path()), before);
@@ -208,7 +208,7 @@ fn bucket_ids_and_sequence_numbers_go_on_after_a_recovery() -> Result<(), Error>
 
     // The newest value of key 1 is the one put after the recovery.
     let store = Store::open(recovered.path())?;
-    assert_eq!(store.get(1)?, Some(value_of(101)));
+    assert_eq!(store.get(&1)?, Some(value_of(101)));
     assert_eq!(store.scan(everything())?.len(), 8);
     store.close()
 }
@@ -249,7 +249,7 @@ fn the_store_makes_save_points_by_itself_when_the_log_is_large() -> Result<(), E
     assert_eq!(store.counts().log_records_applied, 1);
     assert_eq!(store.counts().bucket_files, 3);
     assert_eq!(store.scan(everything())?.len(), 10);
-    assert_eq!(store.get(10)?, Some(b"value 10".to_vec()));
+    assert_eq!(store.get(&10)?, Some(b"value 10".to_vec()));
     store.close()
 }
 
@@ -260,7 +260,7 @@ fn a_log_size_of_zero_is_an_error() {
         max_log_bytes: 0,
         ..Options::default()
     };
-    let error = match Store::open_with(folder.path(), options) {
+    let error = match Store::<u64>::open_with(folder.path(), options) {
         Ok(_) => panic!("the options must be refused"),
         Err(error) => error,
     };
@@ -419,19 +419,19 @@ fn a_log_that_ends_in_a_half_written_record_opens_without_that_record() -> Resul
 #[test]
 fn the_counts_say_how_many_log_records_open_applied() -> Result<(), Error> {
     let folder = tempfile::tempdir().expect("a temporary folder");
-    let store = Store::open_with(folder.path(), options())?;
+    let store = Store::<u64>::open_with(folder.path(), options())?;
     assert_eq!(store.counts().log_records_applied, 0);
     store.put(1, b"one")?;
     store.delete(1)?;
     // The count is of the records `open` applied, not of the writes since.
     assert_eq!(store.counts().log_records_applied, 0);
     drop(store);
-    let store = Store::open_with(folder.path(), options())?;
+    let store = Store::<u64>::open_with(folder.path(), options())?;
     assert_eq!(store.counts().log_records_applied, 2);
     store.put(2, b"two")?;
     assert_eq!(store.counts().log_records_applied, 2);
     store.close()?;
-    let store = Store::open_with(folder.path(), options())?;
+    let store = Store::<u64>::open_with(folder.path(), options())?;
     assert_eq!(store.counts().log_records_applied, 0);
     store.close()
 }

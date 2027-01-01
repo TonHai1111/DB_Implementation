@@ -1,7 +1,7 @@
 //! The portable store and a bucket file of another key type: a store is
 //! written and closed, and one of the bucket files its list names is
-//! replaced with a sound bucket file of text keys. The store holds `u64`
-//! keys only, so `Store::open` and `Store::open_existing` refuse the folder
+//! replaced with a sound bucket file of text keys. The store is one of `u64`
+//! keys, so `Store::open` and `Store::open_existing` refuse the folder
 //! with an error that names the file, `check` reports the file, and the
 //! folder is left as it was.
 

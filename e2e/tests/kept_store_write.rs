@@ -77,7 +77,7 @@ fn write_the_store_of_issue_47(folder: &Path) {
     // The save point writes `bucket-000004` and the list.
     store.close().expect("the store closes");
 
-    let store = Store::open_with(folder, options).expect("the store opens again");
+    let store = Store::<u64>::open_with(folder, options).expect("the store opens again");
     store.put(70, b"seventy").expect("put");
     store.delete(10).expect("delete");
     store.put(60, b"sixty again").expect("put");
@@ -122,7 +122,7 @@ fn write_the_store_of_issue_110(folder: &Path) {
     // The save point writes `bucket-000004` and the list.
     store.close().expect("the store closes");
 
-    let store = Store::open_with(folder, options).expect("the store opens again");
+    let store = Store::<u64>::open_with(folder, options).expect("the store opens again");
     store.put(700, b"seven hundred").expect("put");
     store.delete(100).expect("delete");
     store.put(500, b"five hundred again").expect("put");
@@ -169,7 +169,7 @@ fn write_the_store_of_issue_111(folder: &Path) {
     // The save point writes `bucket-000004` and the list.
     store.close().expect("the store closes");
 
-    let store = Store::open_with(folder, options).expect("the store opens again");
+    let store = Store::<u64>::open_with(folder, options).expect("the store opens again");
     store.put(7000, b"seven thousand").expect("put");
     store.delete(1000).expect("delete");
     store.put(5000, b"five thousand again").expect("put");
@@ -224,7 +224,7 @@ fn write_the_store_of_today(folder: &Path) {
     // the list.
     store.close().expect("the store closes");
 
-    let store = Store::open_with(folder, options).expect("the store opens again");
+    let store = Store::<u64>::open_with(folder, options).expect("the store opens again");
     store.put(70_000, b"seventy thousand").expect("put");
     store.delete(10_000).expect("delete");
     store.put(50_000, b"fifty thousand again").expect("put");

@@ -64,9 +64,9 @@ fn a_sound_store_has_no_problem_closed_or_dropped() {
     assert_eq!(contents(folder.path()), before);
 
     // The store opens after the check, with everything.
-    let store = Store::open(folder.path()).expect("open the store");
-    assert_eq!(store.get(119).expect("get"), Some(b"more".to_vec()));
-    assert_eq!(store.get(3).expect("get"), None);
+    let store = Store::<u64>::open(folder.path()).expect("open the store");
+    assert_eq!(store.get(&119).expect("get"), Some(b"more".to_vec()));
+    assert_eq!(store.get(&3).expect("get"), None);
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn a_folder_with_no_store_and_a_store_in_use_are_errors() {
     assert!(!missing.exists());
     assert!(contents(folder.path()).is_empty());
 
-    let store = Store::open(folder.path()).expect("open the store");
+    let store = Store::<u64>::open(folder.path()).expect("open the store");
     assert!(matches!(check(folder.path()), Err(Error::InUse)));
     store.close().expect("close");
     assert_eq!(check(folder.path()).expect("check"), []);
@@ -203,7 +203,7 @@ fn a_list_of_another_key_type_is_reported_and_the_store_does_not_open() {
         }]
     );
     for opened in [
-        Store::open(folder.path()),
+        Store::<u64>::open(folder.path()),
         Store::open_existing(folder.path()),
     ] {
         let Err(error) = opened else {
