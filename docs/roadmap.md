@@ -120,7 +120,8 @@ database, the comparison for both stores, the tuning of both, then the cloud
 versions. The first three have a page each:
 [`milestone-1.md`](milestone-1.md), [`milestone-2.md`](milestone-2.md) and
 [`milestone-3.md`](milestone-3.md), with the report of the comparison in
-[`comparison-1.md`](comparison-1.md).
+[`comparison-1.md`](comparison-1.md). The portable columnar database is
+planned in [`milestone-4.md`](milestone-4.md).
 
 ## Open questions
 
@@ -133,7 +134,10 @@ Each is placed in a milestone, where it gets answered before the code.
 - Which databases the stores are compared with (milestones 3 and 5).
 - How LDI's interval tuning is ported into the engine (milestone 6).
 - What the columnar database covers: which column types and which queries,
-  and how a bucket file lays out columns (milestone 4).
+  and how a bucket file lays out columns (milestone 4). Answered in
+  [`milestone-4.md`](milestone-4.md).
+- How a query uses an index on several columns: a range on several columns,
+  and the nearest rows to a point in a few columns. In no milestone yet.
 - Which skills the agent gets for this repository (the step between
   milestones 2 and 3).
 - Design of the distributed version: partitioning, replication, consistency
