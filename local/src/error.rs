@@ -21,8 +21,8 @@ pub enum Error {
     InUse,
     /// The folder holds no store, or is not there: it has no list of a
     /// store's state, no log and no bucket file. Only
-    /// [`Store::open_existing`](crate::Store::open_existing) and
-    /// [`check`](crate::check) return this; [`Store::open`](crate::Store::open)
+    /// [`Store::open_existing`](crate::Store::open_existing),
+    /// [`check`](crate::check) and [`key_type`](crate::key_type) return this; [`Store::open`](crate::Store::open)
     /// makes a new store there. Nothing was created or changed.
     NoStore,
     /// The folder holds bucket files but neither a list of the store's state

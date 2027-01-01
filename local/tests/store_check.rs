@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use pli_engine::KeyType;
-use pli_local::{check, Error, Options, Problem, Store, StoreListError};
+use pli_local::{check, key_type, Error, Options, Problem, Store, StoreListError};
 
 /// A closed store with 40 keys in bucket files of 8 entries, written by
 /// one open bucket: `bucket-000001` holds the keys 0 to 7, and so on.
@@ -107,8 +107,9 @@ fn every_kind_of_damage_is_reported_and_nothing_is_changed() {
             },
             Problem::KeyOutsideRange {
                 file: file("bucket-000004"),
-                key: 32,
-                range: pli_local::Interval::new(24, 31).expect("a range"),
+                key: file("32"),
+                low: file("24"),
+                high: file("31"),
             },
             Problem::DamagedLogEnd {
                 file: file("store-log"),
@@ -194,14 +195,29 @@ fn a_list_of_another_key_type_is_reported_and_the_store_does_not_open() {
     fs::write(&list, &bytes).expect("write the list");
     let before = contents(folder.path());
 
+    // The check takes the key type of the store from the list, so it reads
+    // the folder as a store of `i64` keys: the list is whole, and every
+    // bucket file and the log are of another key type than the list names.
+    assert_eq!(key_type(folder.path()).expect("key type"), KeyType::I64);
+    let mut expected = Vec::new();
+    for name in before.keys().filter(|name| name.starts_with("bucket-")) {
+        expected.push(Problem::Unusable {
+            file: name.clone(),
+            reason: "the bucket file holds keys of the type u64, \
+                     and keys of the type i64 were expected"
+                .to_string(),
+        });
+    }
+    assert!(expected.len() > 1, "{expected:?}");
+    expected.push(Problem::Unusable {
+        file: file("store-log"),
+        reason: "the log file holds keys of the type u64, \
+                 and keys of the type i64 were expected"
+            .to_string(),
+    });
+    assert_eq!(check(folder.path()).expect("check"), expected);
+    assert_eq!(contents(folder.path()), before);
     let reason = "the list holds keys of the type i64, and keys of the type u64 were expected";
-    assert_eq!(
-        check(folder.path()).expect("check"),
-        [Problem::Unusable {
-            file: file("store-list"),
-            reason: reason.to_string(),
-        }]
-    );
     for opened in [
         Store::<u64>::open(folder.path()),
         Store::open_existing(folder.path()),
@@ -219,6 +235,7 @@ fn a_list_of_another_key_type_is_reported_and_the_store_does_not_open() {
             ),
             "{error:?}"
         );
+        assert!(error.to_string().ends_with(reason), "{error}");
     }
     assert_eq!(contents(folder.path()), before);
 }
