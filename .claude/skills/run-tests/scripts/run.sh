@@ -7,9 +7,16 @@
 # In the container the command works on a copy of the files git knows: the
 # tracked ones, and new ones that are not ignored. So it cannot change the
 # working folder. What cargo builds and downloads is kept between runs in two
-# Docker volumes, pli-cargo-target and pli-cargo-registry.
+# Docker volumes, pli-cargo-target-2 and pli-cargo-registry, which every
+# checkout of this repository shares.
+#
+# A run builds the code of its own checkout, whatever was built before:
+# the script sets the time of every file of the copy from the file's content
+# (see below), and only one run uses the build at a time.
 #
 # PLI_IMAGE names another image to use.
+# PLI_CHECKOUT names another checkout to run the command in: these scripts,
+# that code. It is for a worktree of a commit that has older scripts.
 set -eu
 
 if [ "$#" -eq 0 ]; then
@@ -18,7 +25,7 @@ if [ "$#" -eq 0 ]; then
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(git -C "$here" rev-parse --show-toplevel)
+root=$(git -C "${PLI_CHECKOUT:-$here}" rev-parse --show-toplevel)
 
 if command -v cargo >/dev/null 2>&1; then
   cd "$root"
@@ -50,7 +57,10 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
   exit 2
 fi
 
-target=pli-cargo-target
+# The name ends in 2 because run.sh wrote builds into pli-cargo-target before
+# it set the times of the files. A checkout with that older run.sh still
+# does, and a build made that way must not be taken for one of these.
+target=pli-cargo-target-2
 registry=pli-cargo-registry
 fresh=0
 for volume in "$target" "$registry"; do
@@ -66,8 +76,53 @@ if [ "$fresh" = 1 ]; then
     -c 'chown "$(stat -c %u:%g /home/agent)" /cache/target /cache/registry'
 fi
 
+# What runs in the container, before the command.
+inside=$(cat <<'INSIDE'
+set -eu
+
+# One run at a time. Every checkout builds into the same folder, so a second
+# run would build over the programs the first is still using.
+exec 9>/cache/target/.pli-lock
+if ! flock -n 9; then
+  echo "run.sh: another run is using the build. Waiting for it to end." >&2
+  flock 9
+fi
+
+mkdir -p /tmp/work
+tar -xf - -C /tmp/work
+cd /tmp/work
+
+# Cargo builds a crate again when one of its files is newer than its last
+# build. The times the files have in a checkout say when git wrote them
+# there, not whether this build has seen what is in them: the files of a
+# second worktree at another commit can all be older than the last build.
+# So the times are set here. The volume keeps the files of the last run. A
+# file with the same content as then gets the time it had then, and every
+# other file gets the time now. Cargo then builds again exactly the crates
+# whose files differ from the last run, in whichever checkout that was.
+last=/cache/target/.pli-last-sources
+find . -type f -exec sh -c '
+  last=$1
+  shift
+  for file; do
+    if cmp -s "$file" "$last/$file"; then
+      touch -r "$last/$file" "$file"
+    else
+      touch "$file"
+    fi
+  done' sh "$last" {} +
+rm -rf "$last"
+cp -a . "$last"
+
+exec "$@"
+INSIDE
+)
+
 echo "run.sh: no cargo here, running in the container image $image" >&2
 cd "$root"
+changes=""
+[ -z "$(git status --porcelain)" ] || changes=", with changes that are not committed"
+echo "run.sh: the code is commit $(git rev-parse --short HEAD) in $root$changes" >&2
 git ls-files -co --exclude-standard -z \
   | COPYFILE_DISABLE=1 tar --no-xattrs --null -cf - -T - 2>/dev/null \
   | docker run --rm -i --entrypoint sh \
@@ -75,4 +130,4 @@ git ls-files -co --exclude-standard -z \
       -v "$registry":/home/agent/.cargo/registry \
       -e CARGO_TARGET_DIR=/cache/target \
       "$image" \
-      -c 'mkdir -p /tmp/work && tar -xf - -C /tmp/work && cd /tmp/work && exec "$@"' sh "$@"
+      -c "$inside" sh "$@"

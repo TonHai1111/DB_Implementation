@@ -19,6 +19,7 @@ inside it.
 | Every test of a crate whose name holds a word | `R cargo test -p pli-local delete` |
 | The same, with what the tests print | `R cargo test -p pli-local delete -- --nocapture` |
 | Any other cargo command | `R cargo <command>` |
+| Any of these on another checkout, such as a worktree of an older commit | `PLI_CHECKOUT=<folder> R cargo test -p pli-local`, `PLI_CHECKOUT=<folder> .claude/skills/run-tests/scripts/checks.sh` |
 
 `R` stands for `.claude/skills/run-tests/scripts/run.sh`.
 
@@ -73,10 +74,27 @@ The crates, as `Cargo.toml` at the root lists them:
 - Because the container works on a copy, a command cannot change the working
   folder. `cargo fmt` changes nothing there: run
   `R cargo fmt --all -- --check` and apply the difference it prints.
-- In the container, `run.sh` first prints a line that names the image.
-  Paths that begin with `/cache/target` are inside the container.
+- In the container, `run.sh` first prints two lines: one names the image,
+  one the commit and the folder of the code it runs, and says when that
+  folder has changes that are not committed. Paths that begin with
+  `/cache/target` are inside the container.
 - The first run builds everything and takes a minute or two. Later runs
   reuse the build.
+- In the container every checkout of the repository shares one build, and a
+  run still builds the code of its own checkout. `run.sh` compares each file
+  with the same file of the run before, in whichever checkout that run was,
+  and cargo builds again the crates whose files differ. When a file was
+  changed or checked out does not matter. So a second worktree costs only
+  the crates that differ, and the crates from outside, RocksDB among them,
+  are built once for all checkouts.
+- One run uses that build at a time. A second run, from this checkout or
+  another, prints `another run is using the build. Waiting for it to end.`
+  and starts when the first has ended. That is not a failure.
+- `PLI_CHECKOUT=<folder>` runs these scripts on the code of the checkout in
+  that folder, and `checks.sh` then reads that checkout's list of commands.
+  Use it for a worktree of an older commit, not the scripts inside that
+  worktree: until January 2027 `run.sh` could reuse the build of another
+  checkout, and a commit from before then still has that script.
 
 ## What to report
 
@@ -95,3 +113,7 @@ The crates, as `Cargo.toml` at the root lists them:
   It is built with the mini factory, `factory build-image --repo <this
   repository>`. Ask before building it.
 - Another image can be named with the variable `PLI_IMAGE`.
+- "another run is using the build" and it does not end: `docker ps` shows
+  the container of the run that holds the build. It belongs to another
+  session or to a run whose terminal was closed. Say so and ask before
+  stopping it.
