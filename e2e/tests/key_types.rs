@@ -4,7 +4,8 @@
 //! back in order, and a sort of the keys by `Ord` is checked against a
 //! sort of the plain values. Some thousands of intervals of each type are
 //! made of the same keys, and what they contain and overlap is checked
-//! against a direct comparison of their ends.
+//! against a direct comparison of their ends. And every key is turned into
+//! text and read back from the text, which gives the same key.
 
 use std::cmp::Ordering;
 
@@ -56,6 +57,24 @@ fn written_and_read_back<K: Key>(keys: &[K]) {
 
     // Nothing is left, so one more read finds the end of the bytes.
     assert_eq!(K::read_from(&bytes[at..]).err(), Some(KeyError::Truncated));
+}
+
+/// Turns every key into text and reads it back from the text, and checks
+/// that the same key comes out, with the same bytes.
+fn as_text_and_back<K: Key>(keys: &[K]) {
+    for key in keys {
+        let text = key.to_text();
+        let back = K::from_text(&text);
+        assert!(
+            back.as_ref() == Some(key),
+            "{key:?} as text is {text:?}, which is read as {back:?}"
+        );
+        let back = back.expect("a key");
+        let (mut written, mut read) = (Vec::new(), Vec::new());
+        key.write_to(&mut written);
+        back.write_to(&mut read);
+        assert_eq!(written, read, "{key:?} as text is {text:?}");
+    }
 }
 
 /// Sorts the keys by `Ord` and the plain values by `plain_order`, and
@@ -337,6 +356,35 @@ fn thousands_of_text_keys_are_read_back_and_sorted_by_their_bytes() {
         |key| key.as_bytes().to_vec(),
         |a, b| a.as_slice().cmp(b.as_slice()),
     );
+}
+
+#[test]
+fn thousands_of_keys_of_each_type_are_the_same_after_text_and_back() {
+    let u64_keys = u64_keys();
+    let i64_keys = i64_keys();
+    let float_keys = float_keys();
+    let text_keys = text_keys();
+    for count in [
+        u64_keys.len(),
+        i64_keys.len(),
+        float_keys.len(),
+        text_keys.len(),
+    ] {
+        assert_eq!(count, KEYS);
+    }
+
+    as_text_and_back(&u64_keys);
+    as_text_and_back(&i64_keys);
+    as_text_and_back(&float_keys);
+    as_text_and_back(&text_keys);
+
+    // The text of a whole number is its decimal digits, and the text of a
+    // text key is the key.
+    assert_eq!(u64::MAX.to_text(), "18446744073709551615");
+    assert_eq!(i64::MIN.to_text(), "-9223372036854775808");
+    assert!(text_keys.iter().all(|key| &key.to_text() == key));
+    assert_eq!(FloatKey::from_text("nan"), None);
+    assert_eq!(u64::from_text("-1"), None);
 }
 
 #[test]

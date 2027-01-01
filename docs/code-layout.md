@@ -267,7 +267,14 @@ engine/
                    for u64 and i64, 8 bytes little-endian, for FloatKey,
                    an f64 that is not "not a number" and whose -0.0 is
                    0.0, written as its bits, and for String, its length
-                   as a u32 and its bytes in UTF-8; KeyError;
+                   as a u32 and its bytes in UTF-8; KeyError; the text
+                   of a key, for a command line and a line of output,
+                   never written into a file: to_text gives it and
+                   from_text reads it, None for text that is not a key
+                   of the type; decimal digits for u64 and i64, what {}
+                   gives for the f64 of a FloatKey, with inf and -inf,
+                   "not a number" refused and -0 read as 0, and the key
+                   itself for String; nothing uses the text yet;
                    interval.rs, bucket.rs, interval_index.rs,
                    bucket_file.rs, log.rs and open_buckets.rs use it
     open_buckets.rs  OpenBuckets<K>: the open buckets, in the order of
@@ -979,7 +986,10 @@ e2e/
                        floating-point numbers and the bytes for the text;
                        and 4000 intervals of each key type from a fixed
                        seed, whose contains and overlaps are checked
-                       against a direct comparison of the ends
+                       against a direct comparison of the ends; and every
+                       one of the 5000 keys of each type is turned into
+                       text with to_text and read back with from_text,
+                       which gives the same key
     open_buckets.rs    the open buckets, through the public interface of
                        pli-engine only: 40,000 String keys, and 40,000
                        FloatKey keys, from a fixed seed, puts and some

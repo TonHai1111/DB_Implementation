@@ -15,6 +15,12 @@
 //! The order of the number keys is the order of the numbers. The order of
 //! text keys is the order of their bytes in UTF-8, which is the order of
 //! Unicode code points and not the order of any language.
+//!
+//! A key also has a text form, for a command line and a line of output:
+//! `to_text` gives it and `from_text` reads it. A whole number is its
+//! decimal digits, a `FloatKey` is the shortest digits that give the same
+//! number back, with `inf` and `-inf` for the infinities, and a text key is
+//! the key itself. The text is never written into a file.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -111,6 +117,14 @@ pub trait Key: Ord + Clone + fmt::Debug + Send + Sync + 'static {
     /// Reads a key from the start of `bytes`. Returns the key and the
     /// number of bytes it took; bytes after the key are left alone.
     fn read_from(bytes: &[u8]) -> Result<(Self, usize), KeyError>;
+
+    /// The key as text, for a command line and a line of output.
+    /// `from_text` of this text gives the same key back.
+    fn to_text(&self) -> String;
+
+    /// Reads a key from `text`, the whole of it. Returns `None` for text
+    /// that is not a key of the type.
+    fn from_text(text: &str) -> Option<Self>;
 }
 
 /// The first eight bytes of `bytes`, or `Truncated` when there are fewer.
@@ -129,6 +143,15 @@ impl Key for u64 {
     fn read_from(bytes: &[u8]) -> Result<(u64, usize), KeyError> {
         Ok((u64::from_le_bytes(first_eight(bytes)?), 8))
     }
+
+    /// The number in decimal digits.
+    fn to_text(&self) -> String {
+        self.to_string()
+    }
+
+    fn from_text(text: &str) -> Option<u64> {
+        text.parse().ok()
+    }
 }
 
 impl Key for i64 {
@@ -140,6 +163,15 @@ impl Key for i64 {
 
     fn read_from(bytes: &[u8]) -> Result<(i64, usize), KeyError> {
         Ok((i64::from_le_bytes(first_eight(bytes)?), 8))
+    }
+
+    /// The number in decimal digits, with `-` before a negative one.
+    fn to_text(&self) -> String {
+        self.to_string()
+    }
+
+    fn from_text(text: &str) -> Option<i64> {
+        text.parse().ok()
     }
 }
 
@@ -205,6 +237,17 @@ impl Key for FloatKey {
         let key = FloatKey::new(number).ok_or(KeyError::NotANumber)?;
         Ok((key, 8))
     }
+
+    /// The shortest digits that give the same number back, and `inf` and
+    /// `-inf` for the infinities.
+    fn to_text(&self) -> String {
+        self.0.to_string()
+    }
+
+    /// `-0` is read as the key `0.0`, and "not a number" is no key.
+    fn from_text(text: &str) -> Option<FloatKey> {
+        FloatKey::new(text.parse().ok()?)
+    }
 }
 
 impl Key for String {
@@ -225,6 +268,16 @@ impl Key for String {
         let text = bytes.get(4..end).ok_or(KeyError::Truncated)?;
         let text = std::str::from_utf8(text).map_err(|_| KeyError::NotUtf8)?;
         Ok((text.to_string(), end))
+    }
+
+    /// The key itself.
+    fn to_text(&self) -> String {
+        self.clone()
+    }
+
+    /// Every text is a key, so this is never `None`.
+    fn from_text(text: &str) -> Option<String> {
+        Some(text.to_string())
     }
 }
 
@@ -677,5 +730,157 @@ mod tests {
         let mut bytes = 1_u32.to_le_bytes().to_vec();
         bytes.extend_from_slice("é".as_bytes());
         assert_eq!(String::read_from(&bytes), Err(KeyError::NotUtf8));
+    }
+
+    /// The text of the key, and the same key read back from that text.
+    fn text_and_back<K: Key>(key: K, expected: &str) {
+        assert_eq!(key.to_text(), expected, "{key:?}");
+        assert_eq!(K::from_text(expected), Some(key));
+    }
+
+    #[test]
+    fn a_u64_key_as_text_is_its_decimal_digits() {
+        text_and_back(0_u64, "0");
+        text_and_back(7_u64, "7");
+        text_and_back(1_000_000_u64, "1000000");
+        text_and_back(u64::MIN, "0");
+        text_and_back(u64::MAX, "18446744073709551615");
+        for key in [0, 1, 42, u64::MAX - 1, u64::MAX] {
+            assert_eq!(key.to_text(), key.to_string());
+        }
+    }
+
+    #[test]
+    fn a_u64_key_is_read_from_what_parse_accepts() {
+        assert_eq!(u64::from_text("+7"), Some(7));
+        assert_eq!(u64::from_text("007"), Some(7));
+        for text in [
+            "",
+            " ",
+            " 7",
+            "7 ",
+            "1 000",
+            "-1",
+            "7.0",
+            "seven",
+            "0x10",
+            "18446744073709551616",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(u64::from_text(text), None, "{text:?}");
+            assert_eq!(u64::from_text(text), text.parse().ok(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_i64_key_as_text_is_its_decimal_digits() {
+        text_and_back(0_i64, "0");
+        text_and_back(7_i64, "7");
+        text_and_back(-7_i64, "-7");
+        text_and_back(i64::MIN, "-9223372036854775808");
+        text_and_back(i64::MAX, "9223372036854775807");
+        for key in [i64::MIN, -1, 0, 1, i64::MAX] {
+            assert_eq!(key.to_text(), key.to_string());
+        }
+    }
+
+    #[test]
+    fn an_i64_key_is_read_from_what_parse_accepts() {
+        assert_eq!(i64::from_text("+7"), Some(7));
+        assert_eq!(i64::from_text("-007"), Some(-7));
+        assert_eq!(i64::from_text("-0"), Some(0));
+        for text in [
+            "",
+            " ",
+            " 7",
+            "-7 ",
+            "- 7",
+            "7.0",
+            "seven",
+            "9223372036854775808",
+            "-9223372036854775809",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(i64::from_text(text), None, "{text:?}");
+            assert_eq!(i64::from_text(text), text.parse().ok(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_float_key_as_text_is_the_shortest_digits_that_give_it_back() {
+        text_and_back(float(0.0), "0");
+        text_and_back(float(7.0), "7");
+        text_and_back(float(-7.5), "-7.5");
+        text_and_back(float(0.1), "0.1");
+        text_and_back(float(1.0 / 3.0), "0.3333333333333333");
+        text_and_back(float(-123_456.789_012_345_67), "-123456.78901234567");
+        text_and_back(float(f64::INFINITY), "inf");
+        text_and_back(float(f64::NEG_INFINITY), "-inf");
+        for number in [
+            f64::MIN,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            f64::EPSILON,
+            5e-324,
+            0.1 + 0.2,
+            1e300,
+        ] {
+            let key = float(number);
+            assert_eq!(key.to_text(), format!("{number}"));
+            let back = FloatKey::from_text(&key.to_text()).expect("a key");
+            assert_eq!(back.get().to_bits(), number.to_bits(), "{number:?}");
+        }
+    }
+
+    #[test]
+    fn both_zeros_as_text_are_the_key_zero() {
+        assert_eq!(float(0.0).to_text(), "0");
+        assert_eq!(float(-0.0).to_text(), "0");
+        for text in ["0", "-0", "0.0", "-0.0", "+0", "-0e0"] {
+            let key = FloatKey::from_text(text).expect("a key");
+            assert_eq!(key.get().to_bits(), 0.0_f64.to_bits(), "{text:?}");
+            assert_eq!(bytes_of(&key), bytes_of(&float(0.0)), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_float_key_is_read_from_what_parse_of_f64_accepts() {
+        assert_eq!(FloatKey::from_text("1e3"), Some(float(1000.0)));
+        assert_eq!(FloatKey::from_text("+2.5"), Some(float(2.5)));
+        assert_eq!(FloatKey::from_text(".5"), Some(float(0.5)));
+        assert_eq!(FloatKey::from_text("inf"), Some(float(f64::INFINITY)));
+        assert_eq!(FloatKey::from_text("infinity"), Some(float(f64::INFINITY)));
+        assert_eq!(FloatKey::from_text("-inf"), Some(float(f64::NEG_INFINITY)));
+        // A number too large for an `f64` is an infinity, as `parse` has it.
+        assert_eq!(FloatKey::from_text("1e999"), Some(float(f64::INFINITY)));
+        for text in ["", " ", " 1.5", "1.5 ", "1 5", "1,5", "seven", "0x10"] {
+            assert!(text.parse::<f64>().is_err(), "{text:?}");
+            assert_eq!(FloatKey::from_text(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn not_a_number_as_text_is_no_float_key() {
+        for text in ["NaN", "nan", "-NaN", "-nan", "+nan", "NAN"] {
+            assert_eq!(FloatKey::from_text(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_key_as_text_is_the_key_itself() {
+        for key in [
+            "",
+            "a",
+            "seven",
+            " two words ",
+            "7",
+            "NaN",
+            "é",
+            "中文 🙂 ế\u{10FFFF}",
+            "a\nb\0",
+        ] {
+            text_and_back(text(key), key);
+            assert_eq!(String::from_text(key), Some(text(key)));
+        }
     }
 }
