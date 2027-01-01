@@ -114,10 +114,12 @@ use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWrite
 use pli_engine::{
     read_bucket_file, read_bucket_file_key_type, read_log, write_bucket_file, Bucket,
     BucketFileError, BucketId, Interval, IntervalIndex, KeyType, LogError, LogRecord, LogWriter,
-    BUCKET_FILE_TEMPORARY_SUFFIX,
+    OpenBuckets, BUCKET_FILE_TEMPORARY_SUFFIX,
 };
 
-use crate::store_list::{self, read_store_list, write_store_list, StoreList};
+use crate::store_list::{
+    self, ranges_of_starts, read_store_list, starts_of_ranges, write_store_list, StoreList,
+};
 use crate::{Error, Options};
 
 /// What the name of every bucket file starts with. The bucket id follows.
@@ -179,15 +181,6 @@ pub struct Stats {
     pub log_bytes: u64,
     /// The sequence number the next put or delete gets.
     pub next_sequence: u64,
-}
-
-/// A bucket in memory that new entries go into, and the part of the key
-/// space it owns.
-#[derive(Debug)]
-struct OpenBucket {
-    /// The keys this bucket takes, both ends included.
-    range: Interval,
-    bucket: Bucket,
 }
 
 /// A key-value store opened on a folder. Keys are `u64`, values are bytes.
@@ -337,8 +330,6 @@ struct OpenBucket {
 #[derive(Debug)]
 pub struct Store {
     folder: PathBuf,
-    bucket_capacity: usize,
-    max_open_buckets: usize,
     /// The size of the log, in bytes, past which the store makes a save
     /// point.
     max_log_bytes: u64,
@@ -462,8 +453,10 @@ struct Writer {
 struct State {
     /// The buckets in memory that new entries go into, in ascending order of
     /// the ranges they own. The ranges do not overlap and together cover
-    /// every key, so there is always at least one open bucket.
-    open: Vec<OpenBucket>,
+    /// every key, so there is always at least one open bucket. They are
+    /// kept, a key is sent to its owner and a range is split by the
+    /// `OpenBuckets` of `pli-engine`.
+    open: OpenBuckets,
     /// The id the next bucket file gets. The first is 1.
     next_bucket_id: u64,
     /// The key ranges of the bucket files.
@@ -631,7 +624,7 @@ impl Store {
                 }
                 StoreList {
                     buckets: Vec::new(),
-                    open_ranges: vec![every_key()],
+                    open_ranges: ranges_of_starts(&[]),
                     next_bucket_id: 1,
                     next_sequence: 1,
                 }
@@ -690,14 +683,12 @@ impl Store {
             hold_next_log_write: None,
         };
         let state = State {
-            open: list
-                .open_ranges
-                .into_iter()
-                .map(|range| OpenBucket {
-                    range,
-                    bucket: Bucket::new(options.bucket_capacity),
-                })
-                .collect(),
+            open: OpenBuckets::from_starts(
+                starts_of_ranges(&list.open_ranges),
+                options.max_open_buckets,
+                options.bucket_capacity,
+            )
+            .expect("the ranges of a list are in ascending order"),
             next_bucket_id: list.next_bucket_id,
             index,
             buckets: list.buckets,
@@ -706,8 +697,6 @@ impl Store {
         };
         let store = Store {
             folder: folder.to_path_buf(),
-            bucket_capacity: options.bucket_capacity,
-            max_open_buckets: options.max_open_buckets,
             max_log_bytes: options.max_log_bytes,
             sync_writes: options.sync_writes,
             line: Mutex::new(Line::default()),
@@ -919,8 +908,8 @@ impl Store {
     fn flush_if_full(&self, key: u64) -> Result<(), Error> {
         let (at, is_full) = {
             let state = self.state();
-            let at = owner(&state.open, key);
-            (at, state.open[at].bucket.is_full())
+            let at = state.open.owner(&key);
+            (at, state.open.bucket(at).is_full())
         };
         if is_full {
             self.flush_full(at)?;
@@ -935,10 +924,10 @@ impl Store {
         let state = self.state();
         let mut room = BTreeMap::new();
         for (before, record) in records.iter().enumerate() {
-            let at = owner(&state.open, parts(record).0);
+            let at = state.open.owner(&parts(record).0);
             let room = room
                 .entry(at)
-                .or_insert_with(|| self.bucket_capacity - state.open[at].bucket.len());
+                .or_insert_with(|| state.open.capacity() - state.open.bucket(at).len());
             if *room == 0 {
                 return before;
             }
@@ -1031,15 +1020,15 @@ impl Store {
             // One change under the lock: a reader sees the store before
             // this write or after it.
             let mut state = self.state_mut();
-            let at = owner(&state.open, key);
-            let bucket = &mut state.open[at].bucket;
-            match value {
-                Some(value) => bucket.insert(key, sequence, value),
-                None => bucket.delete(key, sequence),
+            // The full bucket stays in its place until its file is
+            // complete: see `Store::write`.
+            let at = match value {
+                Some(value) => state.open.add_put(key, sequence, value),
+                None => state.open.add_delete(key, sequence),
             }
             .expect("the open bucket has room");
             state.last_sequence = sequence;
-            (at, state.open[at].bucket.is_full())
+            (at, state.open.bucket(at).is_full())
         };
         if is_full {
             self.flush_full(at)?;
@@ -1098,10 +1087,10 @@ impl Store {
     fn snapshot(&self, range: &Interval) -> Snapshot {
         let state = self.state();
         let mut newest = Newest::new();
-        for open in &state.open {
-            if open.range.overlaps(range) {
-                collect_newest(&mut newest, &open.bucket, range);
-            }
+        // The open buckets whose ranges reach into the range: from the
+        // owner of its low end to the owner of its high end.
+        for at in state.open.owner(range.low())..=state.open.owner(range.high()) {
+            collect_newest(&mut newest, state.open.bucket(at), range);
         }
         Snapshot {
             newest,
@@ -1179,9 +1168,9 @@ impl Store {
     /// on: the lock of the state is held only for the moments in which an
     /// open bucket is replaced by its file.
     fn save_point(&self, writer: &mut Writer) -> Result<(), Error> {
-        let open_buckets = self.state().open.len();
+        let open_buckets = self.state().open.count();
         for at in 0..open_buckets {
-            self.write(at)?;
+            self.write(at, false)?;
         }
         for path in self.written_since_save_point(writer) {
             // Opened for writing: Windows forces a file to disk only then.
@@ -1190,7 +1179,7 @@ impl Store {
         let list = {
             let state = self.state();
             StoreList {
-                open_ranges: state.open.iter().map(|open| open.range).collect(),
+                open_ranges: ranges_of_starts(state.open.starts()),
                 next_bucket_id: state.next_bucket_id,
                 next_sequence: state.last_sequence + 1,
                 buckets: state.buckets.clone(),
@@ -1259,11 +1248,11 @@ impl Store {
             }
         }
         let state = self.state();
-        let entries_in_memory: usize = state.open.iter().map(|open| open.bucket.len()).sum();
+        let entries_in_memory: usize = state.open.buckets().iter().map(Bucket::len).sum();
         Ok(Stats {
             bucket_files: state.buckets.len() as u64,
             bytes_on_disk,
-            open_buckets: state.open.len() as u64,
+            open_buckets: state.open.count() as u64,
             entries_in_memory: entries_in_memory as u64,
             log_bytes: writer.log.file_len(),
             next_sequence: state.last_sequence + 1,
@@ -1301,56 +1290,45 @@ impl Store {
     /// empty open buckets take the halves. Otherwise the bucket starts empty
     /// again with the same range.
     fn flush_full(&self, at: usize) -> Result<(), Error> {
-        let Some(written) = self.write(at)? else {
-            return Ok(());
-        };
-        let mut state = self.state_mut();
-        if state.open.len() >= self.max_open_buckets {
-            return Ok(());
-        }
-        let Some((lower, upper)) = split(state.open[at].range, &written) else {
-            return Ok(());
-        };
-        state.open[at].range = lower;
-        let upper = OpenBucket {
-            range: upper,
-            bucket: Bucket::new(self.bucket_capacity),
-        };
-        state.open.insert(at + 1, upper);
-        Ok(())
+        self.write(at, true)
     }
 
     /// Writes the open bucket at `at` to its file, adds the range of the
-    /// keys it holds to the index and puts a new empty bucket in its place,
-    /// with the same owned range. Returns the bucket that was written, or
-    /// `None` when the bucket held no entry and nothing was done.
+    /// keys it holds to the index and takes the bucket out of the memory.
+    /// With `split`, empty buckets take its place as
+    /// `OpenBuckets::take_and_split` says: two, each with one half of the
+    /// owned range, or one. Without it, one empty bucket with the same
+    /// owned range. Nothing is done when the bucket holds no entry.
     ///
     /// The file is written while the bucket is still open, and readers are
     /// not held up by that: the lock of the state is only shared then. When
     /// the file is complete, the bucket leaves the memory and its file
     /// enters the index in one step under the lock, so a reader finds every
     /// entry in exactly one of the two.
-    fn write(&self, at: usize) -> Result<Option<Bucket>, Error> {
+    fn write(&self, at: usize, split: bool) -> Result<(), Error> {
         let (id, interval) = {
             // Only the thread with the writer lock changes the state, and
             // that is this thread: the bucket is the same after this block.
             let state = self.state();
-            let Some(interval) = state.open[at].bucket.interval() else {
-                return Ok(None);
+            let Some(interval) = state.open.bucket(at).interval() else {
+                return Ok(());
             };
             let id = BucketId(state.next_bucket_id);
             // No file is there under this id: `open` removed the bucket
             // files that the list did not name.
-            write_bucket_file(self.bucket_path(id), &state.open[at].bucket)?;
+            write_bucket_file(self.bucket_path(id), state.open.bucket(at))?;
             (id, interval)
         };
         let mut state = self.state_mut();
         state.index.insert(interval, id);
         state.buckets.push((id, interval));
-        let empty = Bucket::new(self.bucket_capacity);
-        let written = mem::replace(&mut state.open[at].bucket, empty);
+        if split {
+            state.open.take_and_split(at);
+        } else {
+            state.open.take(at);
+        }
         state.next_bucket_id += 1;
-        Ok(Some(written))
+        Ok(())
     }
 
     /// The path of the file of the bucket `id`.
@@ -1362,14 +1340,6 @@ impl Store {
 /// What a panic says when a thread panicked while it held a lock of the
 /// store.
 const LOCK_POISONED: &str = "a thread panicked while it changed the store";
-
-/// The position in `open`, the open buckets of a store, of the one that
-/// owns `key`.
-fn owner(open: &[OpenBucket], key: u64) -> usize {
-    // The ranges are in ascending order and the first starts at 0, so
-    // the owner is the last bucket whose range starts at or below the key.
-    open.partition_point(|open| *open.range.low() <= key) - 1
-}
 
 /// Adds `records` to the log, with one write to the file.
 fn append_to_log(writer: &mut Writer, records: &[LogRecord]) -> Result<(), Error> {
@@ -1406,38 +1376,6 @@ fn parts(record: &LogRecord) -> (u64, u64, Option<&[u8]>) {
         } => (*key, *sequence, Some(value.as_slice())),
         LogRecord::Delete { key, sequence } => (*key, *sequence, None),
     }
-}
-
-/// The range of an open bucket that owns every key.
-fn every_key() -> Interval {
-    Interval::new(0, u64::MAX).expect("0 is not above the highest key")
-}
-
-/// Splits `range`, the range an open bucket owned, in two at the median of
-/// the keys the bucket held. The two halves do not overlap and together
-/// cover `range`. Returns `None` when all keys of the bucket are equal, or
-/// when it holds none: then the range is not split.
-///
-/// With the keys in ascending order, the median is the key in the middle,
-/// the upper one of the two when the number of keys is even. The upper half
-/// starts at the median, so about half of the entries fall in each half.
-/// When the median is the lowest key, the upper half starts at the next key
-/// above it instead, so that the lower half is not left without a key.
-fn split(range: Interval, bucket: &Bucket) -> Option<(Interval, Interval)> {
-    let mut keys: Vec<u64> = bucket.entries().iter().map(|entry| *entry.key()).collect();
-    keys.sort_unstable();
-    let lowest = *keys.first()?;
-    let median = keys[keys.len() / 2];
-    let start = if median > lowest {
-        median
-    } else {
-        keys.into_iter().find(|&key| key > lowest)?
-    };
-    // The keys are in the range, so the start of the upper half is above
-    // the low end of the range and not above its high end.
-    let lower = Interval::new(*range.low(), start - 1)?;
-    let upper = Interval::new(start, *range.high())?;
-    Some((lower, upper))
 }
 
 /// The name of the file of the bucket `id`.
@@ -1827,7 +1765,7 @@ mod tests {
         closed_store(&folder);
 
         let store = open_with_capacity(&folder, 2);
-        assert!(store.state().open[0].bucket.is_empty());
+        assert!(store.state().open.bucket(0).is_empty());
         assert_eq!(store.state().next_bucket_id, 3);
         assert_eq!(store.state().last_sequence, 3);
         assert_eq!(store.state().index.len(), 2);
@@ -2082,7 +2020,7 @@ mod tests {
         assert_eq!(entries_of(&folder, "bucket-000003"), [(10, 4), (70, 5)]);
         assert_eq!(store.state().next_bucket_id, 4);
         assert_eq!(store.state().last_sequence, 6);
-        assert_eq!(store.state().open[0].bucket.len(), 1);
+        assert_eq!(store.state().open.bucket(0).len(), 1);
         store.put(40, b"v40").expect("put");
         assert_eq!(entries_of(&folder, "bucket-000004"), [(80, 6), (40, 7)]);
         store.close().expect("close");
@@ -2141,7 +2079,7 @@ mod tests {
         // number was used.
         assert_eq!(log_bytes(&folder), log_before);
         assert_eq!(store.state().last_sequence, 1);
-        assert_eq!(store.state().open[0].bucket.len(), 1);
+        assert_eq!(store.state().open.bucket(0).len(), 1);
         assert_eq!(files(&folder), [] as [&str; 0]);
         assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
         assert_eq!(store.get(2).expect("get"), None);
@@ -2562,7 +2500,7 @@ mod tests {
         assert_eq!(entries_of(&folder, "bucket-000002"), [(1, 5), (2, 7)]);
         assert_eq!(entries_of(&folder, "bucket-000003"), [(50, 6), (60, 8)]);
         assert_eq!(owned(&store), [range(0, 29), range(30, u64::MAX)]);
-        assert!(store.state().open.iter().all(|open| open.bucket.is_empty()));
+        assert!(store.state().open.buckets().iter().all(Bucket::is_empty));
         assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
         assert!(store.written_since_save_point(&store.writer()).is_empty());
         let list = read_store_list(folder.path()).expect("read the list");
@@ -2622,7 +2560,7 @@ mod tests {
         assert_eq!(entries_of(&folder, "bucket-000001"), [(10, 1), (20, 2)]);
         assert_eq!(entries_of(&folder, "bucket-000002"), [(5, 3), (10, 5)]);
         assert_eq!(owned(&store), ranges);
-        assert_eq!(store.state().open[1].bucket.len(), 1);
+        assert_eq!(store.state().open.bucket(1).len(), 1);
         assert_eq!(store.state().next_bucket_id, 3);
         assert_eq!(store.state().last_sequence, 5);
         assert_eq!(
@@ -2656,7 +2594,7 @@ mod tests {
         let store = open_with_capacity(&folder, 2);
         assert_eq!(store.counts().log_records_applied, 0);
         assert_eq!(contents(&folder), before);
-        assert!(store.state().open[0].bucket.is_empty());
+        assert!(store.state().open.bucket(0).is_empty());
         assert_eq!(store.state().next_bucket_id, 3);
         assert_eq!(store.state().last_sequence, 3);
 
@@ -2666,7 +2604,7 @@ mod tests {
         assert_eq!(logged(&folder).len(), 4);
         let store = open_with_capacity(&folder, 2);
         assert_eq!(store.counts().log_records_applied, 1);
-        assert_eq!(store.state().open[0].bucket.len(), 1);
+        assert_eq!(store.state().open.bucket(0).len(), 1);
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
             pairs(&[(10, "v10"), (20, "v20"), (30, "v30"), (40, "v40")])
@@ -2722,7 +2660,7 @@ mod tests {
         for name in not_ours {
             assert_eq!(fs::read(folder.path().join(name)).expect("read"), b"mine");
         }
-        assert_eq!(store.state().open[0].bucket.len(), 2);
+        assert_eq!(store.state().open.bucket(0).len(), 2);
         assert_eq!(store.state().next_bucket_id, 3);
         assert_eq!(store.scan(range(0, u64::MAX)).expect("scan").len(), 5);
     }
@@ -3022,7 +2960,7 @@ mod tests {
         store.put(15, b"c").expect("put");
         store.put(40, b"d").expect("put");
         assert_eq!(store.state().index.len(), 2);
-        assert!(store.state().open[0].bucket.is_empty());
+        assert!(store.state().open.bucket(0).is_empty());
 
         let search = |low, high| {
             store
@@ -3094,7 +3032,7 @@ mod tests {
         store.put(2, b"two").expect("put");
         store.put(1, b"new").expect("put");
         assert_eq!(files(&folder), [] as [&str; 0]);
-        assert_eq!(store.state().open[0].bucket.len(), 3);
+        assert_eq!(store.state().open.bucket(0).len(), 3);
         assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
         assert_eq!(store.get(2).expect("get"), Some(b"two".to_vec()));
     }
@@ -3108,7 +3046,7 @@ mod tests {
         store.put(1, b"new").expect("put");
         assert_eq!(files(&folder), ["bucket-000001"]);
         assert_eq!(values_in_file(&folder, "bucket-000001", 1), [b"old"]);
-        let newest = store.state().open[0].bucket.get(&1).cloned();
+        let newest = store.state().open.bucket(0).get(&1).cloned();
         let newest = newest.expect("an entry");
         assert_eq!((newest.value(), newest.sequence()), (Some(&b"new"[..]), 3));
         assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
@@ -3125,7 +3063,7 @@ mod tests {
         assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
         assert_eq!(values_in_file(&folder, "bucket-000001", 1), [b"old"]);
         assert_eq!(values_in_file(&folder, "bucket-000002", 1), [b"new"]);
-        assert!(store.state().open[0].bucket.is_empty());
+        assert!(store.state().open.bucket(0).is_empty());
         assert_eq!(store.get(1).expect("get"), Some(b"new".to_vec()));
     }
 
@@ -3178,7 +3116,7 @@ mod tests {
         store.put(1, b"one").expect("put");
         store.put(2, b"two").expect("put");
         store.put(9, b"nine").expect("put");
-        assert_eq!(store.state().open[0].bucket.len(), 1);
+        assert_eq!(store.state().open.bucket(0).len(), 1);
         assert_eq!(store.get(1).expect("get"), Some(b"one".to_vec()));
 
         // Without the file the flushed entries are gone, the others are not.
@@ -3200,7 +3138,7 @@ mod tests {
             files(&folder),
             ["bucket-000001", "bucket-000002", "bucket-000003"]
         );
-        assert!(store.state().open[0].bucket.is_empty());
+        assert!(store.state().open.bucket(0).is_empty());
 
         assert_eq!(store.get(7).expect("get"), Some(b"seven again".to_vec()));
         assert_eq!(store.get(3).expect("get"), Some(b"three".to_vec()));
@@ -3227,7 +3165,7 @@ mod tests {
             store.put(key, format!("v{key}").as_bytes()).expect("put");
         }
         assert_eq!(files(folder), ["bucket-000001", "bucket-000002"]);
-        assert_eq!(store.state().open[0].bucket.len(), 1);
+        assert_eq!(store.state().open.bucket(0).len(), 1);
         store
     }
 
@@ -3326,7 +3264,7 @@ mod tests {
             store.put(key, value.as_bytes()).expect("put");
         }
         assert_eq!(files(&folder).len(), 3);
-        assert_eq!(store.state().open[0].bucket.len(), 1);
+        assert_eq!(store.state().open.bucket(0).len(), 1);
 
         assert_eq!(
             store.scan(range(0, u64::MAX)).expect("scan"),
@@ -3402,7 +3340,7 @@ mod tests {
 
     /// The ranges the open buckets own, in the order the store keeps them.
     fn owned(store: &Store) -> Vec<Interval> {
-        store.state().open.iter().map(|open| open.range).collect()
+        ranges_of_starts(store.state().open.starts())
     }
 
     /// Fails unless the owned ranges cover every key, without overlap.
@@ -3415,23 +3353,14 @@ mod tests {
         }
     }
 
-    /// A bucket with these keys, in this order.
-    fn bucket_of(keys: &[u64]) -> Bucket {
-        let mut bucket = Bucket::new(keys.len().max(1));
-        for (position, &key) in keys.iter().enumerate() {
-            bucket.insert(key, position as u64 + 1, b"v").expect("room");
-        }
-        bucket
-    }
-
     #[test]
     fn a_new_store_has_one_open_bucket_that_owns_every_key() {
         let folder = folder();
         let store = open(&folder);
-        assert_eq!(store.max_open_buckets, 16);
+        assert_eq!(store.state().open.max_open(), 16);
         assert_eq!(owned(&store), [range(0, u64::MAX)]);
-        assert_eq!(owner(&store.state().open, 0), 0);
-        assert_eq!(owner(&store.state().open, u64::MAX), 0);
+        assert_eq!(store.state().open.owner(&0), 0);
+        assert_eq!(store.state().open.owner(&u64::MAX), 0);
     }
 
     #[test]
@@ -3443,52 +3372,6 @@ mod tests {
         };
         let result = Store::open_with(folder.path(), options);
         assert!(matches!(result, Err(Error::ZeroMaxOpenBuckets)));
-    }
-
-    #[test]
-    fn split_cuts_the_range_at_the_median_of_the_keys() {
-        let all = range(0, u64::MAX);
-        // An even number of keys: the upper of the two in the middle.
-        assert_eq!(
-            split(all, &bucket_of(&[40, 10, 30, 20])),
-            Some((range(0, 29), range(30, u64::MAX)))
-        );
-        // An odd number of keys: the one in the middle.
-        assert_eq!(
-            split(range(5, 99), &bucket_of(&[50, 7, 9])),
-            Some((range(5, 8), range(9, 99)))
-        );
-        // Keys at both ends of the range.
-        assert_eq!(
-            split(range(5, 6), &bucket_of(&[6, 5])),
-            Some((range(5, 5), range(6, 6)))
-        );
-        assert_eq!(
-            split(all, &bucket_of(&[u64::MAX, 0])),
-            Some((range(0, u64::MAX - 1), range(u64::MAX, u64::MAX)))
-        );
-        // A key that is there several times counts every time.
-        assert_eq!(
-            split(all, &bucket_of(&[1, 8, 8, 8, 9])),
-            Some((range(0, 7), range(8, u64::MAX)))
-        );
-    }
-
-    #[test]
-    fn split_starts_the_upper_half_above_a_median_that_is_the_lowest_key() {
-        assert_eq!(
-            split(range(0, 99), &bucket_of(&[3, 3, 7, 3, 9])),
-            Some((range(0, 6), range(7, 99)))
-        );
-    }
-
-    #[test]
-    fn split_does_nothing_when_all_keys_are_equal() {
-        let all = range(0, u64::MAX);
-        assert_eq!(split(all, &bucket_of(&[7, 7, 7])), None);
-        assert_eq!(split(all, &bucket_of(&[7])), None);
-        assert_eq!(split(all, &bucket_of(&[0, 0])), None);
-        assert_eq!(split(all, &bucket_of(&[])), None);
     }
 
     #[test]
@@ -3506,7 +3389,7 @@ mod tests {
             [(40, 1), (10, 2), (30, 3), (20, 4)]
         );
         assert_eq!(owned(&store), [range(0, 29), range(30, u64::MAX)]);
-        assert!(store.state().open.iter().all(|open| open.bucket.is_empty()));
+        assert!(store.state().open.buckets().iter().all(Bucket::is_empty));
         assert_eq!(store.state().next_bucket_id, 2);
     }
 
@@ -3518,17 +3401,17 @@ mod tests {
             store.put(key, b"value").expect("put");
         }
         assert_eq!(owned(&store), [range(0, 29), range(30, u64::MAX)]);
-        assert_eq!(owner(&store.state().open, 0), 0);
-        assert_eq!(owner(&store.state().open, 29), 0);
-        assert_eq!(owner(&store.state().open, 30), 1);
-        assert_eq!(owner(&store.state().open, u64::MAX), 1);
+        assert_eq!(store.state().open.owner(&0), 0);
+        assert_eq!(store.state().open.owner(&29), 0);
+        assert_eq!(store.state().open.owner(&30), 1);
+        assert_eq!(store.state().open.owner(&u64::MAX), 1);
 
         for key in [29u64, 30, 0, u64::MAX, 5] {
             store.put(key, b"value").expect("put");
         }
         let keys_of = |at: usize| -> Vec<u64> {
             let state = store.state();
-            let entries = state.open[at].bucket.entries();
+            let entries = state.open.bucket(at).entries();
             entries.iter().map(|entry| *entry.key()).collect()
         };
         assert_eq!(keys_of(0), [29, 0, 5]);
@@ -3557,7 +3440,7 @@ mod tests {
         }
         assert_eq!(files(&folder), ["bucket-000001"]);
         assert_eq!(owned(&store), [range(0, u64::MAX)]);
-        assert!(store.state().open[0].bucket.is_empty());
+        assert!(store.state().open.bucket(0).is_empty());
         // The next full bucket has two keys, and is split.
         for key in [7u64, 7, 9] {
             store.put(key, b"value").expect("put");
@@ -3581,7 +3464,7 @@ mod tests {
         }
         assert_eq!(files(&folder).len(), 6);
         assert_eq!(owned(&store), three);
-        assert!(store.state().open.iter().all(|open| open.bucket.is_empty()));
+        assert!(store.state().open.buckets().iter().all(Bucket::is_empty));
     }
 
     #[test]
@@ -3613,13 +3496,13 @@ mod tests {
             };
             store.put(key, b"value").expect("put");
             assert_every_key_has_one_owner(&store);
-            assert!(store.state().open.len() <= 8);
-            for open in &store.state().open {
-                let entries = open.bucket.entries();
-                assert!(entries.iter().all(|entry| open.range.contains(entry.key())));
+            assert!(store.state().open.count() <= 8);
+            for (range, bucket) in owned(&store).iter().zip(store.state().open.buckets()) {
+                let entries = bucket.entries();
+                assert!(entries.iter().all(|entry| range.contains(entry.key())));
             }
         }
-        assert_eq!(store.state().open.len(), 8);
+        assert_eq!(store.state().open.count(), 8);
     }
 
     #[test]
@@ -3695,12 +3578,12 @@ mod tests {
         let store = open_with_buckets(&folder, 2, 3);
         let three = [range(0, 19), range(20, 39), range(40, u64::MAX)];
         assert_eq!(owned(&store), three);
-        assert!(store.state().open.iter().all(|open| open.bucket.is_empty()));
+        assert!(store.state().open.buckets().iter().all(Bucket::is_empty));
         store.put(25, b"value").expect("put");
         store.put(19, b"value").expect("put");
-        assert_eq!(store.state().open[0].bucket.len(), 1);
-        assert_eq!(store.state().open[1].bucket.len(), 1);
-        assert_eq!(store.state().open[2].bucket.len(), 0);
+        assert_eq!(store.state().open.bucket(0).len(), 1);
+        assert_eq!(store.state().open.bucket(1).len(), 1);
+        assert_eq!(store.state().open.bucket(2).len(), 0);
         // At the limit a full bucket is written and no range is split.
         store.put(39, b"value").expect("put");
         assert_eq!(entries_of(&folder, "bucket-000005"), [(25, 7), (39, 9)]);
@@ -3840,24 +3723,24 @@ mod tests {
         for key in [10u64, 20, 30, 40] {
             store.put(key, b"value").expect("put");
         }
-        assert_eq!(store.state().open.len(), 2);
-        assert_eq!(*store.state().open[1].range.low(), 30);
+        assert_eq!(store.state().open.count(), 2);
+        assert_eq!(*owned(&store)[1].low(), 30);
 
         store.delete(40).expect("delete");
         store.delete(10).expect("delete");
         assert_eq!(store.state().last_sequence, 6);
-        let lower = store.state().open[0].bucket.entries().to_vec();
+        let lower = store.state().open.bucket(0).entries().to_vec();
         assert_eq!(lower.len(), 1);
         assert_eq!((*lower[0].key(), lower[0].sequence()), (10, 6));
         assert!(lower[0].is_delete());
-        let upper = store.state().open[1].bucket.entries().to_vec();
+        let upper = store.state().open.bucket(1).entries().to_vec();
         assert_eq!(upper.len(), 1);
         assert_eq!((*upper[0].key(), upper[0].sequence()), (40, 5));
         assert!(upper[0].is_delete());
 
         // A put after the deletes goes on with the sequence numbers.
         store.put(10, b"again").expect("put");
-        assert_eq!(store.state().open[0].bucket.entries()[1].sequence(), 7);
+        assert_eq!(store.state().open.bucket(0).entries()[1].sequence(), 7);
     }
 
     #[test]
@@ -3872,13 +3755,13 @@ mod tests {
         // The delete of a key in a file goes into the open bucket.
         store.delete(1).expect("delete");
         assert_eq!(files(&folder), ["bucket-000001"]);
-        assert_eq!(store.state().open[0].bucket.len(), 1);
+        assert_eq!(store.state().open.bucket(0).len(), 1);
         assert_eq!(store.get(1).expect("get"), None);
 
         // A second delete fills the bucket, and it is written.
         store.delete(7).expect("delete");
         assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
-        assert!(store.state().open[0].bucket.is_empty());
+        assert!(store.state().open.bucket(0).is_empty());
         assert_eq!(entries_of(&folder, "bucket-000002"), [(1, 3), (7, 4)]);
         assert_eq!(deletes_of(&folder, "bucket-000002"), [true, true]);
         assert_eq!(deletes_of(&folder, "bucket-000001"), [false, false]);
@@ -3914,7 +3797,7 @@ mod tests {
 
         // The put is in a file, the delete in the open bucket.
         store.delete(2).expect("delete");
-        assert_eq!(store.state().open[0].bucket.len(), 1);
+        assert_eq!(store.state().open.bucket(0).len(), 1);
         assert_eq!(store.get(2).expect("get"), None);
         assert_eq!(store.scan(all).expect("scan"), []);
 
@@ -3922,7 +3805,7 @@ mod tests {
         store.put(3, b"three").expect("put");
         store.put(4, b"four").expect("put");
         assert_eq!(files(&folder), ["bucket-000001", "bucket-000002"]);
-        assert!(store.state().open[0].bucket.is_empty());
+        assert!(store.state().open.bucket(0).is_empty());
         assert_eq!(store.get(2).expect("get"), None);
         assert_eq!(
             store.scan(all).expect("scan"),
@@ -3957,7 +3840,7 @@ mod tests {
         store.put(6, b"six").expect("put");
         store.delete(6).expect("delete");
         store.delete(6).expect("delete again");
-        assert_eq!(store.state().open[0].bucket.len(), 4);
+        assert_eq!(store.state().open.bucket(0).len(), 4);
         assert_eq!(store.state().last_sequence, 4);
         assert_eq!(store.get(5).expect("get"), None);
         assert_eq!(store.get(6).expect("get"), None);
@@ -4418,7 +4301,7 @@ mod tests {
         for key in [20u64, 40, 50, 60, 5, 25, 35, 45] {
             store.put(key, b"later").expect("put");
         }
-        assert!(store.state().open.len() > 1);
+        assert!(store.state().open.count() > 1);
         assert!(store.counts().bucket_files > 4);
         assert!(folder.path().join(store_list::FILE_NAME).is_file());
 
@@ -4530,7 +4413,7 @@ mod tests {
         });
         // Flushes, splits and save points happened while the readers read.
         assert!(store.counts().bucket_files >= WRITES / 2);
-        assert!(store.state().open.len() > 1);
+        assert!(store.state().open.count() > 1);
         assert_eq!(log_bytes(&folder).len(), EMPTY_LOG_LEN);
     }
 
@@ -4626,8 +4509,10 @@ mod tests {
             ];
             assert_eq!(logged(&folder), records);
             assert_eq!(store.state().last_sequence, 6);
-            let sequences: Vec<u64> = store.state().open[0]
-                .bucket
+            let sequences: Vec<u64> = store
+                .state()
+                .open
+                .bucket(0)
                 .entries()
                 .iter()
                 .map(|entry| entry.sequence())
