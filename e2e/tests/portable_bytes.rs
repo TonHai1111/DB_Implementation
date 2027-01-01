@@ -6,15 +6,17 @@
 //! read store files, `pli-engine` and `pli-local`: every file under their
 //! `src/` folders, the unit tests in them included. A number goes into a
 //! file through `to_le_bytes` and comes out through `from_le_bytes`, on a
-//! `u32` or a `u64`. What is refused:
+//! `u32`, a `u64` or an `i64`. A floating-point number goes through
+//! `to_bits` and `from_bits`, as a `u64`. What is refused:
 //!
 //! - the byte order of the machine: `to_ne_bytes`, `from_ne_bytes`;
 //! - a `usize` or an `isize` written or read as it is, since its size is
 //!   that of the machine: `usize::from_le_bytes`, a length such as
 //!   `value.len().to_le_bytes()`, a number cast with `as usize` and
 //!   written; a length is cast to a `u64` or a `u32` first;
-//! - a number read that is not a `u32` or a `u64`, and big-endian byte
-//!   order, which no format of a store uses;
+//! - a number read that is not a `u32`, a `u64` or an `i64`, an `f64`
+//!   among them, and big-endian byte order, which no format of a store
+//!   uses;
 //! - the bytes of a value in memory, used as they are: `transmute`,
 //!   `align_to`, `from_raw_parts`, and the size of a `usize`.
 //!
@@ -58,9 +60,9 @@ fn problems_in(source: &str) -> Vec<String> {
         // fixed size.
         for (at, _) in dense.match_indices("::from_le_bytes") {
             let before = &dense[..at];
-            if !(before.ends_with("u32") || before.ends_with("u64")) {
+            if !(before.ends_with("u32") || before.ends_with("u64") || before.ends_with("i64")) {
                 problems.push(format!(
-                    "line {}: a number read that is not a u32 or a u64: {}",
+                    "line {}: a number read that is not a u32, a u64 or an i64: {}",
                     number + 1,
                     line.trim()
                 ));
@@ -106,6 +108,10 @@ fn the_check_finds_what_it_refuses() {
         "let (_, numbers, _) = unsafe { bytes.align_to::<u64>() };",
         "let bytes = unsafe { std::slice::from_raw_parts(pointer, 8) };",
         "let count = u16::from_le_bytes(two);",
+        "let count = i32::from_le_bytes(four);",
+        "let number = f64::from_le_bytes(eight);",
+        "let number = i64::from_ne_bytes(eight);",
+        "let number = i64::from_be_bytes(eight);",
         "let count = <[u8; 8]>::from_le_bytes(eight);",
         "bytes.extend_from_slice(&count.to_be_bytes());",
         "let count = u64::from_be_bytes(eight);",
@@ -119,6 +125,11 @@ fn the_check_finds_what_it_refuses() {
         "u64::from_le_bytes(bytes[at..at + 8].try_into().expect(\"eight bytes\"))",
         "let capacity = usize::try_from(count).map_err(|_| BucketFileError::Truncated)?;",
         "const HEADER_LEN: usize = MARKER.len() + 4 + 8;",
+        "bytes.extend_from_slice(&(-7i64).to_le_bytes());",
+        "let number = i64::from_le_bytes(eight);",
+        "i64::from_le_bytes(bytes[at..at + 8].try_into().expect(\"eight bytes\"))",
+        "bytes.extend_from_slice(&number.to_bits().to_le_bytes());",
+        "let number = f64::from_bits(u64::from_le_bytes(eight));",
     ] {
         assert_eq!(problems_in(good), Vec::<String>::new(), "{good}");
     }

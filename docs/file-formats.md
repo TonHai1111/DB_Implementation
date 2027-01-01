@@ -19,13 +19,16 @@ when, and what `Store::open` does with each.
 ## On every machine
 
 A store folder written on one machine is read on every other. Every number
-in a file has a fixed size, a `u8`, a `u32` or a `u64`, and is in
-little-endian byte order, whatever the machine. No code that writes or reads
+in a file has a fixed size, a `u8`, a `u32`, a `u64` or an `i64`, and is in
+little-endian byte order, whatever the machine. A floating-point number is
+written as the `u64` of its bits (`to_bits`) and read back through
+`from_bits`. No code that writes or reads
 a store file uses the byte order of the machine (`to_ne_bytes`,
 `from_ne_bytes`) or a number whose size is that of the machine (a `usize`
 written as it is): a length is written as a `u64`, or as a `u32` in the log.
 `e2e/tests/portable_bytes.rs` checks the source of `pli-engine` and
-`pli-local` for this.
+`pli-local` for this: a number that is read is a `u32`, a `u64` or an `i64`,
+and nothing else, an `f64` read from bytes as it is included, is accepted.
 
 ## The rule for a change of a format
 
