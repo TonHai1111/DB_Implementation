@@ -2,7 +2,7 @@
 //!
 //! The engine computes it 8 bytes in one step, with tables. This test has a
 //! CRC-32 of its own, computed one bit at a time, and checks the files of
-//! real stores with it: the kept stores under `e2e/tests/data/`, which were
+//! real stores with it: the kept stores under `e2e/tests/data/`, two of which were
 //! written before the engine had tables, and a store written now. A bucket
 //! file and the file `store-list` end with the checksum of all the bytes
 //! before it, four bytes, a `u32` in little-endian byte order.
@@ -116,17 +116,18 @@ fn value_at(index: u64) -> Vec<u8> {
 }
 
 /// The position of a byte of a value in the middle of a bucket file of
-/// version 2: the byte at the middle when that is inside a value, and the
+/// version 3 with `u64` keys: the byte at the middle when that is inside a value, and the
 /// first byte of the next value that is not empty otherwise. A changed byte
 /// of a value leaves the file whole, so only its checksum can tell.
 fn value_byte_in_the_middle(bytes: &[u8]) -> usize {
     let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
     assert_eq!(&bytes[..8], b"PLIBUCKT");
-    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
-    let count = u64_at(12);
+    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 3);
+    assert_eq!(bytes[12], 1, "the key type is u64");
+    let count = u64_at(13);
     let middle = bytes.len() / 2;
-    // After the marker, the version and the count of entries.
-    let mut at = 20;
+    // After the marker, the version, the key type and the count of entries.
+    let mut at = 21;
     for _ in 0..count {
         // The key, the sequence number and the kind: 0 is a put.
         let kind = bytes[at + 16];
@@ -149,8 +150,13 @@ fn the_files_of_the_kept_stores_hold_the_crc_32_computed_bit_by_bit() {
         .filter(|name| data_folder().join(name).is_dir())
         .collect();
     assert!(
-        stores.len() >= 2,
+        stores.len() >= 3,
         "the kept stores are there, found {stores:?}"
+    );
+    // The one with bucket files of version 3 is among them.
+    assert!(
+        stores.contains(&"store-bucket-3-list-2-log-1".to_string()),
+        "found {stores:?}"
     );
     for store in stores {
         let folder = data_folder().join(&store);

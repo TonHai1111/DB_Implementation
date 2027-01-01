@@ -1,6 +1,8 @@
 //! The kept stores: store folders that were written once, are committed
 //! under `e2e/tests/data/`, and must be read by every build on every system.
-//! One is in the formats of today and one in the formats of milestone 1.
+//! One is in the formats of today, one in the formats of issue 47, from
+//! before a bucket file named its key type, and one in the formats of
+//! milestone 1.
 //!
 //! Each folder is copied to a temporary folder and the copy is opened, so
 //! this test never writes into the repository. Every key and a scan of the
@@ -14,10 +16,16 @@ use std::path::{Path, PathBuf};
 
 use pli_local::{check, Interval, Store};
 
+/// Written by the code of issue 110: bucket files of version 3, which name
+/// the key type `u64`, with puts and deletes, a list of version 2, and a
+/// log of version 1 that holds writes which are in no bucket file, as a
+/// store has after a crash.
+const TODAY: &str = "store-bucket-3-list-2-log-1";
+
 /// Written by the code of issue 47: bucket files of version 2 with puts and
 /// deletes, a list of version 2, and a log of version 1 that holds writes
 /// which are in no bucket file, as a store has after a crash.
-const TODAY: &str = "store-bucket-2-list-2-log-1";
+const ISSUE_47: &str = "store-bucket-2-list-2-log-1";
 
 /// In the formats of milestone 1: bucket files of version 1 and a list of
 /// version 2, with no log.
@@ -107,12 +115,55 @@ fn the_store_in_the_formats_of_today_is_read() {
         ]
     );
     for bucket in 1..=4 {
-        assert_eq!(version_of(&kept.join(format!("bucket-{bucket:06}"))), 2);
+        let path = kept.join(format!("bucket-{bucket:06}"));
+        assert_eq!(version_of(&path), 3);
+        // The byte after the format version is the key type: 1, `u64`.
+        assert_eq!(fs::read(&path).expect("the file is read")[12], 1);
     }
     assert_eq!(version_of(&kept.join("store-list")), 2);
     assert_eq!(version_of(&kept.join("store-log")), 1);
 
     let copy = copy_of(TODAY);
+    let expected: [(u64, &[u8]); 9] = [
+        (0, b"zero"),
+        (7, b""),
+        (150, b"one fifty"),
+        (250, b"two\r\nfifty"),
+        (300, b"three hundred again"),
+        (500, b"five hundred again"),
+        (700, b"seven hundred"),
+        (1 << 63, &[0x00, 0xFF, 0x0D, 0x0A]),
+        (u64::MAX, b"the highest key"),
+    ];
+    // 100, 200 and 400 were put and deleted, 999 was deleted and never put,
+    // and the others were never written. The deletes of 200 and 400 are in
+    // bucket files. The log holds five records that are in no bucket file:
+    // the puts of 700, 500 and 150 and the deletes of 100 and 999.
+    assert_holds(copy.path(), &expected, &[1, 100, 200, 400, 999, 1000], 5);
+}
+
+#[test]
+fn the_store_in_the_formats_of_issue_47_is_read() {
+    let kept = data_folder().join(ISSUE_47);
+    assert_eq!(
+        file_names(&kept),
+        [
+            "bucket-000001",
+            "bucket-000002",
+            "bucket-000003",
+            "bucket-000004",
+            "lock",
+            "store-list",
+            "store-log",
+        ]
+    );
+    for bucket in 1..=4 {
+        assert_eq!(version_of(&kept.join(format!("bucket-{bucket:06}"))), 2);
+    }
+    assert_eq!(version_of(&kept.join("store-list")), 2);
+    assert_eq!(version_of(&kept.join("store-log")), 1);
+
+    let copy = copy_of(ISSUE_47);
     let expected: [(u64, &[u8]); 9] = [
         (0, b"zero"),
         (5, b""),

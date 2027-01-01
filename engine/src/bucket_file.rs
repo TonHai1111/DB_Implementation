@@ -13,27 +13,34 @@
 //! never a half-written file under the real name. A later write of the same
 //! file replaces what was left.
 //!
-//! The format has two versions. New files are written as version 2. A
-//! version 1 file is still read.
+//! The format has three versions. New files are written as version 3. A
+//! file of version 1 or 2 is still read, as a file of `u64` keys.
 //!
-//! # The file format, version 2
+//! # The file format, version 3
 //!
 //! Every number has a fixed size and is in little-endian byte order.
 //!
 //! ```text
 //! bytes      what
 //! 8          the marker: the ASCII text "PLIBUCKT"
-//! 4          the format version, u32: 2
+//! 4          the format version, u32: 3
+//! 1          the key type of the file, u8: the number `KeyType::tag` gives
 //! 8          the number of entries, u64
 //! ...        the entries, one after the other, in arrival order
 //! 4          the checksum, u32: the CRC-32 of every byte before it
 //! ```
 //!
+//! The key types and their numbers are 1 for `u64`, 2 for `i64`, 3 for
+//! `FloatKey` and 4 for `String`. Every key of a file is of the key type of
+//! the file. The bytes of a key are the ones `Key::write_to` writes: 8 bytes
+//! for a number, and for text its length in bytes, a `u32`, and then its
+//! bytes in UTF-8. The module `key` describes them.
+//!
 //! One entry that is a put:
 //!
 //! ```text
 //! bytes      what
-//! 8          the key, u64
+//! ...        the key, the bytes `Key::write_to` writes
 //! 8          the sequence number, u64
 //! 1          the kind of the entry, u8: 0, a put
 //! 8          the length of the value in bytes, u64
@@ -44,12 +51,49 @@
 //!
 //! ```text
 //! bytes      what
-//! 8          the key, u64
+//! ...        the key, the bytes `Key::write_to` writes
 //! 8          the sequence number, u64
 //! 1          the kind of the entry, u8: 1, a delete
 //! ```
 //!
-//! A file with any other kind in an entry is refused.
+//! A file with any other kind in an entry is refused. So is a file with a
+//! key type that has no number above, a file read as a file of another key
+//! type than its own, and a file with a key whose bytes are not a key: text
+//! that is not UTF-8, or the bits of a "not a number".
+//!
+//! # The file format, version 2
+//!
+//! Version 2 is the format from before a file named its key type. It
+//! differs from version 3 in three things: the format version in the file
+//! is 2, there is no byte for the key type, and every key is a `u64`, 8
+//! bytes. The number of entries follows the format version:
+//!
+//! ```text
+//! bytes      what
+//! 8          the marker: the ASCII text "PLIBUCKT"
+//! 4          the format version, u32: 2
+//! 8          the number of entries, u64
+//! ...        the entries, one after the other, in arrival order
+//! 4          the checksum, u32: the CRC-32 of every byte before it
+//! ```
+//!
+//! One entry that is a put, and one that is a delete:
+//!
+//! ```text
+//! bytes      what
+//! 8          the key, u64
+//! 8          the sequence number, u64
+//! 1          the kind of the entry, u8: 0, a put
+//! 8          the length of the value in bytes, u64
+//! length     the value
+//! ```
+//!
+//! ```text
+//! bytes      what
+//! 8          the key, u64
+//! 8          the sequence number, u64
+//! 1          the kind of the entry, u8: 1, a delete
+//! ```
 //!
 //! # The file format, version 1
 //!
@@ -65,7 +109,7 @@
 //! length     the value
 //! ```
 //!
-//! # Both versions
+//! # All versions
 //!
 //! The checksum is the CRC-32 of zip and PNG (polynomial `0xEDB88320`,
 //! reflected). It is the last four bytes of the file.
@@ -75,32 +119,38 @@
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::bucket::Bucket;
+use crate::key::{Key, KeyError, KeyType};
 
 /// The first bytes of every bucket file.
 const MARKER: [u8; 8] = *b"PLIBUCKT";
 
 /// The format version this code writes.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
-/// The format version from before entries had a kind. It is still read.
+/// The format version from before a file named its key type. It is still
+/// read, as a file of `u64` keys.
+const VERSION_2: u32 = 2;
+
+/// The format version from before entries had a kind. It is still read, as
+/// a file of `u64` keys.
 const VERSION_1: u32 = 1;
 
-/// The kind of an entry that is a put, in a version 2 file.
+/// The kind of an entry that is a put, in a file of version 2 or 3.
 const KIND_PUT: u8 = 0;
 
-/// The kind of an entry that is a delete, in a version 2 file.
+/// The kind of an entry that is a delete, in a file of version 2 or 3.
 const KIND_DELETE: u8 = 1;
 
 /// What follows the name of a bucket file in its temporary name: the file
 /// `bucket` is written as `bucket.tmp` and then renamed.
 pub const BUCKET_FILE_TEMPORARY_SUFFIX: &str = ".tmp";
 
-/// The bytes before the entries: marker, version and number of entries.
-const HEADER_LEN: usize = MARKER.len() + 4 + 8;
+/// The bytes of the number of entries.
+const COUNT_LEN: usize = 8;
 
 /// The bytes of the checksum at the end.
 const CHECKSUM_LEN: usize = 4;
@@ -120,6 +170,20 @@ pub enum BucketFileError {
     UnknownEntryKind(u8),
     /// The checksum does not match the content: the file is damaged.
     ChecksumMismatch,
+    /// The file holds keys of another key type than the one it was read as.
+    /// A file of version 1 or 2 holds `u64` keys.
+    WrongKeyType {
+        /// The key type of the file.
+        file: KeyType,
+        /// The key type the file was read as.
+        expected: KeyType,
+    },
+    /// The file names a key type this code does not know. This is the byte
+    /// the file has for it.
+    UnknownKeyType(u8),
+    /// The bytes of a key of the file are not a key of its key type: text
+    /// that is not UTF-8, or the bits of a "not a number".
+    BadKey(KeyError),
 }
 
 impl fmt::Display for BucketFileError {
@@ -137,6 +201,18 @@ impl fmt::Display for BucketFileError {
             BucketFileError::ChecksumMismatch => {
                 write!(f, "the checksum of the bucket file does not match")
             }
+            BucketFileError::WrongKeyType { file, expected } => write!(
+                f,
+                "the bucket file holds keys of the type {}, and keys of the type {} were expected",
+                file.name(),
+                expected.name()
+            ),
+            BucketFileError::UnknownKeyType(tag) => {
+                write!(f, "the bucket file has the unknown key type {tag}")
+            }
+            BucketFileError::BadKey(error) => {
+                write!(f, "the bucket file has a key that cannot be read: {error}")
+            }
         }
     }
 }
@@ -145,12 +221,14 @@ impl std::error::Error for BucketFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             BucketFileError::Io(error) => Some(error),
+            BucketFileError::BadKey(error) => Some(error),
             _ => None,
         }
     }
 }
 
-/// Writes the bucket to a new file at `path`.
+/// Writes the bucket to a new file at `path`, in format version 3. The key
+/// type of the file is the key type of the bucket.
 ///
 /// The file is written under its temporary name, the name with
 /// [`BUCKET_FILE_TEMPORARY_SUFFIX`] at its end, in the same folder. When it
@@ -163,7 +241,7 @@ impl std::error::Error for BucketFileError {
 /// changed, and when the file cannot be written.
 ///
 /// The file is not forced to disk. The caller does that when it needs it.
-pub fn write_bucket_file(path: impl AsRef<Path>, bucket: &Bucket) -> io::Result<()> {
+pub fn write_bucket_file<K: Key>(path: impl AsRef<Path>, bucket: &Bucket<K>) -> io::Result<()> {
     let path = path.as_ref();
     if path.try_exists()? {
         return Err(io::Error::new(
@@ -191,25 +269,85 @@ fn temporary_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Reads the bucket file at `path` and returns its bucket.
+/// Reads the bucket file at `path` as a file of keys of the type `K`, and
+/// returns its bucket.
 ///
 /// The bucket has the entries that were written, in the same order, and the
 /// number of them as its capacity. In a version 1 file every entry is a put.
 /// A file that is damaged in any way is an error, never a bucket with wrong
 /// data.
-pub fn read_bucket_file(path: impl AsRef<Path>) -> Result<Bucket, BucketFileError> {
+///
+/// A file of another key type than `K` is refused with
+/// [`BucketFileError::WrongKeyType`]. A file of version 1 or 2 holds `u64`
+/// keys, so it is read as `u64` only.
+pub fn read_bucket_file<K: Key>(path: impl AsRef<Path>) -> Result<Bucket<K>, BucketFileError> {
     let bytes = fs::read(path).map_err(BucketFileError::Io)?;
     decode(&bytes)
 }
 
-/// The bytes of the bucket file of this bucket, in version 2.
-fn encode(bucket: &Bucket) -> Vec<u8> {
+/// Reads the start of the bucket file at `path` and returns the key type of
+/// the file: the one a file of version 3 names, and `u64` for a file of
+/// version 1 or 2.
+///
+/// Only the bytes before the number of entries are read, so the checksum is
+/// not checked: this says which key type [`read_bucket_file`] is to be told,
+/// and not that the file is sound.
+pub fn read_bucket_file_key_type(path: impl AsRef<Path>) -> Result<KeyType, BucketFileError> {
+    let mut start = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(KEY_TYPE_END as u64).read_to_end(&mut start))
+        .map_err(BucketFileError::Io)?;
+    Ok(read_start(&start)?.key_type)
+}
+
+/// The bytes of a version 3 file up to the end of its key type.
+const KEY_TYPE_END: usize = MARKER.len() + 4 + 1;
+
+/// What the bytes before the number of entries say.
+struct Start {
+    /// The format version: 1, 2 or 3.
+    version: u32,
+    /// The key type of the file.
+    key_type: KeyType,
+    /// Where the number of entries starts.
+    len: usize,
+}
+
+/// Reads the bytes before the number of entries: the marker, the format
+/// version and, in a version 3 file, the key type.
+fn read_start(bytes: &[u8]) -> Result<Start, BucketFileError> {
+    let marker_read = &bytes[..bytes.len().min(MARKER.len())];
+    if !MARKER.starts_with(marker_read) {
+        return Err(BucketFileError::BadMarker);
+    }
+    let mut rest = Reader(bytes);
+    rest.take(MARKER.len())?;
+    let version = rest.u32()?;
+    let key_type = match version {
+        VERSION => {
+            let tag = rest.u8()?;
+            KeyType::from_tag(tag).ok_or(BucketFileError::UnknownKeyType(tag))?
+        }
+        // A file from before the key type was in the file holds `u64` keys.
+        VERSION_2 | VERSION_1 => KeyType::U64,
+        unknown => return Err(BucketFileError::UnknownVersion(unknown)),
+    };
+    Ok(Start {
+        version,
+        key_type,
+        len: bytes.len() - rest.0.len(),
+    })
+}
+
+/// The bytes of the bucket file of this bucket, in version 3.
+fn encode<K: Key>(bucket: &Bucket<K>) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&MARKER);
     bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.push(K::TYPE.tag());
     bytes.extend_from_slice(&(bucket.len() as u64).to_le_bytes());
     for entry in bucket.entries() {
-        bytes.extend_from_slice(&entry.key().to_le_bytes());
+        entry.key().write_to(&mut bytes);
         bytes.extend_from_slice(&entry.sequence().to_le_bytes());
         match entry.value() {
             Some(value) => {
@@ -225,19 +363,18 @@ fn encode(bucket: &Bucket) -> Vec<u8> {
     bytes
 }
 
-/// The bucket in the bytes of a bucket file.
-fn decode(bytes: &[u8]) -> Result<Bucket, BucketFileError> {
-    let marker_read = &bytes[..bytes.len().min(MARKER.len())];
-    if !MARKER.starts_with(marker_read) {
-        return Err(BucketFileError::BadMarker);
+/// The bucket in the bytes of a bucket file, read as a file of keys of the
+/// type `K`.
+fn decode<K: Key>(bytes: &[u8]) -> Result<Bucket<K>, BucketFileError> {
+    let start = read_start(bytes)?;
+    if start.key_type != K::TYPE {
+        return Err(BucketFileError::WrongKeyType {
+            file: start.key_type,
+            expected: K::TYPE,
+        });
     }
-    let mut rest = Reader(bytes);
-    rest.take(MARKER.len())?;
-    let version = rest.u32()?;
-    if version != VERSION && version != VERSION_1 {
-        return Err(BucketFileError::UnknownVersion(version));
-    }
-    if bytes.len() < HEADER_LEN + CHECKSUM_LEN {
+    let version = start.version;
+    if bytes.len() < start.len + COUNT_LEN + CHECKSUM_LEN {
         return Err(BucketFileError::Truncated);
     }
 
@@ -245,15 +382,24 @@ fn decode(bytes: &[u8]) -> Result<Bucket, BucketFileError> {
     let (content, checksum) = bytes.split_at(bytes.len() - CHECKSUM_LEN);
     let mut checksum = Reader(checksum);
     let checksum = checksum.u32()?;
+    // The checksum is checked here, before any key is read. It is judged
+    // only after the content is walked, so that a file that ends too early
+    // is reported as cut short.
+    let sound = crc32(content) == checksum;
 
-    // The content is walked before the checksum is judged, so that a file
-    // that ends too early is reported as cut short.
-    let mut rest = Reader(&content[MARKER.len() + 4..]);
+    let mut rest = Reader(&content[start.len..]);
     let count = rest.u64()?;
     let capacity = usize::try_from(count).map_err(|_| BucketFileError::Truncated)?;
     let mut bucket = Bucket::new(capacity);
     for _ in 0..count {
-        let key = rest.u64()?;
+        let key = match rest.key::<K>() {
+            Ok(key) => key,
+            Err(KeyError::Truncated) => return Err(BucketFileError::Truncated),
+            // A damaged file is reported as damaged, a whole one by the key
+            // that cannot be read.
+            Err(error) if sound => return Err(BucketFileError::BadKey(error)),
+            Err(_) => return Err(BucketFileError::ChecksumMismatch),
+        };
         let sequence = rest.u64()?;
         // A version 1 entry has no kind: it is a put.
         let kind = if version == VERSION_1 {
@@ -271,14 +417,14 @@ fn decode(bytes: &[u8]) -> Result<Bucket, BucketFileError> {
             KIND_DELETE => bucket.delete(key, sequence),
             // The entries cannot be walked any further. A damaged file is
             // reported as damaged, a whole one by the kind it holds.
-            unknown if crc32(content) == checksum => {
+            unknown if sound => {
                 return Err(BucketFileError::UnknownEntryKind(unknown));
             }
             _ => return Err(BucketFileError::ChecksumMismatch),
         }
         .expect("the capacity is the number of entries");
     }
-    if !rest.0.is_empty() || crc32(content) != checksum {
+    if !rest.0.is_empty() || !sound {
         return Err(BucketFileError::ChecksumMismatch);
     }
     Ok(bucket)
@@ -296,6 +442,13 @@ impl<'a> Reader<'a> {
         let (taken, rest) = self.0.split_at(length);
         self.0 = rest;
         Ok(taken)
+    }
+
+    /// The next key, of the type `K`.
+    fn key<K: Key>(&mut self) -> Result<K, KeyError> {
+        let (key, taken) = K::read_from(self.0)?;
+        self.0 = &self.0[taken..];
+        Ok(key)
     }
 
     fn u8(&mut self) -> Result<u8, BucketFileError> {
@@ -393,6 +546,11 @@ const fn crc32_tables() -> [[u32; 256]; 8] {
 mod tests {
     use super::*;
     use crate::interval::Interval;
+    use crate::key::FloatKey;
+
+    /// The bytes before the entries of a version 3 file: marker, version,
+    /// key type and number of entries.
+    const HEADER_LEN: usize = MARKER.len() + 4 + 1 + 8;
 
     fn bucket_of(entries: &[(u64, u64, &[u8])]) -> Bucket {
         let mut bucket = Bucket::new(entries.len());
@@ -437,8 +595,55 @@ mod tests {
         bytes
     }
 
+    /// The bytes of a version 3 file with this byte for the key type and
+    /// these entry bytes, with a checksum that matches.
+    fn file_of_type(key_type: u8, count: u64, entries: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"PLIBUCKT");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.push(key_type);
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(entries);
+        let checksum = crc32(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    /// Three keys of each key type, the lowest and the highest of the type
+    /// among them where it has one.
+    fn u64_keys() -> [u64; 3] {
+        [10, 0, u64::MAX]
+    }
+
+    fn i64_keys() -> [i64; 3] {
+        [-30, i64::MIN, i64::MAX]
+    }
+
+    fn float_keys() -> [FloatKey; 3] {
+        [-1.5, f64::NEG_INFINITY, f64::INFINITY].map(|number| FloatKey::new(number).expect("a key"))
+    }
+
+    fn text_keys() -> [String; 3] {
+        ["key", "", "ключ \u{2713} longer than eight bytes"].map(String::from)
+    }
+
+    /// A bucket of these keys with puts and deletes: the first key is
+    /// deleted and put again, the second is put and deleted, the third is
+    /// only deleted.
+    fn puts_and_deletes<K: Key>(keys: &[K; 3]) -> Bucket<K> {
+        let [first, second, third] = keys.clone();
+        let mut bucket = Bucket::new(6);
+        bucket.insert(first.clone(), 1, b"one").expect("room");
+        bucket.insert(second.clone(), 2, b"two").expect("room");
+        bucket.delete(first.clone(), 3).expect("room");
+        bucket.delete(third, 4).expect("room");
+        bucket.insert(first, 5, b"").expect("room");
+        bucket.delete(second, u64::MAX).expect("room");
+        bucket
+    }
+
     /// Writes the bucket into a temporary folder and reads it back.
-    fn round_trip(bucket: &Bucket) -> Bucket {
+    fn round_trip<K: Key>(bucket: &Bucket<K>) -> Bucket<K> {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let path = folder.path().join("bucket");
         write_bucket_file(&path, bucket).expect("the file is written");
@@ -532,7 +737,7 @@ mod tests {
 
     #[test]
     fn an_empty_bucket_makes_the_round_trip() {
-        let read = round_trip(&Bucket::new(8));
+        let read = round_trip(&Bucket::<u64>::new(8));
         assert!(read.is_empty());
         assert!(read.entries().is_empty());
         assert_eq!(read.interval(), None);
@@ -611,7 +816,7 @@ mod tests {
 
     #[test]
     fn a_bucket_of_delete_entries_only_makes_the_round_trip() {
-        let mut bucket = Bucket::new(2);
+        let mut bucket = Bucket::<u64>::new(2);
         bucket.delete(7, 1).expect("room");
         bucket.delete(3, 2).expect("room");
         let read = round_trip(&bucket);
@@ -621,13 +826,15 @@ mod tests {
 
     #[test]
     fn the_file_has_the_documented_bytes() {
-        let mut bucket = Bucket::new(2);
+        let mut bucket = Bucket::<u64>::new(2);
         bucket.insert(0x0102, 0x0304, b"ab").expect("room");
         bucket.delete(0x0506, 0x0708).expect("room");
         let bytes = encode(&bucket);
         let mut expected = Vec::new();
         expected.extend_from_slice(b"PLIBUCKT");
-        expected.extend_from_slice(&[2, 0, 0, 0]);
+        expected.extend_from_slice(&[3, 0, 0, 0]);
+        // The key type: 1, `u64`.
+        expected.push(1);
         expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
         // A put: key, sequence number, kind 0, length, value.
         expected.extend_from_slice(&[0x02, 0x01, 0, 0, 0, 0, 0, 0]);
@@ -673,7 +880,7 @@ mod tests {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let path = folder.path().join("bucket");
         fs::write(&path, &bytes).expect("the file is written");
-        let read = read_bucket_file(&path).expect("a version 1 file is read");
+        let read: Bucket = read_bucket_file(&path).expect("a version 1 file is read");
 
         let entries: Vec<(u64, u64, Option<&[u8]>)> = read
             .entries()
@@ -697,18 +904,442 @@ mod tests {
         entry.extend_from_slice(&5u64.to_le_bytes());
         entry.extend_from_slice(b"value");
         let bytes = file_of(1, 1, &entry);
-        assert!(decode(&bytes).is_ok());
+        assert!(decode::<u64>(&bytes).is_ok());
         for length in 0..bytes.len() {
             assert!(matches!(
-                decode(&bytes[..length]),
+                decode::<u64>(&bytes[..length]),
                 Err(BucketFileError::Truncated)
             ));
         }
         for position in 0..bytes.len() {
             let mut damaged = bytes.clone();
             damaged[position] ^= 0x01;
-            assert!(decode(&damaged).is_err(), "byte {position} changed");
+            assert!(decode::<u64>(&damaged).is_err(), "byte {position} changed");
         }
+    }
+
+    /// A whole version 2 file, byte for byte: a put and a delete, with no
+    /// byte for the key type.
+    fn version_2_file() -> Vec<u8> {
+        #[rustfmt::skip]
+        let mut bytes: Vec<u8> = vec![
+            // The marker, "PLIBUCKT".
+            0x50, 0x4C, 0x49, 0x42, 0x55, 0x43, 0x4B, 0x54,
+            // The format version: 2.
+            2, 0, 0, 0,
+            // The number of entries: 2.
+            2, 0, 0, 0, 0, 0, 0, 0,
+            // A put: key 0x0102, sequence number 0x0304, kind 0, length 2,
+            // the value "ab".
+            0x02, 0x01, 0, 0, 0, 0, 0, 0,
+            0x04, 0x03, 0, 0, 0, 0, 0, 0,
+            0,
+            2, 0, 0, 0, 0, 0, 0, 0,
+            0x61, 0x62,
+            // A delete: key 0x0506, sequence number 0x0708, kind 1.
+            0x06, 0x05, 0, 0, 0, 0, 0, 0,
+            0x08, 0x07, 0, 0, 0, 0, 0, 0,
+            1,
+        ];
+        let checksum = crc32(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_version_2_file_read_as_u64_gives_the_same_bucket_as_before() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("bucket");
+        fs::write(&path, version_2_file()).expect("the file is written");
+        let read: Bucket<u64> = read_bucket_file(&path).expect("a version 2 file is read");
+
+        let mut expected = Bucket::new(2);
+        expected.insert(0x0102, 0x0304, b"ab").expect("room");
+        expected.delete(0x0506, 0x0708).expect("room");
+        assert_eq!(read.entries(), expected.entries());
+        assert_eq!(read.capacity(), 2);
+        assert_eq!(read.interval(), Interval::new(0x0102, 0x0506));
+        assert_eq!(
+            read.get(&0x0102).expect("an entry").value(),
+            Some(&b"ab"[..])
+        );
+        assert!(read.get(&0x0506).expect("an entry").is_delete());
+    }
+
+    #[test]
+    fn a_damaged_or_cut_version_2_file_is_refused() {
+        let bytes = version_2_file();
+        for length in 0..bytes.len() {
+            assert!(matches!(
+                decode::<u64>(&bytes[..length]),
+                Err(BucketFileError::Truncated)
+            ));
+        }
+        for position in 0..bytes.len() {
+            let mut damaged = bytes.clone();
+            damaged[position] ^= 0x01;
+            assert!(decode::<u64>(&damaged).is_err(), "byte {position} changed");
+        }
+    }
+
+    /// A bucket of one key type with puts and deletes is written to a file
+    /// of version 3 that names the key type, and read back the same.
+    fn assert_round_trip_with_puts_and_deletes<K: Key>(keys: &[K; 3]) {
+        let bucket = puts_and_deletes(keys);
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("bucket");
+        write_bucket_file(&path, &bucket).expect("the file is written");
+
+        let bytes = fs::read(&path).expect("the file is there");
+        assert_eq!(bytes[8..12], [3, 0, 0, 0]);
+        assert_eq!(bytes[12], K::TYPE.tag());
+        assert_eq!(bytes, encode(&bucket));
+        assert_eq!(
+            read_bucket_file_key_type(&path).expect("the start is read"),
+            K::TYPE
+        );
+
+        let read: Bucket<K> = read_bucket_file(&path).expect("the file is read");
+        assert_eq!(read.entries(), bucket.entries());
+        assert_eq!(read.interval(), bucket.interval());
+        assert_eq!(read.capacity(), 6);
+        let [first, second, third] = keys;
+        let newest = read.get(first).expect("an entry");
+        assert_eq!((newest.value(), newest.sequence()), (Some(&b""[..]), 5));
+        assert!(read.get(second).expect("an entry").is_delete());
+        assert!(read.get(third).expect("an entry").is_delete());
+    }
+
+    #[test]
+    fn a_bucket_of_each_key_type_with_puts_and_deletes_makes_the_round_trip() {
+        assert_round_trip_with_puts_and_deletes(&u64_keys());
+        assert_round_trip_with_puts_and_deletes(&i64_keys());
+        assert_round_trip_with_puts_and_deletes(&float_keys());
+        assert_round_trip_with_puts_and_deletes(&text_keys());
+    }
+
+    fn assert_round_trip_of_an_empty_bucket<K: Key>() {
+        let empty = Bucket::<K>::new(8);
+        let bytes = encode(&empty);
+        assert_eq!(bytes.len(), HEADER_LEN + CHECKSUM_LEN);
+        assert_eq!(bytes[12], K::TYPE.tag());
+        let read = round_trip(&empty);
+        assert!(read.is_empty());
+        assert!(read.entries().is_empty());
+        assert_eq!(read.interval(), None);
+        assert_eq!(read.capacity(), 0);
+    }
+
+    #[test]
+    fn an_empty_bucket_of_each_key_type_makes_the_round_trip() {
+        assert_round_trip_of_an_empty_bucket::<u64>();
+        assert_round_trip_of_an_empty_bucket::<i64>();
+        assert_round_trip_of_an_empty_bucket::<FloatKey>();
+        assert_round_trip_of_an_empty_bucket::<String>();
+    }
+
+    fn assert_cut_at_any_length_is_truncated<K: Key>(keys: &[K; 3]) {
+        for bucket in [puts_and_deletes(keys), Bucket::new(0)] {
+            let bytes = encode(&bucket);
+            for length in 0..bytes.len() {
+                let result = decode::<K>(&bytes[..length]);
+                assert!(
+                    matches!(result, Err(BucketFileError::Truncated)),
+                    "{}, cut to {length} bytes: {result:?}",
+                    K::TYPE.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_of_each_key_type_cut_at_any_length_is_truncated() {
+        assert_cut_at_any_length_is_truncated(&u64_keys());
+        assert_cut_at_any_length_is_truncated(&i64_keys());
+        assert_cut_at_any_length_is_truncated(&float_keys());
+        assert_cut_at_any_length_is_truncated(&text_keys());
+    }
+
+    fn assert_one_changed_byte_is_refused<K: Key>(keys: &[K; 3]) {
+        for bucket in [puts_and_deletes(keys), Bucket::new(0)] {
+            let bytes = encode(&bucket);
+            for position in 0..bytes.len() {
+                for change in [0x01, 0x80, 0xFF] {
+                    let mut damaged = bytes.clone();
+                    damaged[position] ^= change;
+                    let result = decode::<K>(&damaged);
+                    let what = format!(
+                        "{}, byte {position} changed by {change:#x}: {result:?}",
+                        K::TYPE.name()
+                    );
+                    assert!(result.is_err(), "{what}");
+                    if position < MARKER.len() {
+                        assert!(matches!(result, Err(BucketFileError::BadMarker)), "{what}");
+                    }
+                    // A changed byte is never reported as a key that cannot
+                    // be read: the checksum is checked before any key.
+                    assert!(!matches!(result, Err(BucketFileError::BadKey(_))), "{what}");
+                    if position >= HEADER_LEN {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(BucketFileError::ChecksumMismatch | BucketFileError::Truncated)
+                            ),
+                            "{what}"
+                        );
+                    }
+                    if position >= bytes.len() - CHECKSUM_LEN {
+                        assert!(
+                            matches!(result, Err(BucketFileError::ChecksumMismatch)),
+                            "{what}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_changed_byte_in_a_file_of_each_key_type_is_refused() {
+        assert_one_changed_byte_is_refused(&u64_keys());
+        assert_one_changed_byte_is_refused(&i64_keys());
+        assert_one_changed_byte_is_refused(&float_keys());
+        assert_one_changed_byte_is_refused(&text_keys());
+    }
+
+    /// Reads the bytes as a file of keys of the type `K` and gives the key
+    /// types of the error, the one of the file and the one expected.
+    fn wrong_key_type<K: Key>(bytes: &[u8]) -> Option<(KeyType, KeyType)> {
+        match decode::<K>(bytes) {
+            Err(BucketFileError::WrongKeyType { file, expected }) => Some((file, expected)),
+            Ok(_) => None,
+            Err(other) => panic!("expected WrongKeyType, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_file_read_as_another_key_type_is_refused_for_each_key_type() {
+        let files = [
+            (KeyType::U64, encode(&puts_and_deletes(&u64_keys()))),
+            (KeyType::I64, encode(&puts_and_deletes(&i64_keys()))),
+            (KeyType::Float, encode(&puts_and_deletes(&float_keys()))),
+            (KeyType::Text, encode(&puts_and_deletes(&text_keys()))),
+            // An empty file has a key type too.
+            (KeyType::Text, encode(&Bucket::<String>::new(0))),
+        ];
+        for (file, bytes) in &files {
+            let read_as = [
+                (KeyType::U64, wrong_key_type::<u64>(bytes)),
+                (KeyType::I64, wrong_key_type::<i64>(bytes)),
+                (KeyType::Float, wrong_key_type::<FloatKey>(bytes)),
+                (KeyType::Text, wrong_key_type::<String>(bytes)),
+            ];
+            for (expected, error) in read_as {
+                if expected == *file {
+                    assert_eq!(error, None);
+                } else {
+                    assert_eq!(error, Some((*file, expected)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_of_version_1_or_2_read_as_anything_but_u64_is_refused() {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&7u64.to_le_bytes());
+        entry.extend_from_slice(&1u64.to_le_bytes());
+        entry.extend_from_slice(&0u64.to_le_bytes());
+        for bytes in [file_of(1, 1, &entry), version_2_file()] {
+            assert_eq!(wrong_key_type::<u64>(&bytes), None);
+            assert_eq!(
+                wrong_key_type::<i64>(&bytes),
+                Some((KeyType::U64, KeyType::I64))
+            );
+            assert_eq!(
+                wrong_key_type::<FloatKey>(&bytes),
+                Some((KeyType::U64, KeyType::Float))
+            );
+            assert_eq!(
+                wrong_key_type::<String>(&bytes),
+                Some((KeyType::U64, KeyType::Text))
+            );
+        }
+    }
+
+    #[test]
+    fn the_wrong_key_type_is_refused_on_disk_and_said_in_one_line() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("bucket");
+        write_bucket_file(&path, &puts_and_deletes(&text_keys())).expect("the file is written");
+        let error = read_bucket_file::<u64>(&path).expect_err("the file holds text keys");
+        assert!(matches!(
+            error,
+            BucketFileError::WrongKeyType {
+                file: KeyType::Text,
+                expected: KeyType::U64
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "the bucket file holds keys of the type text, and keys of the type u64 were expected"
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_type_is_refused_for_each_key_type() {
+        for unknown in [0u8, 5, 0x80, u8::MAX] {
+            // A whole file with a checksum that matches, with no entry and
+            // with entries.
+            let mut with_entries = encode(&puts_and_deletes(&u64_keys()));
+            with_entries.truncate(with_entries.len() - CHECKSUM_LEN);
+            with_entries[MARKER.len() + 4] = unknown;
+            let checksum = crc32(&with_entries);
+            with_entries.extend_from_slice(&checksum.to_le_bytes());
+            for bytes in [file_of_type(unknown, 0, &[]), with_entries] {
+                assert!(matches!(
+                    decode::<u64>(&bytes),
+                    Err(BucketFileError::UnknownKeyType(found)) if found == unknown
+                ));
+                assert!(matches!(
+                    decode::<i64>(&bytes),
+                    Err(BucketFileError::UnknownKeyType(found)) if found == unknown
+                ));
+                assert!(matches!(
+                    decode::<FloatKey>(&bytes),
+                    Err(BucketFileError::UnknownKeyType(found)) if found == unknown
+                ));
+                assert!(matches!(
+                    decode::<String>(&bytes),
+                    Err(BucketFileError::UnknownKeyType(found)) if found == unknown
+                ));
+            }
+        }
+        assert_eq!(
+            BucketFileError::UnknownKeyType(9).to_string(),
+            "the bucket file has the unknown key type 9"
+        );
+    }
+
+    /// The bytes of one delete entry with these key bytes.
+    fn delete_entry(key: &[u8]) -> Vec<u8> {
+        let mut entry = key.to_vec();
+        entry.extend_from_slice(&1u64.to_le_bytes());
+        entry.push(1);
+        entry
+    }
+
+    #[test]
+    fn a_key_whose_bytes_cannot_be_read_is_refused() {
+        // Text that is not UTF-8, in a whole file with a checksum that
+        // matches: the key is reported.
+        let text = file_of_type(4, 1, &delete_entry(&[2, 0, 0, 0, 0xC3, 0x28]));
+        let error = decode::<String>(&text).expect_err("the key is not UTF-8");
+        assert!(matches!(error, BucketFileError::BadKey(KeyError::NotUtf8)));
+        assert_eq!(
+            error.to_string(),
+            "the bucket file has a key that cannot be read: the text of the key is not UTF-8"
+        );
+
+        // The bits of a "not a number".
+        let float = file_of_type(3, 1, &delete_entry(&f64::NAN.to_bits().to_le_bytes()));
+        let error = decode::<FloatKey>(&float).expect_err("the key is not a number");
+        assert!(matches!(
+            error,
+            BucketFileError::BadKey(KeyError::NotANumber)
+        ));
+        assert_eq!(
+            error.to_string(),
+            "the bucket file has a key that cannot be read: the key is \"not a number\""
+        );
+
+        // Every bit pattern is a `u64` and an `i64`: no key of theirs is
+        // refused.
+        let highest = delete_entry(&[0xFF; 8]);
+        assert!(decode::<u64>(&file_of_type(1, 1, &highest)).is_ok());
+        assert!(decode::<i64>(&file_of_type(2, 1, &highest)).is_ok());
+    }
+
+    #[test]
+    fn the_checksum_is_checked_before_any_key_is_read() {
+        // The same keys that cannot be read, in files whose checksum does
+        // not match: the files are damaged, and no key is reported.
+        let mut text = file_of_type(4, 1, &delete_entry(&[2, 0, 0, 0, 0xC3, 0x28]));
+        let mut float = file_of_type(3, 1, &delete_entry(&f64::NAN.to_bits().to_le_bytes()));
+        for bytes in [&mut text, &mut float] {
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0x01;
+        }
+        assert!(matches!(
+            decode::<String>(&text),
+            Err(BucketFileError::ChecksumMismatch)
+        ));
+        assert!(matches!(
+            decode::<FloatKey>(&float),
+            Err(BucketFileError::ChecksumMismatch)
+        ));
+
+        // A byte of a good key changed so that it is no key any more.
+        let mut bucket = Bucket::new(1);
+        bucket.insert("key".to_string(), 1, b"value").expect("room");
+        let mut damaged = encode(&bucket);
+        damaged[HEADER_LEN + 4] = 0xFF;
+        assert!(matches!(
+            decode::<String>(&damaged),
+            Err(BucketFileError::ChecksumMismatch)
+        ));
+    }
+
+    #[test]
+    fn a_text_key_longer_than_the_file_is_cut_short() {
+        // The length of the key says 200 bytes, and the file ends first.
+        let bytes = file_of_type(4, 1, &delete_entry(&[200, 0, 0, 0, 0x61]));
+        assert!(matches!(
+            decode::<String>(&bytes),
+            Err(BucketFileError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn the_key_type_of_a_file_is_read_from_its_start() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("bucket");
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&7u64.to_le_bytes());
+        entry.extend_from_slice(&1u64.to_le_bytes());
+        entry.extend_from_slice(&0u64.to_le_bytes());
+        // A file of version 1 or 2 holds `u64` keys.
+        for bytes in [file_of(1, 1, &entry), version_2_file()] {
+            fs::write(&path, bytes).expect("the file is written");
+            assert_eq!(
+                read_bucket_file_key_type(&path).expect("the start is read"),
+                KeyType::U64
+            );
+        }
+        fs::write(&path, file_of_type(9, 0, &[])).expect("the file is written");
+        assert!(matches!(
+            read_bucket_file_key_type(&path),
+            Err(BucketFileError::UnknownKeyType(9))
+        ));
+        fs::write(&path, file_of(4, 0, &[])).expect("the file is written");
+        assert!(matches!(
+            read_bucket_file_key_type(&path),
+            Err(BucketFileError::UnknownVersion(4))
+        ));
+        fs::write(&path, b"PLIBUCKT\x03\x00\x00\x00").expect("the file is written");
+        assert!(matches!(
+            read_bucket_file_key_type(&path),
+            Err(BucketFileError::Truncated)
+        ));
+        fs::write(&path, b"not a bucket file").expect("the file is written");
+        assert!(matches!(
+            read_bucket_file_key_type(&path),
+            Err(BucketFileError::BadMarker)
+        ));
+        assert!(matches!(
+            read_bucket_file_key_type(folder.path().join("missing")),
+            Err(BucketFileError::Io(_))
+        ));
     }
 
     #[test]
@@ -718,16 +1349,17 @@ mod tests {
         entry.extend_from_slice(&1u64.to_le_bytes());
         entry.push(2);
         // A whole file with a checksum that matches: the kind is reported.
-        let bytes = file_of(2, 1, &entry);
-        assert!(matches!(
-            decode(&bytes),
-            Err(BucketFileError::UnknownEntryKind(2))
-        ));
+        for bytes in [file_of(2, 1, &entry), file_of_type(1, 1, &entry)] {
+            assert!(matches!(
+                decode::<u64>(&bytes),
+                Err(BucketFileError::UnknownEntryKind(2))
+            ));
+        }
         // A kind byte damaged in a good file: the file is damaged.
         let mut damaged = encode(&sample_with_deletes());
         damaged[HEADER_LEN + 16] ^= 0x80;
         assert!(matches!(
-            decode(&damaged),
+            decode::<u64>(&damaged),
             Err(BucketFileError::ChecksumMismatch)
         ));
     }
@@ -737,9 +1369,10 @@ mod tests {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let path = folder.path().join("bucket");
         write_bucket_file(&path, &sample()).expect("the file is written");
-        let error = write_bucket_file(&path, &Bucket::new(1)).expect_err("the file is there");
+        let error =
+            write_bucket_file(&path, &Bucket::<u64>::new(1)).expect_err("the file is there");
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-        let read = read_bucket_file(&path).expect("the file is read");
+        let read: Bucket = read_bucket_file(&path).expect("the file is read");
         assert_eq!(read.entries(), sample().entries());
     }
 
@@ -782,7 +1415,7 @@ mod tests {
 
         write_bucket_file(&path, &sample()).expect("the file is written");
         assert_eq!(names(folder.path()), ["bucket"]);
-        let read = read_bucket_file(&path).expect("the file is read");
+        let read: Bucket = read_bucket_file(&path).expect("the file is read");
         assert_eq!(read.entries(), sample().entries());
     }
 
@@ -802,14 +1435,14 @@ mod tests {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let path = folder.path().join("bucket");
         write_bucket_file(&path, &sample()).expect("the file is written");
-        write_bucket_file(&path, &Bucket::new(1)).expect_err("the file is there");
+        write_bucket_file(&path, &Bucket::<u64>::new(1)).expect_err("the file is there");
         assert_eq!(names(folder.path()), ["bucket"]);
     }
 
     #[test]
     fn a_file_that_is_not_there_cannot_be_read() {
         let folder = tempfile::tempdir().expect("a temporary folder");
-        let result = read_bucket_file(folder.path().join("missing"));
+        let result = read_bucket_file::<u64>(folder.path().join("missing"));
         match result {
             Err(BucketFileError::Io(error)) => {
                 assert_eq!(error.kind(), io::ErrorKind::NotFound)
@@ -826,7 +1459,7 @@ mod tests {
                 for change in [0x01, 0x80, 0xFF] {
                     let mut damaged = bytes.clone();
                     damaged[position] ^= change;
-                    let result = decode(&damaged);
+                    let result = decode::<u64>(&damaged);
                     assert!(result.is_err(), "byte {position} changed by {change:#x}");
                     if position < MARKER.len() {
                         assert!(matches!(result, Err(BucketFileError::BadMarker)));
@@ -845,7 +1478,7 @@ mod tests {
         let position = bytes.len() - CHECKSUM_LEN - 1;
         bytes[position] ^= 0x20;
         assert!(matches!(
-            decode(&bytes),
+            decode::<u64>(&bytes),
             Err(BucketFileError::ChecksumMismatch)
         ));
     }
@@ -854,7 +1487,7 @@ mod tests {
     fn bytes_after_the_checksum_are_refused() {
         let mut bytes = encode(&sample());
         bytes.push(0);
-        assert!(decode(&bytes).is_err());
+        assert!(decode::<u64>(&bytes).is_err());
     }
 
     #[test]
@@ -862,7 +1495,7 @@ mod tests {
         for bucket in [sample(), sample_with_deletes(), Bucket::new(0)] {
             let bytes = encode(&bucket);
             for length in 0..bytes.len() {
-                let result = decode(&bytes[..length]);
+                let result = decode::<u64>(&bytes[..length]);
                 assert!(
                     matches!(result, Err(BucketFileError::Truncated)),
                     "cut to {length} bytes: {result:?}"
@@ -879,7 +1512,7 @@ mod tests {
             let path = folder.path().join(format!("cut-{length}"));
             fs::write(&path, &whole[..length]).expect("the file is written");
             assert!(matches!(
-                read_bucket_file(&path),
+                read_bucket_file::<u64>(&path),
                 Err(BucketFileError::Truncated)
             ));
         }
@@ -889,24 +1522,30 @@ mod tests {
     fn a_wrong_marker_is_refused() {
         let mut bytes = encode(&sample());
         bytes[..MARKER.len()].copy_from_slice(b"NOTABUCK");
-        assert!(matches!(decode(&bytes), Err(BucketFileError::BadMarker)));
         assert!(matches!(
-            decode(b"some other file, long enough to hold a header"),
+            decode::<u64>(&bytes),
             Err(BucketFileError::BadMarker)
         ));
-        assert!(matches!(decode(b"abc"), Err(BucketFileError::BadMarker)));
+        assert!(matches!(
+            decode::<u64>(b"some other file, long enough to hold a header"),
+            Err(BucketFileError::BadMarker)
+        ));
+        assert!(matches!(
+            decode::<u64>(b"abc"),
+            Err(BucketFileError::BadMarker)
+        ));
     }
 
     #[test]
     fn an_unknown_version_is_refused() {
-        for version in [0u32, 3, u32::MAX] {
+        for version in [0u32, 4, u32::MAX] {
             // A whole file of that version, with a checksum that matches.
             let mut bytes = encode(&sample());
             bytes.truncate(bytes.len() - CHECKSUM_LEN);
             bytes[MARKER.len()..MARKER.len() + 4].copy_from_slice(&version.to_le_bytes());
             let checksum = crc32(&bytes);
             bytes.extend_from_slice(&checksum.to_le_bytes());
-            match decode(&bytes) {
+            match decode::<u64>(&bytes) {
                 Err(BucketFileError::UnknownVersion(found)) => assert_eq!(found, version),
                 other => panic!("expected UnknownVersion, got {other:?}"),
             }
@@ -915,12 +1554,15 @@ mod tests {
 
     #[test]
     fn a_count_larger_than_the_file_is_refused_without_wrong_data() {
-        let mut bytes = encode(&Bucket::new(0));
+        let mut bytes = encode(&Bucket::<u64>::new(0));
         bytes.truncate(bytes.len() - CHECKSUM_LEN);
-        bytes[MARKER.len() + 4..].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes[MARKER.len() + 4 + 1..].copy_from_slice(&u64::MAX.to_le_bytes());
         let checksum = crc32(&bytes);
         bytes.extend_from_slice(&checksum.to_le_bytes());
-        assert!(matches!(decode(&bytes), Err(BucketFileError::Truncated)));
+        assert!(matches!(
+            decode::<u64>(&bytes),
+            Err(BucketFileError::Truncated)
+        ));
     }
 
     #[test]
@@ -944,6 +1586,22 @@ mod tests {
         assert_eq!(
             BucketFileError::ChecksumMismatch.to_string(),
             "the checksum of the bucket file does not match"
+        );
+        let wrong = BucketFileError::WrongKeyType {
+            file: KeyType::U64,
+            expected: KeyType::Float,
+        };
+        assert_eq!(
+            wrong.to_string(),
+            "the bucket file holds keys of the type u64, and keys of the type float were expected"
+        );
+        assert_eq!(
+            BucketFileError::UnknownKeyType(200).to_string(),
+            "the bucket file has the unknown key type 200"
+        );
+        assert_eq!(
+            BucketFileError::BadKey(KeyError::NotUtf8).to_string(),
+            "the bucket file has a key that cannot be read: the text of the key is not UTF-8"
         );
         let io = BucketFileError::Io(io::Error::new(io::ErrorKind::NotFound, "gone"));
         assert_eq!(io.to_string(), "the bucket file cannot be read: gone");
