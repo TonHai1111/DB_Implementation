@@ -34,6 +34,8 @@ reads the two kept stores under `e2e/tests/data/`, and a check that no code
 of a file format uses the byte order or the number sizes of the machine,
 and a test of one thread writing to a store while four threads read it,
 and a test of eight threads writing to one store,
+and a test of the checksum in the files of the kept stores and of a store
+written now,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -191,6 +193,10 @@ engine/
                    it is a put or a delete, is described at the top of
                    the file, and version 1, with puts only, is still
                    read; crc32, the checksum of the files, is public;
+                   it takes 8 bytes of its input in one step, with 8
+                   tables that the compiler works out from the polynomial
+                   in a const, and its unit tests compare it with the
+                   CRC-32 computed one bit at a time;
                    a file is written under a temporary name, its name
                    with `.tmp` at the end, and renamed when complete
     interval_index.rs  IntervalIndex and BucketId: which buckets can hold
@@ -827,6 +833,14 @@ e2e/
                        wrote the folders under data/, writes only a
                        folder that is missing, and its documentation says
                        how to run it
+    checksum.rs        the checksum: a CRC-32 of the test's own, computed
+                       one bit at a time; for every bucket file and the
+                       list of each kept store under data/, read in
+                       place, and of a store written now with a few
+                       thousand keys, the last four bytes equal that
+                       CRC-32 of the bytes before them and the crc32 of
+                       pli-engine; then one byte of a bucket file is
+                       changed and check reports its checksum
     portable_bytes.rs  a check of the source text of pli-engine and
                        pli-local: no to_ne_bytes or from_ne_bytes, no
                        usize written or read as it is, every number read

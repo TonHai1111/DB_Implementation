@@ -317,19 +317,76 @@ impl<'a> Reader<'a> {
 ///
 /// It is the checksum of the bucket file. It is public so that the stores
 /// use the same one for the files they write themselves.
+///
+/// It takes 8 bytes of its input in one step, with the 8 tables of
+/// `CRC32_TABLES`, and the bytes that are left at the end, fewer than 8,
+/// one at a time with the first table. The value is the one that working
+/// through the input one bit at a time gives.
 pub fn crc32(bytes: &[u8]) -> u32 {
+    let tables: &[[u32; 256]; 8] = &CRC32_TABLES;
     let mut crc = u32::MAX;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+    let (steps, left) = bytes.as_chunks::<8>();
+    for step in steps {
+        let low = crc ^ u32::from_le_bytes([step[0], step[1], step[2], step[3]]);
+        let high = u32::from_le_bytes([step[4], step[5], step[6], step[7]]);
+        crc = tables[7][(low & 0xFF) as usize]
+            ^ tables[6][((low >> 8) & 0xFF) as usize]
+            ^ tables[5][((low >> 16) & 0xFF) as usize]
+            ^ tables[4][(low >> 24) as usize]
+            ^ tables[3][(high & 0xFF) as usize]
+            ^ tables[2][((high >> 8) & 0xFF) as usize]
+            ^ tables[1][((high >> 16) & 0xFF) as usize]
+            ^ tables[0][(high >> 24) as usize];
+    }
+    for &byte in left {
+        crc = (crc >> 8) ^ tables[0][((crc ^ u32::from(byte)) & 0xFF) as usize];
+    }
+    !crc
+}
+
+/// The polynomial of the CRC-32, reflected.
+const CRC32_POLYNOMIAL: u32 = 0xEDB8_8320;
+
+/// The 8 tables of [`crc32`], worked out by the compiler from the
+/// polynomial.
+///
+/// `CRC32_TABLES[0][b]` is the CRC register after the one byte `b` has gone
+/// through it, bit by bit. `CRC32_TABLES[t][b]` is the register after the
+/// byte `b` and then `t` bytes of zero. With them [`crc32`] takes 8 bytes of
+/// its input in one step: each of the 8 bytes is looked up in the table for
+/// the number of bytes that follow it in the step.
+const CRC32_TABLES: [[u32; 256]; 8] = crc32_tables();
+
+/// Works the tables out. The compiler runs this, for [`CRC32_TABLES`]; it
+/// does not run when the program runs.
+const fn crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
             crc = if crc & 1 == 1 {
-                (crc >> 1) ^ 0xEDB8_8320
+                (crc >> 1) ^ CRC32_POLYNOMIAL
             } else {
                 crc >> 1
             };
+            bit += 1;
         }
+        tables[0][byte] = crc;
+        byte += 1;
     }
-    !crc
+    let mut table = 1;
+    while table < 8 {
+        let mut byte = 0;
+        while byte < 256 {
+            let before = tables[table - 1][byte];
+            tables[table][byte] = (before >> 8) ^ tables[0][(before & 0xFF) as usize];
+            byte += 1;
+        }
+        table += 1;
+    }
+    tables
 }
 
 #[cfg(test)]
@@ -388,10 +445,89 @@ mod tests {
         read_bucket_file(&path).expect("the file is read")
     }
 
+    /// The CRC-32 as it was computed before the tables: one bit at a time.
+    /// The tests compare [`crc32`] with it.
+    fn crc32_bit_by_bit(bytes: &[u8]) -> u32 {
+        let mut crc = u32::MAX;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// `length` bytes from a fixed seed: the same bytes in every run.
+    fn seeded_bytes(seed: u64, length: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..length)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 56) as u8
+            })
+            .collect()
+    }
+
     #[test]
     fn crc32_gives_the_known_check_values() {
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(
+            crc32(b"The quick brown fox jumps over the lazy dog"),
+            0x414F_A339
+        );
+    }
+
+    #[test]
+    fn crc32_of_the_empty_input_is_the_one_computed_bit_by_bit() {
+        assert_eq!(crc32(&[]), crc32_bit_by_bit(&[]));
+    }
+
+    #[test]
+    fn crc32_of_every_length_up_to_64_is_the_one_computed_bit_by_bit() {
+        // Shorter than one step of 8 bytes, whole steps, and every count of
+        // bytes left at the end.
+        let bytes = seeded_bytes(1, 64);
+        for length in 1..=64 {
+            let input = &bytes[..length];
+            assert_eq!(crc32(input), crc32_bit_by_bit(input), "length {length}");
+        }
+    }
+
+    #[test]
+    fn crc32_of_slices_at_the_first_8_positions_is_the_one_computed_bit_by_bit() {
+        let bytes = seeded_bytes(2, 200);
+        for start in 0..8 {
+            let input = &bytes[start..];
+            assert_eq!(crc32(input), crc32_bit_by_bit(input), "start {start}");
+        }
+    }
+
+    #[test]
+    fn crc32_of_100_000_bytes_is_the_one_computed_bit_by_bit() {
+        let bytes = seeded_bytes(3, 100_000);
+        assert_eq!(crc32(&bytes), crc32_bit_by_bit(&bytes));
+    }
+
+    #[test]
+    fn crc32_of_equal_bytes_is_the_one_computed_bit_by_bit() {
+        for byte in [0x00, 0xFF] {
+            for length in [1, 7, 8, 9, 64, 1_000, 4_099] {
+                let input = vec![byte; length];
+                assert_eq!(
+                    crc32(&input),
+                    crc32_bit_by_bit(&input),
+                    "{length} bytes of {byte:#04X}"
+                );
+            }
+        }
     }
 
     #[test]
