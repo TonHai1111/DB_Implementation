@@ -9,9 +9,10 @@ Written 2026-12-27. Milestone 1 is built; its page is
 [`milestone-1.md`](milestone-1.md). Milestone 2 is built too; its page is
 [`milestone-2.md`](milestone-2.md). Milestone 3 is built as well, on
 2026-12-28; its page is [`milestone-3.md`](milestone-3.md) and its report is
-[`comparison-1.md`](comparison-1.md). Milestones 4 to 9 are sketches: their
-content can still change, and each gets its own detailed page before its first
-issue is written. Their order was agreed by Hai on 2026-12-27; see
+[`comparison-1.md`](comparison-1.md). Milestone 4 is planned; its page is
+[`milestone-4.md`](milestone-4.md), drafted on 2027-01-01. Milestones 5 to 9
+are sketches: their content can still change, and each gets its own detailed
+page before its first issue is written. Their order was agreed by Hai on 2026-12-27; see
 [The order, and what changed](#the-order-and-what-changed). Between
 milestones 2 and 3 there is one short step that is not a milestone:
 [skills for the work](#between-milestones-2-and-3-skills-for-the-work-done).
@@ -34,7 +35,7 @@ All four share one engine: buckets, bucket files and the IB-Tree.
 | 2 | Portable store you can rely on | Delete keys, survive a crash, use it from the command line, on Linux, macOS and Windows | Done 2026-12-27 |
 | | Skills for the work (a short step, not a milestone) | Have the agent run the tests and read the logs the same way every time | Done 2026-12-27 |
 | 3 | Comparison, first part: the key-value store | See first numbers for the store against other open-source stores on the same workloads | Done 2026-12-28 |
-| 4 | Portable columnar database | Keep a table with typed columns on one device, and query it by ranges on indexed columns and for the nearest rows | Sketch |
+| 4 | Portable columnar database | Keep a table with typed columns on one device, and query it by a range on an indexed column and for the nearest rows, also in a small SQL; use keys of more types in both stores | Planned 2027-01-01 |
 | 5 | Comparison, second part: both stores | See, in one report, how the key-value store and the columnar database do against others | Sketch |
 | 6 | Both portable stores, tuned | See both keep up with changing data, and see the comparison improve | Sketch |
 | 7 | Cloud key-value store, one node | Talk to the store over the network | Sketch |
@@ -72,6 +73,19 @@ Hai added two kinds of query on 2026-12-28, after the first comparison:
 - **Searches for the nearest values (k-NN)**, on one index and over several
   columns. The papers do not have them. They are in the sketch of
   milestone 4.
+
+Hai changed three things on 2027-01-01, when milestone 4 was planned:
+
+- **The faster checksum was built first**, before milestone 4, as issue
+  #103. It is the first item of the tuning; see
+  [what the first comparison asks of the tuning](#what-the-first-comparison-asks-of-the-tuning).
+- **Queries over several columns are not in milestone 4.** A range on
+  several columns and the nearest rows to a point in a few columns need an
+  index on several keys, which is a different design from buckets built for
+  one key. They are thought through on their own, and are in no milestone
+  yet.
+- **The engine takes keys of any type** with an order, in milestone 4, and
+  the key-value store gets them too.
 
 In the first version of this page the tuning was milestone 4 and the columnar
 database milestone 5. What moved:
@@ -213,64 +227,52 @@ first part uses RocksDB, as the LSM tree, and redb, as a B-tree store.
 Learned indexes such as PGM-index (Apache 2.0) and ALEX (MIT) are index
 structures, not stores. Comparing the IB-Tree with them belongs to milestone 6.
 
-## Milestone 4: portable columnar database (sketch)
+## Milestone 4: portable columnar database (planned)
 
 The PLI paper is about clustered indexes for databases, and the Min-Max and
-LDI papers are about column stores, so this is the papers' own setting.
+LDI papers are about column stores, so this is the papers' own setting. The
+detail is in [`milestone-4.md`](milestone-4.md), drafted on 2027-01-01 from
+a voice call with Hai.
 
 How the papers index a column store. A table is split into groups of columns,
 called projections. Each projection has one indexed column and its own index:
 a row goes into the bucket for the interval that the indexed column's value
 falls in, a full bucket is written to disk, and the IB-Tree records the
-bucket's lowest and highest value. That is the key-value store with the
-indexed column's value as the key and the projection's other columns as the
-value. The LDI paper's experiments use three projections of one table, of 29,
-4 and 5 columns, indexed on three different columns.
+bucket's lowest and highest value. The LDI paper's experiments use three
+projections of one table, of 29, 4 and 5 columns, indexed on three different
+columns.
 
-- **Tables with typed columns**, stored column by column, not row by row.
-- **Projections**, each with a PLI index on its indexed column. Rows are
-  grouped into buckets by that column's value, approximately sorted, so a
-  query with a range on it reads few buckets.
-- **Queries**: select some columns of the rows where the indexed column is in
-  a range, and simple sums and counts over them.
-- **Queries the papers do not have**, asked for by Hai on 2026-12-28. The
-  first comparison showed that the design is nearest to the other stores on
-  wide range queries and farthest on the lookup of one key, so the queries
-  built next are of the first kind.
-  - **The k nearest values on one index** (k-NN). The search reads the
-    buckets around the value asked for and keeps the k nearest values. It
-    stops when no bucket that was not read has a range that can hold a
-    nearer one. The key-value store gets this first, since it has one index.
-  - **A range on several columns at once**, such as a distance between two
-    values and an amount between two values.
-  - **The k nearest rows to a point in a few columns.** Two ways to build
-    it, to be weighed at the design step:
-    - **Several indexes**, one for each column. A range in each index gives
-      candidate rows, and the rows are matched by a row number that every
-      projection keeps. The papers' model has no such number.
-    - **One index on a key computed from the columns.** iDistance (Jagadish
-      and others, ACM TODS 2005) uses the distance to a reference point; a
-      space-filling curve such as Z-order mixes the bits of the columns.
-      Either turns the search into the one-index search above, and the
-      index then serves that group of columns only.
-  - **For a few columns**, about 2 to 5, not for long vectors. With
-    hundreds of dimensions a range on each column removes almost no rows,
-    and stores built for vectors do better.
-- **The same engine** as the key-value store. What the engine must learn for
-  columns is designed at the start of this milestone:
-  - **Keys of more types** than `u64`: signed integers, floating point,
-    strings. An indexed column such as a distance or an amount is not a whole
-    number.
-  - **Keys that repeat.** The key-value store keeps the newest value of a key.
-    A projection keeps every row, and many rows have the same value in the
-    indexed column.
-  - **One row in several indexes**, one per projection. The papers use a
-    simple model: no column is in two projections, and no projection holds
-    all columns.
-  - **A column layout inside a bucket file**, so that a query that needs few
-    columns reads less. The papers do not describe one, and the research code
-    in `cpp/` has none.
-- **The performance program** gets a columnar workload.
+- **Tables with typed columns**, whole numbers, floating-point numbers and
+  text, in projections, each with a PLI index on its indexed column.
+- **Stored column by column** inside a bucket file, with a checksum for each
+  column, so that a query that needs few columns reads less. The papers do
+  not describe a layout, and the research code in `cpp/` has none.
+- **Rows are inserted and deleted.** Every row has a row number, and a
+  delete adds it to a list that every query skips. No bucket file changes,
+  as PLI and PLI+ say.
+- **Queries on one index**: the rows in a range of the indexed column of one
+  projection, with chosen columns, and a count, a sum, the lowest, the
+  highest or the average over them.
+- **The k nearest values on one index** (k-NN), asked for by Hai on
+  2026-12-28. The search reads the buckets around the value asked for and
+  keeps the k nearest. It stops when no bucket that was not read has a range
+  that can hold a nearer one. The key-value store gets it first.
+- **Keys of any type with an order**, in the engine: `u64`, signed whole
+  numbers, floating-point numbers and text. The key-value store gets them
+  too.
+- **Three ways to use it**: a Rust library, commands in `pli` with loading
+  from a CSV file, and a small SQL.
+- **The same engine** as the key-value store, and the same promises: a crash
+  of the program loses nothing that was confirmed.
+- **The performance program** gets a table workload.
+
+Not in it: queries that use more than one index. A range on several columns
+and the nearest rows to a point in a few columns were in the sketch of this
+milestone. Hai moved them out on 2027-01-01. Two ways to build them are
+written down in [`milestone-4.md`](milestone-4.md#left-for-later): several
+indexes matched by row number, and one index on a key worked out from the
+columns, such as a Z-order key or the distance of iDistance (Jagadish and
+others, ACM TODS 2005).
 
 ## Milestone 5: comparison, second part: both stores (sketch)
 
@@ -281,7 +283,7 @@ value. The LDI paper's experiments use three projections of one table, of 29,
 - **Range queries at the papers' sizes**: scans of 1%, 10% and 30% of the
   keys, next to the lookups. The first part had no scan wider than 1%.
 - **The nearest-value searches of milestone 4**: the k nearest keys against
-  the key-value stores, and the queries over several columns against the
+  the key-value stores, and the nearest rows on one index against the
   columnar database.
 - **The result**: one report page for both stores, and a list of where each is
   behind. That list sets the order of work in milestone 6.
@@ -306,6 +308,7 @@ Added on 2026-12-28 at Hai's request, because the store does not do well
 against the other stores yet. The numbers are in
 [`comparison-1.md`](comparison-1.md). The order below is Claude's proposal;
 Hai has not agreed to it, and it is set when this milestone is planned.
+Item 1 is built; the table below shows the store before it.
 
 Where the store stands against redb and RocksDB:
 
@@ -351,11 +354,42 @@ The work, in the order Claude proposes:
      once in its bucket file, and the two take about a quarter of the time
      of a put.
 
-   The instruction on ARM computes this CRC-32. The one on Intel and AMD
-   processors computes another CRC, so there it needs a longer method or a
-   crate; this is looked at when the issue is written. The change is small
-   and touches no format, so it could be one issue before milestone 4.
-   That is for Hai to decide.
+   **Done on 2027-01-01**, before milestone 4, at Hai's word: issue #103,
+   pull request #104. `crc32` now takes 8 bytes in one step, with 8 tables,
+   and gives the same values, so no file format changed. The processor's
+   CRC instruction is not used: on ARM it computes this CRC-32, on Intel
+   and AMD processors it computes another CRC, and either needs `unsafe`
+   code. It stays a possible later step.
+
+   What was measured, on the code before and after the change, in a Docker
+   container on a Mac with an ARM processor, on 2027-01-01. These are not
+   runs of the workflow `Compare`, and their speeds cannot be set next to
+   those of [`comparison-1.md`](comparison-1.md).
+
+   `pli-compare` with 1 million keys, values of 100 bytes and at most 1,024
+   open buckets, as in the side trial of the report; one run for each
+   version, with 50 scans of each width and 1,000 lookups. Times slower
+   than RocksDB at the median, before and after:
+
+   | Pattern | Scan of 1% | Scan of 10% | Scan of 30% |
+   | --- | ---: | ---: | ---: |
+   | Sequential | 2.9, now 1.4 | 2.7, now 1.3 | 3.0, now 1.6 |
+   | Random | 4.7, now 2.1 | 2.8, now 1.6 | 2.9, now 1.6 |
+   | Drifting | 3.2, now 1.5 | 2.9, now 1.6 | 3.1, now 1.8 |
+
+   - A scan of 10% or 30% of the keys is now 1.3 to 1.8 times slower than
+     RocksDB, as the trial led to expect, and 4.4 to 6.2 times slower than
+     redb, where it was 8.2 to 11.2 in the same run.
+   - A lookup that finds its key took 385 µs at the median on sequential
+     keys and takes 133 µs; on random keys 3,851 µs and now 1,281 µs.
+     RocksDB takes 4 to 6 µs, so items 2 and 3 are still needed.
+   - Loading: 14% to 24% more puts a second, from one run.
+
+   `pli-bench` with 200,000 keys and its small values, twice for each
+   version, both rounds alike and every count equal before and after: 8,100
+   to 8,200 lookups a second on sequential keys became 17,700 to 18,000, 496
+   to 499 on random keys became 1,044 to 1,073, and a scan of 100 keys went
+   from 144 to 146 µs to 67 to 73 µs on sequential keys.
 2. **Keep bucket files that were read in memory**, up to a size the user
    sets. A second read of a file then costs no reading and no checksum.
    Both other stores do this.
