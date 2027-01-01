@@ -351,13 +351,35 @@ The rules are in `bench/src/key_type.rs`, and nowhere else. Because the
 order is kept, a store of any key type sees the same load: every key goes to
 the same open bucket, and every lookup and scan reads the same files. So with
 the same other options every `count` row but `bytes on disk` is the same for
-all four key types, and the difference in the timings is what the key type
-costs. `bytes on disk` is the same for `u64`, `i64` and `float`, whose keys
-are 8 bytes each, and larger for `text`, whose keys are 24 bytes each: 4 for
-the length and 20 digits. One more row holds the bytes of keys, and only
-with `--readers`: `log bytes at close` is then the same for the three key
-types of 8 bytes and larger for `text`. The key is made from its number at
-each call of the store, inside the time that is measured.
+all four key types, but for the two cases below, and the difference in the
+timings is what the key type costs. `bytes on disk` is the same for `u64`,
+`i64` and `float`, whose keys are 8 bytes each, and larger for `text`, whose
+keys are 24 bytes each: 4 for the length and 20 digits. The key is made from
+its number at each call of the store, inside the time that is measured.
+
+The store makes a save point by itself when its log has grown past a limit
+in bytes, 64 MiB, and a save point writes the open buckets as they are, full
+or not. A log record of a put is 33 bytes with a key of 8 bytes and 49 bytes
+with a `text` key, so with one limit a `text` store would make its save
+points after fewer puts, and its bucket files would differ. The program
+gives a `text` store a larger limit instead, worked out in puts: the
+2,033,601 puts that fit below 64 MiB with keys of 8 bytes, at 49 bytes each.
+So a store of any key type makes a save point with every 2,033,602nd put.
+The limit of the other three key types is the 64 MiB of the store.
+
+The two cases in which a `count` row of a `text` run differs from the row of
+the other three key types:
+
+- With `--readers`, `log bytes at close` is larger: it holds the bytes of
+  the keys that were put beside the lookups.
+- With `--deletes`, when the log passes its limit while keys are deleted,
+  `bucket files`, `files per lookup` and `files per scan` can differ. The
+  record of a delete is 8 bytes smaller than that of a put, 25 and 41 bytes,
+  and one limit in bytes cannot stand for the same number of both, so the
+  save point can fall at another delete. This does not happen while the puts
+  since the last save point, which are `keys` less the highest multiple of
+  2,033,602 that is not above it, and `deletes` are together 2,033,601 or
+  fewer: the log then stays below its limit for every key type.
 
 `--key-type float` is refused with a configuration that can make a key of
 2^53, 9007199254740992, or more, since such numbers are not all exact as an

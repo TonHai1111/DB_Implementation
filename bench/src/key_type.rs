@@ -9,6 +9,11 @@
 //! why the counts of a run do not depend on the key type, but for the bytes
 //! of the keys themselves.
 //!
+//! The bytes of a key change one more thing: the store makes a save point
+//! when its log has grown past a limit in bytes, and the log holds the
+//! keys. [`log_limit`] gives each key type the limit with which the save
+//! points fall after the same puts, and says where that ends.
+//!
 //! The four rules are the four `from_number` functions of this file, and no
 //! other code of the crate makes a key.
 
@@ -25,6 +30,48 @@ pub(crate) trait BenchKey: Key {
     /// The key for `number`. Of two numbers, the lower one gives the lower
     /// key, and two different numbers give two different keys.
     fn from_number(number: u64) -> Self;
+
+    /// The bytes of one key in a file of the store. They are the same for
+    /// every key this type makes of a number.
+    const KEY_BYTES: u64;
+}
+
+/// The bytes of a log before its records: marker, version and key type.
+const LOG_HEADER_BYTES: u64 = 13;
+
+/// The bytes of the log record of a put, without the key: 4 of length, 4
+/// of checksum, 1 for the kind, 8 for the sequence number and the 8 of the
+/// value, which is the number of the key.
+const PUT_RECORD_BYTES_WITHOUT_KEY: u64 = 25;
+
+/// The log limit for a store of `K` keys with which it makes its save
+/// points after the same puts as a store of `u64` keys does with
+/// `u64_limit`.
+///
+/// A store makes a save point when its log has grown past a limit in
+/// bytes, and a save point writes the open buckets as they are, full or
+/// not. With one limit for every key type, a store of text keys, whose log
+/// records are larger, would make its save points after fewer puts, and
+/// the bucket files and the files a lookup and a scan read would differ.
+/// So the limit is worked out in puts: as many records of a put as fit
+/// below `u64_limit` with `u64` keys, at the size they have with `K` keys.
+/// The limit of a key type of 8 bytes is `u64_limit` itself.
+///
+/// This holds for puts. The record of a delete is 8 bytes smaller than
+/// that of a put for every key type, so for text keys it is a larger part
+/// of the limit than for `u64` keys, and a limit in bytes cannot stand for
+/// the same number of both: when the log passes its limit while keys are
+/// deleted, a store of text keys can do so at another delete than a store
+/// of `u64` keys. The log does not pass it, for any key type, while the
+/// puts since the last save point and the deletes are together no more
+/// than the puts that fit.
+pub(crate) fn log_limit<K: BenchKey>(u64_limit: u64) -> u64 {
+    if K::KEY_BYTES == u64::KEY_BYTES {
+        return u64_limit;
+    }
+    let puts_that_fit = u64_limit.saturating_sub(LOG_HEADER_BYTES)
+        / (PUT_RECORD_BYTES_WITHOUT_KEY + u64::KEY_BYTES);
+    LOG_HEADER_BYTES + puts_that_fit * (PUT_RECORD_BYTES_WITHOUT_KEY + K::KEY_BYTES)
 }
 
 impl BenchKey for u64 {
@@ -32,6 +79,8 @@ impl BenchKey for u64 {
     fn from_number(number: u64) -> u64 {
         number
     }
+
+    const KEY_BYTES: u64 = 8;
 }
 
 impl BenchKey for i64 {
@@ -47,6 +96,8 @@ impl BenchKey for i64 {
     fn from_number(number: u64) -> i64 {
         (number ^ (1 << 63)) as i64
     }
+
+    const KEY_BYTES: u64 = 8;
 }
 
 impl BenchKey for FloatKey {
@@ -62,6 +113,8 @@ impl BenchKey for FloatKey {
     fn from_number(number: u64) -> FloatKey {
         FloatKey::new(number as f64).expect("a whole number is not \"not a number\"")
     }
+
+    const KEY_BYTES: u64 = 8;
 }
 
 impl BenchKey for String {
@@ -76,6 +129,9 @@ impl BenchKey for String {
     fn from_number(number: u64) -> String {
         format!("{number:020}")
     }
+
+    /// 4 bytes for the length of the text and its 20 digits.
+    const KEY_BYTES: u64 = 24;
 }
 
 #[cfg(test)]
@@ -106,6 +162,56 @@ mod tests {
         all.into_iter()
             .filter(|&(_, high)| u128::from(high) < limit)
             .collect()
+    }
+
+    /// The bytes of the key of `number` as the store writes them.
+    fn written<K: BenchKey>(number: u64) -> u64 {
+        let mut bytes = Vec::new();
+        K::from_number(number).write_to(&mut bytes);
+        bytes.len() as u64
+    }
+
+    #[test]
+    fn key_bytes_are_the_bytes_the_store_writes_for_a_key() {
+        for number in [0, 1 << 40, u64::MAX >> 11, u64::MAX] {
+            assert_eq!(written::<u64>(number), u64::KEY_BYTES);
+            assert_eq!(written::<i64>(number), i64::KEY_BYTES);
+            assert_eq!(written::<String>(number), String::KEY_BYTES);
+        }
+        for number in [0, 1 << 40, FLOAT_EXACT_LIMIT - 1] {
+            assert_eq!(written::<FloatKey>(number), FloatKey::KEY_BYTES);
+        }
+    }
+
+    #[test]
+    fn the_log_limit_of_a_key_type_of_8_bytes_is_the_limit_as_it_is() {
+        for limit in [1, 13, 100, 3_285, 64 * 1024 * 1024] {
+            assert_eq!(log_limit::<u64>(limit), limit);
+            assert_eq!(log_limit::<i64>(limit), limit);
+            assert_eq!(log_limit::<FloatKey>(limit), limit);
+        }
+    }
+
+    #[test]
+    fn the_log_limit_of_text_keys_is_passed_by_the_same_put_as_that_of_u64_keys() {
+        // The put after which a log of records of `record` bytes is past
+        // `limit`, counted from 1.
+        let put_past = |limit: u64, record: u64| {
+            (1..)
+                .find(|puts| 13 + puts * record > limit)
+                .expect("a put")
+        };
+        for limit in [1, 12, 13, 14, 45, 46, 47, 3_279, 3_280, 3_285, 3_312, 3_313] {
+            assert_eq!(
+                put_past(log_limit::<String>(limit), 49),
+                put_past(limit, 33),
+                "{limit}"
+            );
+        }
+        // The default limit of the store, 64 MiB: the 2,033,602nd put.
+        let limit = 64 * 1024 * 1024;
+        assert_eq!((limit - 13) / 33, 2_033_601);
+        assert_eq!(log_limit::<String>(limit), 13 + 2_033_601 * 49);
     }
 
     /// Two numbers and their two keys are in the same order.

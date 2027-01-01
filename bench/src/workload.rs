@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use pli_local::{FloatKey, Interval, KeyType, Options, Store};
 
-use crate::key_type::BenchKey;
+use crate::key_type::{log_limit, BenchKey};
 use crate::keys::keys;
 use crate::rng::Rng;
 use crate::{Config, Error, Report};
@@ -63,17 +63,28 @@ const DELETES_SEED: u64 = 0xDE1E_7ED0_DE1E_7ED0;
 /// run is over. A bucket capacity of 0 is an error of the store, and a
 /// configuration that [`Config::check`] refuses is an error.
 pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
+    run_with_log_limit(config, folder, Options::default().max_log_bytes)
+}
+
+/// [`run`] with `u64_log_limit` as the log limit of a store of `u64` keys,
+/// in the place of the default of the store. A test gives a small one, so
+/// that a short run makes save points.
+fn run_with_log_limit(config: &Config, folder: &Path, u64_log_limit: u64) -> Result<Report, Error> {
     match config.key_type {
-        KeyType::U64 => run_with_keys::<u64>(config, folder),
-        KeyType::I64 => run_with_keys::<i64>(config, folder),
-        KeyType::Float => run_with_keys::<FloatKey>(config, folder),
-        KeyType::Text => run_with_keys::<String>(config, folder),
+        KeyType::U64 => run_with_keys::<u64>(config, folder, u64_log_limit),
+        KeyType::I64 => run_with_keys::<i64>(config, folder, u64_log_limit),
+        KeyType::Float => run_with_keys::<FloatKey>(config, folder, u64_log_limit),
+        KeyType::Text => run_with_keys::<String>(config, folder, u64_log_limit),
     }
 }
 
-/// [`run`] on a store of the key type `K`, which is the key type of the
-/// configuration.
-fn run_with_keys<K: BenchKey>(config: &Config, folder: &Path) -> Result<Report, Error> {
+/// [`run_with_log_limit`] on a store of the key type `K`, which is the key
+/// type of the configuration.
+fn run_with_keys<K: BenchKey>(
+    config: &Config,
+    folder: &Path,
+    u64_log_limit: u64,
+) -> Result<Report, Error> {
     config.check().map_err(Error::BadConfig)?;
     match fs::read_dir(folder) {
         Ok(mut entries) => {
@@ -87,6 +98,11 @@ fn run_with_keys<K: BenchKey>(config: &Config, folder: &Path) -> Result<Report, 
     let options = Options {
         bucket_capacity: config.bucket_capacity,
         sync_writes: config.sync_writes,
+        // The store makes a save point when its log has grown past a limit
+        // in bytes, and a save point writes buckets that are not full. The
+        // limit allows for the bytes of a key of `K`, so that the save
+        // points fall after the same puts for every key type.
+        max_log_bytes: log_limit::<K>(u64_log_limit),
         ..Options::default()
     };
     let keys = keys(config.pattern, config.keys, config.seed);
@@ -896,6 +912,49 @@ mod tests {
                     assert!(more >= 350 * 16, "{pattern} {more}");
                 } else {
                     assert_eq!(report.bytes_on_disk, u64_keys.bytes_on_disk, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn save_points_of_the_store_fall_after_the_same_puts_for_every_key_type() {
+        // A log of `u64` keys is past this limit with its 100th put: 99
+        // records of 33 bytes and the header of 13 bytes fit, with 5 bytes
+        // to spare. A put of a text key is 49 bytes, and with the same
+        // limit in bytes the 68th would be past it.
+        let limit = 13 + 99 * 33 + 5;
+        for pattern in Pattern::ALL {
+            for readers in [0, 2] {
+                let of = |key_type, limit| {
+                    // 50 puts follow the second save point, and with the
+                    // 40 deletes the log stays below its limit.
+                    let config = Config {
+                        deletes: 40,
+                        readers,
+                        key_type,
+                        ..config(pattern)
+                    };
+                    run_with_log_limit(&config, folder().path(), limit).expect("run")
+                };
+                let u64_keys = of(KeyType::U64, limit);
+                // The run crosses the limit: the save points write buckets
+                // that a run with the default limit fills first.
+                let without = of(KeyType::U64, Options::default().max_log_bytes);
+                assert!(u64_keys.bucket_files > without.bucket_files, "{pattern}");
+                for key_type in [KeyType::I64, KeyType::Float, KeyType::Text] {
+                    let name = key_type.name();
+                    let report = of(key_type, limit);
+                    assert_eq!(
+                        counts_of_any_key_type(&report),
+                        counts_of_any_key_type(&u64_keys),
+                        "{pattern} {readers} {name}"
+                    );
+                    // With readers, the 250 puts beside them make two save
+                    // points too, and 50 records are left in the log.
+                    let record = if key_type == KeyType::Text { 49 } else { 33 };
+                    let left = if readers == 0 { 0 } else { 50 * record };
+                    assert_eq!(report.log_bytes_before_close, 13 + left, "{pattern} {name}");
                 }
             }
         }
