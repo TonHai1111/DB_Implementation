@@ -14,7 +14,7 @@ use std::io::Write;
 
 /// What `pli --help` prints.
 const USAGE: &str = "\
-Usage: pli [--hex] <command> <folder> [arguments]
+Usage: pli [--key-type <type>] [--hex] <command> <folder> [arguments]
 
 Uses the PLI key-value store in <folder> from a terminal. Every command
 opens the store, does its work and closes it.
@@ -27,22 +27,45 @@ Commands:
   delete <folder> <key>        delete the key
   scan <folder> <low> <high>   print one line for each key from <low> to
                                <high>, ascending: the key, a tab, the value
-  stats <folder>               print what the store holds
+  stats <folder>               print what the store holds, and its key type
   check <folder>               read every file of the store and print every
                                problem found, one per line, and a last line
                                that says whether the store is sound; the
                                exit code is 1 for a damaged store; nothing
                                in the folder is changed
 
-A key is a whole number from 0 to 18446744073709551615. A value is text.
 put and delete make a new store in an empty or missing folder. The other
-commands fail on a folder with no store.
+commands fail on a folder with no store. A value is text.
+
+A store has one key type, named with --key-type when the store is made.
+Every later command reads the key type from the store. The four key types,
+and how a key of each is written:
+  u64      a whole number from 0 to 18446744073709551615, such as 42;
+           the key type of a store made without --key-type
+  i64      a whole number from -9223372036854775808 to 9223372036854775807,
+           such as -5
+  float    a floating-point number, such as 1.5, -2, 1e10, inf or -inf;
+           \"not a number\" is no key, and -0 is the key 0
+  text     any text, such as alice; the order of text keys is the order of
+           their bytes in UTF-8
+A key that starts with one - is a key, not an option. scan prints a key as
+it is written here. In a text key it prints a tab as \\t, a line feed as
+\\n, a carriage return as \\r and a backslash as \\\\, so a line is always
+one key, a tab and the value. A key on the command line is taken as it is
+typed.
 
 Options:
+  --key-type <type>
+               the key type of the store: u64, i64, float or text. put and
+               delete make a new store of this key type. On a folder that
+               holds a store the option is not needed, and a command with
+               another key type than the store has fails and changes
+               nothing.
   --hex        put takes the value as hexadecimal digits, two for a byte;
                get and scan print values that way. Without it, get and
                scan refuse a value that is not valid UTF-8 text.
-  --           what follows is no option, so a value can start with --
+  --           what follows is no option, so a value or a key can start
+               with --
   --help       print this text
   --version    print the version
 
@@ -60,8 +83,10 @@ Exit codes: 0 done; 1 the key is not there (get), or the store is damaged
 /// The exit code is 0 when the command did its work. It is 1 when `get`
 /// found no value for the key, and when `check` found the store damaged.
 /// It is 2 for an error: a wrong command, a missing or extra argument, a
-/// key that is not a number, a store that is in use, a store that cannot be
-/// opened, an argument that is not valid UTF-8 text, and anything else that kept the command from its work. Then
+/// key that is not a key of the key type of the store, a `--key-type` that
+/// names no key type or another one than the store has, a store that is in
+/// use, a store that cannot be opened, an argument that is not valid UTF-8
+/// text, and anything else that kept the command from its work. Then
 /// nothing was written to `output`.
 pub fn run<A: AsRef<OsStr>>(
     arguments: &[A],
@@ -140,6 +165,13 @@ mod tests {
             "stats <folder>",
             "check <folder>",
             "--hex",
+            "--key-type <type>",
+            "u64, i64, float or text",
+            "u64      a whole number from 0 to 18446744073709551615",
+            "i64      a whole number from -9223372036854775808 to 9223372036854775807",
+            "float    a floating-point number, such as 1.5, -2, 1e10, inf or -inf",
+            "text     any text",
+            "a tab as \\t",
             "--help",
             "--version",
         ] {
