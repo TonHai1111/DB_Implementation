@@ -75,9 +75,11 @@ the store cannot use: `Store::open` fails with an error that names the
 file. A log of version 2 that names another key type than the list does is
 refused as a log, and is not changed, and a list of version 3 that names
 another key type than the log does is refused with
-`StoreListError::WrongKeyType`. `pli check` reads a store of `u64` keys
-only: it reports a bucket file, a list or a log of another key type as a
-file that cannot be used.
+`StoreListError::WrongKeyType`. `check` of `pli-local`, which `pli check`
+calls, reads a store of any key type: it takes the key type from the list,
+or from the log when the folder has no list, as the function `key_type`
+does, and reports a bucket file or a log of another key type as a file
+that cannot be used.
 
 A folder is named after the versions of the formats in it.
 

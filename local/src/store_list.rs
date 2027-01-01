@@ -266,9 +266,27 @@ fn encode<K: Key>(list: &StoreList<K>) -> Vec<u8> {
     bytes
 }
 
-/// The list in the bytes of its file, read as a list of keys of the type
-/// `K`.
-fn decode<K: Key>(bytes: &[u8]) -> Result<StoreList<K>, StoreListError> {
+/// Reads the file of the list in `folder` and returns the key type of the
+/// list, which is at its start: the one a list of version 3 names, and `u64` for a list of version
+/// 1 or 2. Returns `None` when the folder has no list.
+///
+/// Only the marker, the version and the key type are judged, so the checksum
+/// is not checked: this says which key type [`read_store_list`] is to be
+/// told, and not that the list is sound.
+pub(crate) fn read_store_list_key_type(folder: &Path) -> Result<Option<KeyType>, crate::Error> {
+    let bytes = match fs::read(folder.join(FILE_NAME)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let (_, key_type, _) = read_start(&bytes)?;
+    Ok(Some(key_type))
+}
+
+/// Reads the start of the bytes of a list: the marker, the format version
+/// and, in a list of version 3, the key type. Returns the version, the key
+/// type, and the bytes after them.
+fn read_start(bytes: &[u8]) -> Result<(u32, KeyType, Reader<'_>), StoreListError> {
     let marker_read = &bytes[..bytes.len().min(MARKER.len())];
     if !MARKER.starts_with(marker_read) {
         return Err(StoreListError::BadMarker);
@@ -285,6 +303,13 @@ fn decode<K: Key>(bytes: &[u8]) -> Result<StoreList<K>, StoreListError> {
         VERSION_2 | VERSION_1 => KeyType::U64,
         unknown => return Err(StoreListError::UnknownVersion(unknown)),
     };
+    Ok((version, key_type, rest))
+}
+
+/// The list in the bytes of its file, read as a list of keys of the type
+/// `K`.
+fn decode<K: Key>(bytes: &[u8]) -> Result<StoreList<K>, StoreListError> {
+    let (version, key_type, rest) = read_start(bytes)?;
     if key_type != K::TYPE {
         return Err(StoreListError::WrongKeyType {
             file: key_type,

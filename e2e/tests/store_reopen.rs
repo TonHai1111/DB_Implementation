@@ -7,7 +7,8 @@
 //! A second test reads the bytes of the list of a store with several open
 //! buckets: it is of version 3 and names the key type `u64`. With the key
 //! type changed to text, and a checksum that matches, the list is refused
-//! and nothing in the folder is changed.
+//! and nothing in the folder is changed; the check of the folder then reads
+//! it as a store of text keys and reports the files of `u64` keys.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -267,14 +268,31 @@ fn the_list_names_the_key_type_u64_and_a_list_of_text_keys_is_refused() {
         assert!(error.to_string().ends_with(message), "{error}");
         assert_eq!(contents(&path), before, "open changed the folder");
     }
-    // The check of the store reports the list, by its name.
-    assert_eq!(
-        pli_local::check(&path).expect("check"),
-        [Problem::Unusable {
-            file: LIST.to_string(),
-            reason: message.to_string(),
-        }]
-    );
+    // The check of a folder takes the key type of the store from the list,
+    // so it reads this folder as a store of text keys. The list, whose keys
+    // are the bytes of `u64` keys, ends too early when they are read as
+    // text, and every bucket file and the log are of another key type than
+    // the list names: each is reported by its name, with both key types.
+    assert_eq!(pli_local::key_type(&path).expect("key type"), KeyType::Text);
+    let mut problems = vec![Problem::CutShort {
+        file: LIST.to_string(),
+    }];
+    for name in before.keys().filter(|name| name.starts_with("bucket-")) {
+        problems.push(Problem::Unusable {
+            file: name.clone(),
+            reason: "the bucket file holds keys of the type u64, \
+                     and keys of the type text were expected"
+                .to_string(),
+        });
+    }
+    problems.push(Problem::Unusable {
+        file: "store-log".to_string(),
+        reason: "the log file holds keys of the type u64, \
+                 and keys of the type text were expected"
+            .to_string(),
+    });
+    assert!(problems.len() > 3, "{problems:?}");
+    assert_eq!(pli_local::check(&path).expect("check"), problems);
     assert_eq!(contents(&path), before, "the check changed the folder");
 
     // A byte that is the tag of no key type is refused too.

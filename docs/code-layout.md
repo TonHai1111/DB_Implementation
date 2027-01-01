@@ -20,7 +20,8 @@ lock on its folder, so that a second open of the folder is refused, is
 opened only if it is there, says what it holds, can be shared between
 threads, which read while others write, lines the writes of several threads
 up and adds the ones that wait together to the log with one write, and whose
-folder is checked for damage, its
+folder is checked for damage, for any key type, and is asked for the key
+type of its store, its
 `Options` and its store list, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
@@ -45,6 +46,8 @@ refused,
 and a test of a store of text keys, one of floating-point keys and one of
 signed whole numbers, each refused when it is opened as a store of `u64`
 keys,
+and a test of the check of a folder with a store of text keys and one of
+floating-point keys,
 and a test of the open buckets of the engine with text keys and with
 floating-point keys,
 and the
@@ -277,7 +280,8 @@ engine/
                    of the type; decimal digits for u64 and i64, what {}
                    gives for the f64 of a FloatKey, with inf and -inf,
                    "not a number" refused and -0 read as 0, and the key
-                   itself for String; nothing uses the text yet;
+                   itself for String; check of pli-local uses the text
+                   for Problem::KeyOutsideRange;
                    interval.rs, bucket.rs, interval_index.rs,
                    bucket_file.rs, log.rs and open_buckets.rs use it
     open_buckets.rs  OpenBuckets<K>: the open buckets, in the order of
@@ -428,12 +432,26 @@ local/
                    range the list gives for it, a log with a damaged end,
                    bucket files with no list whose entries the log does
                    not hold, a file that is unusable for another reason,
-                   a bucket file or a list with a key type other than
-                   u64 among them: check reads a store of u64 keys only;
-                   it changes
+                   a bucket file or a log with another key type than
+                   the list names among them; KeyOutsideRange holds the
+                   key and the two ends of the range as text, as
+                   Key::to_text gives them, and prints a control
+                   character of a text key as its escape, so a problem
+                   is one line; check reads a store of any
+                   key type: it finds the key type as key_type does, u64
+                   when neither the list nor the log tells one, and
+                   reads every file as one of that key type; it changes
                    nothing in the folder, takes the lock when the file
                    `lock` is there, and fails with Error::InUse on an
-                   open store and Error::NoStore on a folder with none
+                   open store and Error::NoStore on a folder with none;
+                   key_type: the KeyType of the store in a folder, read
+                   from the list, of which only the start is judged and
+                   not the checksum, from the log when the
+                   folder has no list, u64 for a list or a log of a
+                   version that names no key type; it changes nothing
+                   and takes no lock, and fails with Error::NoStore on
+                   a folder with no store and with the error of a list
+                   or a log it cannot read
     store_list.rs  the store list, the file `store-list` in the folder,
                    written at a save point:
                    StoreList<K> for any key type K, a plain StoreList
@@ -449,7 +467,8 @@ local/
                    1, with no owned ranges either, are still read, as
                    lists of u64 keys, and their owned ranges become
                    starts; the list is read with the key type it is
-                   expected to have; StoreListError, with WrongKeyType,
+                   expected to have, and read_store_list_key_type reads
+                   the file, judges only its start and returns its key type; StoreListError, with WrongKeyType,
                    UnknownKeyType and BadKey for a list of another key
                    type, of an unknown one, and with a key whose bytes
                    cannot be read; the
@@ -521,9 +540,10 @@ local/
                    dropped, has no problem; every kind of damage is
                    reported, a closed store whose list is missing
                    included; nothing in the folder is changed; a folder
-                   with no store and a store in use are errors; a list
-                   of another key type than u64 is reported as unusable,
-                   and the store does not open
+                   with no store and a store in use are errors; with
+                   a list of another key type than u64, the bucket
+                   files and the log are reported as unusable, and the
+                   store does not open
 ```
 
 The `bench` crate is a library and a program. The library has one public
@@ -850,8 +870,10 @@ e2e/
                        key type u64 and the starts; the store opens again
                        with every key; with the key type changed to text
                        and the right checksum, open fails with the error
-                       for a wrong key type, check reports the list, and
-                       no file of the folder has changed
+                       for a wrong key type, check reads the folder as a
+                       store of text keys and reports the bucket files and
+                       the log of u64 keys, and no file of the folder has
+                       changed
     bench_small.rs     the performance program at a small size: one run of
                        each load pattern, its exact counts checked against
                        values worked out in the test, the bucket files
@@ -1046,6 +1068,16 @@ e2e/
                        the model's after every key, and that every key
                        that was sent is in exactly one bucket, handed
                        out or still open
+    check_key_types.rs the check of a folder for a store of String keys
+                       and one of FloatKey keys, each made through Store
+                       with several bucket files: key_type gives the key
+                       type and check finds no problem; one byte of a
+                       bucket file is changed, and check reports its
+                       checksum; another bucket file is replaced with one
+                       written with write_bucket_file that holds a key
+                       outside the range of the file, and check reports
+                       KeyOutsideRange with that key as text; neither
+                       function changes a file of the folder
     data/              the kept stores: small store folders, about one
                        kilobyte each, written once, committed, and never
                        written again; git treats them as binary
