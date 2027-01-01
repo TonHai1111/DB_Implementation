@@ -266,8 +266,8 @@ fn encode<K: Key>(list: &StoreList<K>) -> Vec<u8> {
     bytes
 }
 
-/// Reads the start of the list in `folder` and returns the key type of the
-/// list: the one a list of version 3 names, and `u64` for a list of version
+/// Reads the file of the list in `folder` and returns the key type of the
+/// list, which is at its start: the one a list of version 3 names, and `u64` for a list of version
 /// 1 or 2. Returns `None` when the folder has no list.
 ///
 /// Only the marker, the version and the key type are judged, so the checksum

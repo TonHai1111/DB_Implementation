@@ -7,7 +7,7 @@
 //! type of the store in a folder, and the check reads every file with it.
 
 use std::collections::BTreeSet;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -48,7 +48,10 @@ pub enum Problem {
     /// the file. One problem is reported for a file: `key` is the first
     /// such key in it. The key and the two ends of the range are text, as
     /// [`Key::to_text`] gives them, so a problem is the same type for a
-    /// store of any key type.
+    /// store of any key type. A text key may hold a line break or another
+    /// control character: the fields hold it as it is, and the printed line
+    /// holds its escape, `\n` for a line break, so the problem stays one
+    /// line.
     KeyOutsideRange {
         /// The name of the file.
         file: String,
@@ -107,8 +110,11 @@ impl fmt::Display for Problem {
                 high,
             } => write!(
                 f,
-                "{file}: the key {key} is outside the range {low} to {high} that the list of \
-                 the store's state gives for this bucket file"
+                "{file}: the key {} is outside the range {} to {} that the list of \
+                 the store's state gives for this bucket file",
+                OneLine(key),
+                OneLine(low),
+                OneLine(high)
             ),
             Problem::DamagedLogEnd { file, good_bytes } => write!(
                 f,
@@ -125,14 +131,35 @@ impl fmt::Display for Problem {
     }
 }
 
+/// A text printed so that it stays in the line it is printed in: a control
+/// character or a line or paragraph separator is printed as its escape,
+/// `\n` for a line break, and every other character as it is. A text key
+/// may hold any character, and a problem is one line.
+struct OneLine<'a>(&'a str);
+
+impl fmt::Display for OneLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for character in self.0.chars() {
+            if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}') {
+                write!(f, "{}", character.escape_default())?;
+            } else {
+                f.write_char(character)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The key type of the store in `folder`.
 ///
 /// It is the key type the list of the store's state names, and the one the
 /// log names when the folder has no list, as a store has that stopped before
 /// its first save point. A list or a log from before the files named their
 /// key type, a list of version 1 or 2 or a log of version 1, is one of `u64`
-/// keys. Of the list only the start is read, so the key type of a list that
-/// is damaged further on is still told.
+/// keys. The file of the list is read whole, but only its start is judged,
+/// the marker, the version and the key type, and its checksum is not
+/// checked, so the key type of a list that is damaged further on is still
+/// told.
 ///
 /// Nothing in the folder is changed, and the lock on the folder is not
 /// taken: the key type of a store that is open is told too.
@@ -803,6 +830,46 @@ mod tests {
         assert_eq!(
             outside.to_string(),
             "bucket-000001: the key 21 is outside the range 10 to 20 that the list of the \
+             store's state gives for this bucket file"
+        );
+    }
+
+    #[test]
+    fn a_text_key_with_a_line_break_is_printed_in_one_line() {
+        // A text key may hold any character. Printed as it is, a line
+        // break in it would end the line of the problem, and the rest of
+        // the key would read as a line of its own.
+        let problem = Problem::KeyOutsideRange {
+            file: name("bucket-000001"),
+            key: name("a\nthe store is sound: no problem found"),
+            low: name("b\r\n"),
+            high: name("c\t\u{0}\u{85}\u{2028}\u{2029}d"),
+        };
+        let line = problem.to_string();
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(!line.contains(char::is_control), "{line}");
+        assert_eq!(
+            line,
+            "bucket-000001: the key a\\nthe store is sound: no problem found is outside the \
+             range b\\r\\n to c\\t\\u{0}\\u{85}\\u{2028}\\u{2029}d that the list of the store's \
+             state gives for this bucket file"
+        );
+        // The fields hold the text as `Key::to_text` gives it: only the
+        // printed line is escaped.
+        let Problem::KeyOutsideRange { key, .. } = &problem else {
+            unreachable!()
+        };
+        assert!(key.contains('\n'));
+        // Other characters are printed as they are.
+        let plain = Problem::KeyOutsideRange {
+            file: name("f"),
+            key: name("käse \\ \"x\""),
+            low: name("-inf"),
+            high: name("1.5"),
+        };
+        assert_eq!(
+            plain.to_string(),
+            "f: the key käse \\ \"x\" is outside the range -inf to 1.5 that the list of the \
              store's state gives for this bucket file"
         );
     }

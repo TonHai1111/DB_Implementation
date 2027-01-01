@@ -280,7 +280,8 @@ engine/
                    of the type; decimal digits for u64 and i64, what {}
                    gives for the f64 of a FloatKey, with inf and -inf,
                    "not a number" refused and -0 read as 0, and the key
-                   itself for String; nothing uses the text yet;
+                   itself for String; check of pli-local uses the text
+                   for Problem::KeyOutsideRange;
                    interval.rs, bucket.rs, interval_index.rs,
                    bucket_file.rs, log.rs and open_buckets.rs use it
     open_buckets.rs  OpenBuckets<K>: the open buckets, in the order of
@@ -434,7 +435,9 @@ local/
                    a bucket file or a log with another key type than
                    the list names among them; KeyOutsideRange holds the
                    key and the two ends of the range as text, as
-                   Key::to_text gives them; check reads a store of any
+                   Key::to_text gives them, and prints a control
+                   character of a text key as its escape, so a problem
+                   is one line; check reads a store of any
                    key type: it finds the key type as key_type does, u64
                    when neither the list nor the log tells one, and
                    reads every file as one of that key type; it changes
@@ -442,7 +445,8 @@ local/
                    `lock` is there, and fails with Error::InUse on an
                    open store and Error::NoStore on a folder with none;
                    key_type: the KeyType of the store in a folder, read
-                   from the start of the list, from the log when the
+                   from the list, of which only the start is judged and
+                   not the checksum, from the log when the
                    folder has no list, u64 for a list or a log of a
                    version that names no key type; it changes nothing
                    and takes no lock, and fails with Error::NoStore on
@@ -464,7 +468,7 @@ local/
                    lists of u64 keys, and their owned ranges become
                    starts; the list is read with the key type it is
                    expected to have, and read_store_list_key_type reads
-                   only its start and returns its key type; StoreListError, with WrongKeyType,
+                   the file, judges only its start and returns its key type; StoreListError, with WrongKeyType,
                    UnknownKeyType and BadKey for a list of another key
                    type, of an unknown one, and with a key whose bytes
                    cannot be read; the
