@@ -34,12 +34,12 @@ fn a_store_fills_a_bucket_reads_its_interval_and_looks_keys_up() {
     // The range the store would put into its index.
     let range = bucket.interval().expect("a full bucket has a range");
     assert_eq!(range, Interval::new(120, 900).expect("120 <= 900"));
-    assert_eq!((range.low(), range.high()), (120, 900));
+    assert_eq!((*range.low(), *range.high()), (120, 900));
 
     // A lookup skips the bucket when its range cannot hold the key, and gets
     // the newest value otherwise.
     let lookup = |key: u64| {
-        if !range.contains(key) {
+        if !range.contains(&key) {
             return None;
         }
         let newest = bucket.get(key)?;

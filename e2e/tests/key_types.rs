@@ -2,14 +2,19 @@
 //! some thousands of keys of each type from a fixed seed. All keys of a
 //! type are written one after the other into one list of bytes and read
 //! back in order, and a sort of the keys by `Ord` is checked against a
-//! sort of the plain values.
+//! sort of the plain values. Some thousands of intervals of each type are
+//! made of the same keys, and what they contain and overlap is checked
+//! against a direct comparison of their ends.
 
 use std::cmp::Ordering;
 
-use pli_engine::{FloatKey, Key, KeyError, KeyType};
+use pli_engine::{FloatKey, Interval, Key, KeyError, KeyType};
 
 /// How many keys of each type the test makes.
 const KEYS: usize = 5000;
+
+/// How many intervals of each type the test makes.
+const INTERVALS: usize = 4000;
 
 /// A small generator of numbers that look random and are the same on every
 /// run, so the test needs no dependency.
@@ -77,6 +82,116 @@ fn sorted_as_the_plain_values<K: Key, V: Clone>(
             pair[0].cmp(&pair[1]),
             plain_order(&value_of(&pair[0]), &value_of(&pair[1]))
         );
+    }
+}
+
+/// Makes `INTERVALS` intervals with ends among `keys`, from the seed, and
+/// checks `new`, `low`, `high`, `contains` and `overlaps` against a
+/// comparison of the plain values of the ends by `plain_order`.
+fn intervals_as_their_ends_say<K: Key, V>(
+    keys: &[K],
+    seed: u64,
+    value_of: impl Fn(&K) -> V,
+    plain_order: impl Fn(&V, &V) -> Ordering,
+) {
+    let at_most = |a: &K, b: &K| plain_order(&value_of(a), &value_of(b)) != Ordering::Greater;
+
+    // In rising order, so that two keys near each other in the list are
+    // near each other in the order, and short intervals can be made.
+    let mut sorted = keys.to_vec();
+    sorted.sort();
+    let count = sorted.len() as u64;
+
+    let mut numbers = Numbers(seed);
+    let mut intervals: Vec<Interval<K>> = Vec::with_capacity(INTERVALS);
+    let (mut rejected, mut single) = (0, 0);
+    let (mut inside, mut outside) = (0, 0);
+    let (mut shared, mut apart) = (0, 0);
+
+    while intervals.len() < INTERVALS {
+        // Two ends: any two keys, or two keys close together, or one key.
+        let first = numbers.below(count) as usize;
+        let second = match numbers.below(8) {
+            0 => first,
+            1..=4 => (first + numbers.below(40) as usize).min(sorted.len() - 1),
+            _ => numbers.below(count) as usize,
+        };
+        // Now and then the ends are given the wrong way round.
+        let (low, high) = match numbers.below(5) {
+            0 => (&sorted[first.max(second)], &sorted[first.min(second)]),
+            _ => (&sorted[first.min(second)], &sorted[first.max(second)]),
+        };
+
+        let made = Interval::new(low.clone(), high.clone());
+        assert_eq!(made.is_some(), at_most(low, high), "{low:?} to {high:?}");
+        let Some(interval) = made else {
+            rejected += 1;
+            continue;
+        };
+        assert!(interval.low() == low && interval.high() == high);
+        assert_eq!(interval, interval.clone());
+        if at_most(high, low) {
+            single += 1;
+        }
+
+        // The ends, the keys next to the ends in the order, and other keys.
+        let low_at = sorted.partition_point(|key| key < low);
+        let high_at = sorted.partition_point(|key| key <= high);
+        let mut probes = vec![low, high, &sorted[low_at.saturating_sub(1)]];
+        probes.push(&sorted[high_at.min(sorted.len() - 1)]);
+        for _ in 0..6 {
+            probes.push(&sorted[numbers.below(count) as usize]);
+        }
+        for key in probes {
+            let expected = at_most(low, key) && at_most(key, high);
+            assert_eq!(interval.contains(key), expected, "{key:?} in {interval:?}");
+            match expected {
+                true => inside += 1,
+                false => outside += 1,
+            }
+        }
+        assert!(interval.contains(low) && interval.contains(high));
+
+        // Against itself, the interval before it, and a few made earlier.
+        assert!(interval.overlaps(&interval));
+        let mut others = Vec::new();
+        if let Some(last) = intervals.last() {
+            others.push(last);
+            for _ in 0..6 {
+                others.push(&intervals[numbers.below(intervals.len() as u64) as usize]);
+            }
+        }
+        for other in others {
+            let expected = at_most(low, other.high()) && at_most(other.low(), high);
+            assert_eq!(
+                interval.overlaps(other),
+                expected,
+                "{interval:?}, {other:?}"
+            );
+            assert_eq!(
+                other.overlaps(&interval),
+                expected,
+                "{other:?}, {interval:?}"
+            );
+            match expected {
+                true => shared += 1,
+                false => apart += 1,
+            }
+        }
+
+        intervals.push(interval);
+    }
+
+    // Every case was met many times, so no check above was an empty one.
+    for (case, times) in [
+        ("low above high", rejected),
+        ("an interval of one key", single),
+        ("a key inside", inside),
+        ("a key outside", outside),
+        ("intervals that overlap", shared),
+        ("intervals apart", apart),
+    ] {
+        assert!(times >= 100, "{case}: {times} times");
     }
 }
 
@@ -222,4 +337,41 @@ fn thousands_of_text_keys_are_read_back_and_sorted_by_their_bytes() {
         |key| key.as_bytes().to_vec(),
         |a, b| a.as_slice().cmp(b.as_slice()),
     );
+}
+
+#[test]
+fn thousands_of_u64_intervals_contain_and_overlap_as_their_ends_say() {
+    intervals_as_their_ends_say(&u64_keys(), 11, |key| *key, |a, b| a.cmp(b));
+}
+
+#[test]
+fn thousands_of_i64_intervals_contain_and_overlap_as_their_ends_say() {
+    intervals_as_their_ends_say(&i64_keys(), 12, |key| *key, |a, b| a.cmp(b));
+}
+
+#[test]
+fn thousands_of_float_intervals_contain_and_overlap_as_their_ends_say() {
+    let keys = float_keys();
+    // Every key is a number, so the plain `<=` of `f64` orders them all.
+    let plain = |a: &f64, b: &f64| a.partial_cmp(b).expect("no key is not a number");
+    intervals_as_their_ends_say(&keys, 13, |key| key.get(), plain);
+}
+
+#[test]
+fn thousands_of_text_intervals_contain_and_overlap_as_their_ends_say() {
+    intervals_as_their_ends_say(
+        &text_keys(),
+        14,
+        |key| key.as_bytes().to_vec(),
+        |a, b| a.as_slice().cmp(b.as_slice()),
+    );
+}
+
+#[test]
+fn an_interval_that_names_no_key_type_is_one_of_u64() {
+    let plain: Interval = Interval::new(3, 9).expect("3 <= 9");
+    let named: Interval<u64> = plain;
+    // Still there after the line above: an interval of `u64` is `Copy`.
+    assert_eq!(plain, named);
+    assert_eq!((*plain.low(), *plain.high()), (3u64, 9u64));
 }

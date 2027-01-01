@@ -51,7 +51,7 @@ impl Node {
     /// not empty.
     fn low(&self) -> u64 {
         match self {
-            Node::Leaf(entries) => entries[0].0.low(),
+            Node::Leaf(entries) => *entries[0].0.low(),
             Node::Inner(children) => children[0].low,
         }
     }
@@ -60,7 +60,7 @@ impl Node {
     /// not empty.
     fn max_high(&self) -> u64 {
         let highest = match self {
-            Node::Leaf(entries) => entries.iter().map(|(held, _)| held.high()).max(),
+            Node::Leaf(entries) => entries.iter().map(|(held, _)| *held.high()).max(),
             Node::Inner(children) => children.iter().map(|child| child.max_high).max(),
         };
         highest.expect("a node is not empty")
@@ -72,7 +72,7 @@ impl Node {
     fn insert(&mut self, interval: Interval, id: BucketId) -> Option<Child> {
         match self {
             Node::Leaf(entries) => {
-                let at = entries.partition_point(|(held, _)| held.low() <= interval.low());
+                let at = entries.partition_point(|(held, _)| *held.low() <= *interval.low());
                 entries.insert(at, (interval, id));
                 if entries.len() <= NODE_CAPACITY {
                     return None;
@@ -84,11 +84,11 @@ impl Node {
                 // The last child that starts at or below the low end, or the
                 // first child when the low end is below them all.
                 let at = children
-                    .partition_point(|child| child.low <= interval.low())
+                    .partition_point(|child| child.low <= *interval.low())
                     .saturating_sub(1);
                 let child = &mut children[at];
-                child.low = child.low.min(interval.low());
-                child.max_high = child.max_high.max(interval.high());
+                child.low = child.low.min(*interval.low());
+                child.max_high = child.max_high.max(*interval.high());
                 let split = child.node.insert(interval, id)?;
                 child.max_high = child.node.max_high();
                 children.insert(at + 1, split);
@@ -108,7 +108,7 @@ impl Node {
         match self {
             Node::Leaf(entries) => {
                 for (held, id) in entries {
-                    if held.low() > interval.high() {
+                    if *held.low() > *interval.high() {
                         break;
                     }
                     if held.overlaps(interval) {
@@ -118,10 +118,10 @@ impl Node {
             }
             Node::Inner(children) => {
                 for child in children {
-                    if child.low > interval.high() {
+                    if child.low > *interval.high() {
                         break;
                     }
-                    if child.max_high < interval.low() {
+                    if child.max_high < *interval.low() {
                         continue;
                     }
                     child.node.search(interval, ids, visited);
@@ -346,8 +346,8 @@ mod tests {
                     "a leaf out of order"
                 );
                 shape.entries += entries.len();
-                let high = entries.iter().map(|(held, _)| held.high()).max();
-                (entries[0].0.low(), high.expect("not empty"), 1)
+                let high = entries.iter().map(|(held, _)| *held.high()).max();
+                (*entries[0].0.low(), high.expect("not empty"), 1)
             }
             Node::Inner(children) => {
                 assert!(children.len() >= 2, "a node with one child");
@@ -378,7 +378,7 @@ mod tests {
 
     fn highest_low(node: &Node) -> u64 {
         match node {
-            Node::Leaf(entries) => entries[entries.len() - 1].0.low(),
+            Node::Leaf(entries) => *entries[entries.len() - 1].0.low(),
             Node::Inner(children) => highest_low(&children[children.len() - 1].node),
         }
     }
