@@ -150,17 +150,21 @@ fn the_files_of_the_kept_stores_hold_the_crc_32_computed_bit_by_bit() {
         .filter(|name| data_folder().join(name).is_dir())
         .collect();
     assert!(
-        stores.len() >= 4,
+        stores.len() >= 5,
         "the kept stores are there, found {stores:?}"
     );
-    // The one with bucket files of version 3 is among them, and the one
-    // with a log of version 2.
+    // The one with bucket files of version 3 is among them, the one with a
+    // log of version 2, and the one with a list of version 3.
     assert!(
         stores.contains(&"store-bucket-3-list-2-log-1".to_string()),
         "found {stores:?}"
     );
     assert!(
         stores.contains(&"store-bucket-3-list-2-log-2".to_string()),
+        "found {stores:?}"
+    );
+    assert!(
+        stores.contains(&"store-bucket-3-list-3-log-2".to_string()),
         "found {stores:?}"
     );
     for store in stores {

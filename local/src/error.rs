@@ -34,7 +34,9 @@ pub enum Error {
     /// another key type than `u64` or names a key type this code does not
     /// know.
     Log(LogError),
-    /// The list of the store's state could not be read back.
+    /// The list of the store's state could not be read back, or is not a
+    /// list this store can use: it holds keys of another key type than `u64`
+    /// or names a key type this code does not know.
     StoreList(StoreListError),
     /// The list of the store's state names a bucket file that is not in the
     /// folder. This is the name of that file.

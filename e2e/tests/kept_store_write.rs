@@ -133,11 +133,14 @@ fn write_the_store_of_issue_110(folder: &Path) {
     drop(store);
 }
 
-/// The store of today's formats: bucket files of version 3, which name the
-/// key type `u64`, with puts and deletes, a list of version 2, and a log of
-/// version 2, which names the key type `u64` too, with writes that are in
-/// no bucket file. It is written by the store itself.
-fn write_the_store_of_today(folder: &Path) {
+/// The store in the formats of issue 111: bucket files of version 3, which
+/// name the key type `u64`, with puts and deletes, a list of version 2, and
+/// a log of version 2, which names the key type `u64` too, with writes that
+/// are in no bucket file. It was written by the store itself, as it was
+/// then. The store of today writes its list as version 3, so this function
+/// does not give that folder any more; the folder is there and is never
+/// written again.
+fn write_the_store_of_issue_111(folder: &Path) {
     let options = Options {
         bucket_capacity: 4,
         max_open_buckets: 2,
@@ -172,6 +175,61 @@ fn write_the_store_of_today(folder: &Path) {
     store.put(5000, b"five thousand again").expect("put");
     store.delete(9999).expect("delete");
     store.put(1500, b"fifteen hundred").expect("put");
+    // No bucket is full, so these five writes are in the log only. A drop
+    // makes no save point: the folder is as a crash leaves it.
+    drop(store);
+}
+
+/// The store of today's formats: bucket files of version 3, which name the
+/// key type `u64`, with puts and deletes, a list of version 3, which names
+/// the key type `u64` too and holds the starts of four open buckets, and a
+/// log of version 2, which names the key type as well, with writes that are
+/// in no bucket file. It is written by the store itself.
+fn write_the_store_of_today(folder: &Path) {
+    let options = Options {
+        bucket_capacity: 4,
+        max_open_buckets: 4,
+        ..Options::default()
+    };
+
+    let store = Store::open_with(folder, options).expect("the store opens");
+    // The first bucket fills and becomes `bucket-000001`. Its range is
+    // split at 30000: one open bucket owns 0 to 29999, the other 30000 and
+    // above.
+    store.put(10_000, b"ten thousand").expect("put");
+    store.put(20_000, b"twenty thousand").expect("put");
+    store.put(30_000, b"thirty thousand").expect("put");
+    store.put(40_000, b"forty thousand").expect("put");
+    // The lower bucket fills: `bucket-000002`, with the delete of 20000.
+    // Its range is split at 20000: there are three open buckets.
+    store.put(5_000, b"five thousand").expect("put");
+    store.put(15_000, b"fifteen\r\nthousand").expect("put");
+    store.delete(20_000).expect("delete");
+    store.put(25_000, b"twenty-five thousand").expect("put");
+    // The upper bucket fills: `bucket-000003`, with the delete of 40000.
+    // Its range is split at 60000: there are four open buckets, with the
+    // starts 20000, 30000 and 60000.
+    store.put(50_000, b"fifty thousand").expect("put");
+    store.put(60_000, b"sixty thousand").expect("put");
+    store.delete(40_000).expect("delete");
+    store.put(u64::MAX, b"the highest key").expect("put");
+    // Entries for three of the four open buckets: the one that owns 30000
+    // to 59999 stays empty.
+    store.put(0, b"zero").expect("put");
+    store.put(11, b"").expect("put");
+    store.put(22_000, b"twenty-two thousand").expect("put");
+    store.put(1 << 63, &[0x00, 0xFF, 0x0D, 0x0A]).expect("put");
+    // The save point writes `bucket-000004`, `bucket-000005` and
+    // `bucket-000006`, one for each open bucket that holds entries, and
+    // the list.
+    store.close().expect("the store closes");
+
+    let store = Store::open_with(folder, options).expect("the store opens again");
+    store.put(70_000, b"seventy thousand").expect("put");
+    store.delete(10_000).expect("delete");
+    store.put(50_000, b"fifty thousand again").expect("put");
+    store.delete(99_999).expect("delete");
+    store.put(35_000, b"thirty-five thousand").expect("put");
     // No bucket is full, so these five writes are in the log only. A drop
     // makes no save point: the folder is as a crash leaves it.
     drop(store);
@@ -254,7 +312,8 @@ fn write_the_store_of_milestone_1(folder: &Path) {
 #[test]
 #[ignore = "writes into the repository: run it by name to add a kept store"]
 fn write_the_kept_stores() {
-    write_once("store-bucket-3-list-2-log-2", write_the_store_of_today);
+    write_once("store-bucket-3-list-3-log-2", write_the_store_of_today);
+    write_once("store-bucket-3-list-2-log-2", write_the_store_of_issue_111);
     write_once("store-bucket-3-list-2-log-1", write_the_store_of_issue_110);
     write_once("store-bucket-2-list-2-log-1", write_the_store_of_issue_47);
     write_once("store-bucket-1-list-2", write_the_store_of_milestone_1);

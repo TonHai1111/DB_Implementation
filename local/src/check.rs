@@ -153,7 +153,7 @@ pub fn check(folder: impl AsRef<Path>) -> Result<Vec<Problem>, Error> {
     let _lock = lock_folder_unchanged(folder)?;
     let mut problems = Vec::new();
 
-    let list = match read_store_list(folder) {
+    let list = match read_store_list::<u64>(folder) {
         Ok(list) => list,
         Err(error) => {
             problems.push(list_problem(error));

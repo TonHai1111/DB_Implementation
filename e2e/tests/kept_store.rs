@@ -1,7 +1,8 @@
 //! The kept stores: store folders that were written once, are committed
 //! under `e2e/tests/data/`, and must be read by every build on every system.
-//! One is in the formats of today, one in the formats of issue 110, from
-//! before a log named its key type, one in the formats of issue 47, from
+//! One is in the formats of today, one in the formats of issue 111, from
+//! before the list named its key type, one in the formats of issue 110,
+//! from before a log named its key type, one in the formats of issue 47, from
 //! before a bucket file named its key type, and one in the formats of
 //! milestone 1.
 //!
@@ -17,11 +18,18 @@ use std::path::{Path, PathBuf};
 
 use pli_local::{check, Interval, Store};
 
+/// Written by the code of issue 123: bucket files of version 3, which name
+/// the key type `u64`, with puts and deletes, a list of version 3, which
+/// names the key type `u64` too and holds the starts of four open buckets,
+/// and a log of version 2, which names the key type as well and holds
+/// writes which are in no bucket file, as a store has after a crash.
+const TODAY: &str = "store-bucket-3-list-3-log-2";
+
 /// Written by the code of issue 111: bucket files of version 3, which name
 /// the key type `u64`, with puts and deletes, a list of version 2, and a
 /// log of version 2, which names the key type `u64` too and holds writes
 /// which are in no bucket file, as a store has after a crash.
-const TODAY: &str = "store-bucket-3-list-2-log-2";
+const ISSUE_111: &str = "store-bucket-3-list-2-log-2";
 
 /// Written by the code of issue 110: bucket files of version 3, which name
 /// the key type `u64`, with puts and deletes, a list of version 2, and a
@@ -116,6 +124,84 @@ fn the_store_in_the_formats_of_today_is_read() {
             "bucket-000002",
             "bucket-000003",
             "bucket-000004",
+            "bucket-000005",
+            "bucket-000006",
+            "lock",
+            "store-list",
+            "store-log",
+        ]
+    );
+    for bucket in 1..=6 {
+        let path = kept.join(format!("bucket-{bucket:06}"));
+        assert_eq!(version_of(&path), 3);
+        // The byte after the format version is the key type: 1, `u64`.
+        assert_eq!(fs::read(&path).expect("the file is read")[12], 1);
+    }
+    // The list names its key type too, in the byte after its version.
+    assert_eq!(version_of(&kept.join("store-list")), 3);
+    let list = fs::read(kept.join("store-list")).expect("the list is read");
+    assert_eq!(list[12], 1);
+    // The end of the list: the number of open buckets, 4, their three
+    // starts, 8 bytes each, and the checksum of 4 bytes.
+    let number = |at: usize| u64::from_le_bytes(list[at..at + 8].try_into().expect("8 bytes"));
+    let open_buckets = list.len() - 4 - 3 * 8 - 8;
+    assert_eq!(number(open_buckets), 4);
+    assert_eq!(number(open_buckets + 8), 20_000);
+    assert_eq!(number(open_buckets + 16), 30_000);
+    assert_eq!(number(open_buckets + 24), 60_000);
+    // Before it: a key type of 1 byte after the marker and the version,
+    // three numbers, and six bucket files of 24 bytes each.
+    assert_eq!(open_buckets, 8 + 4 + 1 + 24 + 6 * 24);
+    assert_eq!(version_of(&kept.join("store-log")), 2);
+    let log = fs::read(kept.join("store-log")).expect("the log is read");
+    assert_eq!(log[12], 1);
+    assert!(log.len() > 13, "the log holds records");
+
+    let copy = copy_of(TODAY);
+    let expected: [(u64, &[u8]); 13] = [
+        (0, b"zero"),
+        (11, b""),
+        (5_000, b"five thousand"),
+        (15_000, b"fifteen\r\nthousand"),
+        (22_000, b"twenty-two thousand"),
+        (25_000, b"twenty-five thousand"),
+        (30_000, b"thirty thousand"),
+        (35_000, b"thirty-five thousand"),
+        (50_000, b"fifty thousand again"),
+        (60_000, b"sixty thousand"),
+        (70_000, b"seventy thousand"),
+        (1 << 63, &[0x00, 0xFF, 0x0D, 0x0A]),
+        (u64::MAX, b"the highest key"),
+    ];
+    // 10000, 20000 and 40000 were put and deleted, 99999 was deleted and
+    // never put, and the others were never written. The deletes of 20000
+    // and 40000 are in bucket files. The log holds five records that are in
+    // no bucket file: the puts of 70000, 50000 and 35000 and the deletes of
+    // 10000 and 99999.
+    let absent = [1, 10_000, 20_000, 40_000, 99_999, 100_000];
+    assert_holds(copy.path(), &expected, &absent, 5);
+
+    // The save point of the close has written the list again, with the
+    // same four open buckets.
+    let list = fs::read(copy.path().join("store-list")).expect("the list is read");
+    let number = |at: usize| u64::from_le_bytes(list[at..at + 8].try_into().expect("8 bytes"));
+    let open_buckets = list.len() - 4 - 3 * 8 - 8;
+    assert_eq!(number(open_buckets), 4);
+    assert_eq!(number(open_buckets + 8), 20_000);
+    assert_eq!(number(open_buckets + 16), 30_000);
+    assert_eq!(number(open_buckets + 24), 60_000);
+}
+
+#[test]
+fn the_store_in_the_formats_of_issue_111_is_read() {
+    let kept = data_folder().join(ISSUE_111);
+    assert_eq!(
+        file_names(&kept),
+        [
+            "bucket-000001",
+            "bucket-000002",
+            "bucket-000003",
+            "bucket-000004",
             "lock",
             "store-list",
             "store-log",
@@ -134,7 +220,7 @@ fn the_store_in_the_formats_of_today_is_read() {
     assert_eq!(log[12], 1);
     assert!(log.len() > 13, "the log holds records");
 
-    let copy = copy_of(TODAY);
+    let copy = copy_of(ISSUE_111);
     let expected: [(u64, &[u8]); 9] = [
         (0, b"zero"),
         (9, b""),
