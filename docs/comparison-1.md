@@ -433,7 +433,9 @@ decided.
    sketches of [milestones 4 and 5](milestones.md).
 7. **Make reading a bucket file faster.** It is the whole cost of a wide
    scan, where items 1 to 3 do not help: a wide scan needs every key of
-   the files it reads.
+   the files it reads. Measured after this report was merged: about nine
+   tenths of that time is the checksum. See
+   [the tuning milestone](milestones.md#what-the-first-comparison-asks-of-the-tuning).
 
 ## The tables as the runs produced them
 
