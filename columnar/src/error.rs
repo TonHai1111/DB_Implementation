@@ -163,6 +163,37 @@ pub enum QueryError {
         /// Which end it is.
         end: RangeEnd,
     },
+    /// The table has no column with this name, which a condition names.
+    UnknownConditionColumn(String),
+    /// The column of a condition is in another projection than the one
+    /// the query is on.
+    ConditionOtherProjection {
+        /// The name of the column.
+        column: String,
+        /// The name of the projection the column is in.
+        projection: String,
+        /// The name of the projection the query is on.
+        queried: String,
+    },
+    /// The value of a condition has another type than its column.
+    WrongConditionType {
+        /// The name of the column.
+        column: String,
+        /// The type of the column.
+        column_type: ColumnType,
+        /// The type of the value of the condition.
+        value_type: ColumnType,
+    },
+    /// The value of a condition is `Missing`.
+    MissingCondition {
+        /// The name of the column.
+        column: String,
+    },
+    /// The value of a condition is "not a number".
+    NotANumberCondition {
+        /// The name of the column.
+        column: String,
+    },
 }
 
 impl fmt::Display for QueryError {
@@ -208,6 +239,38 @@ impl fmt::Display for QueryError {
             QueryError::NotANumberEnd { end } => {
                 write!(f, "the {} end of the range is \"not a number\"", end.name())
             }
+            QueryError::UnknownConditionColumn(column) => write!(
+                f,
+                "a condition names the column {column:?}, and the table has no such column"
+            ),
+            QueryError::ConditionOtherProjection {
+                column,
+                projection,
+                queried,
+            } => write!(
+                f,
+                "a condition names the column {column:?}, which is in the projection \
+                 {projection:?}, and the query is on the projection {queried:?}"
+            ),
+            QueryError::WrongConditionType {
+                column,
+                column_type,
+                value_type,
+            } => write!(
+                f,
+                "the column {column:?} is of the type {}, \
+                 and the value of its condition is of the type {}",
+                column_type.name(),
+                value_type.name()
+            ),
+            QueryError::MissingCondition { column } => write!(
+                f,
+                "the value of the condition on the column {column:?} is a missing value"
+            ),
+            QueryError::NotANumberCondition { column } => write!(
+                f,
+                "the value of the condition on the column {column:?} is \"not a number\""
+            ),
         }
     }
 }
@@ -498,6 +561,23 @@ mod tests {
             Error::Query(QueryError::NotANumberEnd { end: RangeEnd::Low }),
             Error::Query(QueryError::NotANumberEnd {
                 end: RangeEnd::High,
+            }),
+            Error::Query(QueryError::UnknownConditionColumn("size".to_string())),
+            Error::Query(QueryError::ConditionOtherProjection {
+                column: "price".to_string(),
+                projection: "by_price".to_string(),
+                queried: "by_id".to_string(),
+            }),
+            Error::Query(QueryError::WrongConditionType {
+                column: "id".to_string(),
+                column_type: ColumnType::Int,
+                value_type: ColumnType::Text,
+            }),
+            Error::Query(QueryError::MissingCondition {
+                column: "id".to_string(),
+            }),
+            Error::Query(QueryError::NotANumberCondition {
+                column: "price".to_string(),
             }),
         ];
         let mut messages = Vec::new();

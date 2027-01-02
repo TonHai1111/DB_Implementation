@@ -4,7 +4,10 @@
 //! So far a table is made on a folder from a [`Description`], closed, and
 //! opened again, rows are inserted into it, a projection of it is read back
 //! whole, and a [`Query`] asks for the rows of a projection whose indexed
-//! value is in a range, with the columns it names. A table that is closed
+//! value is in a range, with the columns it names. A query may add
+//! conditions on columns of its projection, each a [`Comparison`] of the
+//! value of a column with a value; they are checked row by row, on what
+//! the index returned. A table that is closed
 //! is opened again as it was: closing writes the rows that wait in memory
 //! and the table's list, and opening reads the list. Every row is added
 //! to the log of the table before its insert is confirmed, so a table
@@ -34,7 +37,7 @@ pub use error::{Error, QueryError, RangeEnd, RowError};
 pub use options::Options;
 pub use pli_engine::ColumnType;
 pub use pli_engine::LogError;
-pub use query::{End, Query};
+pub use query::{Comparison, End, Query};
 pub use row_bytes::LogRecordError;
 pub use table::{Counts, Table};
 pub use table_list::TableListError;

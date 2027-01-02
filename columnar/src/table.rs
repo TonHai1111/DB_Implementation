@@ -5,8 +5,9 @@
 //! folder as it was closed. [`Table::insert`] and
 //! [`Table::insert_rows`] insert rows, [`Table::rows_of`] reads a
 //! projection back whole, and [`Table::select`] answers a [`Query`]: the
-//! rows of one projection whose indexed value is in a range, with the
-//! columns the query names. [`Table::delete_rows`] deletes rows by their
+//! rows of one projection whose indexed value is in a range and that pass
+//! the conditions of the query, with the columns the query names.
+//! [`Table::delete_rows`] deletes rows by their
 //! row numbers, and [`Table::delete`] the rows a [`Query`] selects.
 //!
 //! # The folder
@@ -189,8 +190,9 @@ use pli_engine::{read_log, LogError, LogRecord, LogWriter};
 use crate::deleted_rows::{self, read_deleted_rows, write_deleted_rows};
 use crate::description_file::{self, read_description, write_description};
 use crate::projection_rows::{
-    column_file_name, column_file_number, is_column_file_name, ProjectionRows, SelectCounts,
+    column_file_name, column_file_number, is_column_file_name, Asked, ProjectionRows, SelectCounts,
 };
+use crate::query::Condition;
 use crate::row_bytes::{delete_record, row_number_of, row_of_record, row_record};
 use crate::table_list::{self, read_table_list, write_table_list, TableList};
 use crate::{
@@ -314,6 +316,17 @@ impl Log {
         }
         self.writer.sync()
     }
+}
+
+/// A query that was checked against the description of a table.
+struct Checked<'a> {
+    /// The place of the projection the query is on.
+    projection: usize,
+    /// The positions in that projection of the columns of the answer.
+    wanted: Vec<usize>,
+    /// The conditions of the query, each with the position of its column
+    /// in that projection.
+    conditions: Vec<(usize, &'a Condition)>,
 }
 
 /// What changes in a table that is open.
@@ -945,9 +958,10 @@ impl Table {
     }
 
     /// The rows that `query` asks for: the rows of one projection whose
-    /// indexed value is in the range of the query, each with its row
-    /// number and the values of the columns the query names, in the order
-    /// it names them. A query that names no columns gets all columns of
+    /// indexed value is in the range of the query and that pass every
+    /// condition of it, each with its row number and the values of the
+    /// columns the query names, in the order it names them. A column that
+    /// only a condition names is not in the answer. A query that names no columns gets all columns of
     /// the projection in their order. The rows are in the order of the
     /// indexed value, lowest first, and rows with equal values in the
     /// order of their row numbers. Rows in column files and rows in open
@@ -956,21 +970,33 @@ impl Table {
     ///
     /// The index of the projection gives the column files whose range of
     /// indexed values overlaps the range of the query, and no other file
-    /// is opened. From a file the indexed column is read first; the row
-    /// numbers and the named columns are read only when the file has a row
-    /// in the range, and no other column is read. [`Table::counts`] says
-    /// how many files and bytes that was. A range whose low end is above
-    /// its high end gives an empty answer and reads no file.
+    /// is opened. From a file the indexed column is read first; the
+    /// columns of the conditions are read only when the file has a row in
+    /// the range; the row numbers and the named columns are read only
+    /// when a row of the file is in the range and passes every condition;
+    /// and no other column is read. [`Table::counts`] says how many files
+    /// and bytes that was. A range whose low end is above its high end
+    /// gives an empty answer and reads no file.
+    ///
+    /// A condition is checked row by row on what the index returned: the
+    /// index is asked for the range alone. The value of a row is compared
+    /// with the value of the condition as the type of the column says: an
+    /// `int` and a `float` by value, with `-0.0` equal to `0.0`, and a
+    /// `text` by its bytes. A row whose value in the column is missing
+    /// does not pass, whatever the comparison is.
     ///
     /// A query is refused with [`Error::Query`], and no file is read: when
     /// the table has no column with the name of the first column, or of a
     /// named one; when the first column is not the indexed column of a
-    /// projection; when a named column is in another projection; and when
+    /// projection; when a named column is in another projection; when
     /// the value of an end of the range has another type than the indexed
-    /// column, or is [`Value::Missing`] or "not a number". Fails with
+    /// column, or is [`Value::Missing`] or "not a number"; and when a
+    /// condition names a column the table does not have or one of another
+    /// projection, or has a value of another type than its column, or one
+    /// that is [`Value::Missing`] or "not a number". Fails with
     /// [`Error::ColumnFile`] when a column file cannot be read.
     pub fn select(&self, query: &Query) -> Result<Vec<Row>, Error> {
-        let (projection, wanted) = self.check_query(query).map_err(Error::Query)?;
+        let checked = self.check_query(query).map_err(Error::Query)?;
         let mut state = self.state();
         let State {
             projections,
@@ -978,13 +1004,13 @@ impl Table {
             deleted,
             ..
         } = &mut *state;
-        projections[projection].select(
-            &self.folder,
-            (&query.low, &query.high),
-            &wanted,
-            deleted,
-            select_counts,
-        )
+        let asked = Asked {
+            low: &query.low,
+            high: &query.high,
+            conditions: &checked.conditions,
+            wanted: &checked.wanted,
+        };
+        projections[checked.projection].select(&self.folder, &asked, deleted, select_counts)
     }
 
     /// Deletes the rows with the row numbers `row_numbers`. Returns how
@@ -1023,15 +1049,16 @@ impl Table {
     }
 
     /// Deletes every row that `query` selects: the rows of one projection
-    /// whose indexed value is in the range of the query, as
-    /// [`Table::select`] finds them. A query with no range deletes every
-    /// row of the table. The rows are deleted as [`Table::delete_rows`]
+    /// whose indexed value is in the range of the query and that pass
+    /// every condition of it, as [`Table::select`] finds them. A query
+    /// with no range and no condition deletes every row of the table. The rows are deleted as [`Table::delete_rows`]
     /// deletes them, from every projection, with one write to the log.
     /// Returns how many rows it deleted.
     ///
     /// The columns the query names play no part. Of the column files
     /// whose range overlaps the range of the query, the indexed column is
-    /// read, and the row numbers when a row is in the range; what is read
+    /// read, the columns of the conditions when a row is in the range,
+    /// and the row numbers when a row passes them too; what is read
     /// is not counted in [`Counts::files_read_by_select`] and
     /// [`Counts::column_bytes_read_by_select`].
     ///
@@ -1041,12 +1068,17 @@ impl Table {
     /// a column file cannot be read, and no row is deleted. Fails as
     /// [`Table::delete_rows`] does.
     pub fn delete(&self, query: &Query) -> Result<u64, Error> {
-        let (projection, _) = self.check_query(query).map_err(Error::Query)?;
+        let checked = self.check_query(query).map_err(Error::Query)?;
+        let asked = Asked {
+            low: &query.low,
+            high: &query.high,
+            conditions: &checked.conditions,
+            wanted: &[],
+        };
         let mut state = self.state();
-        let selected = state.projections[projection].select(
+        let selected = state.projections[checked.projection].select(
             &self.folder,
-            (&query.low, &query.high),
-            &[],
+            &asked,
             &state.deleted,
             &mut SelectCounts::default(),
         )?;
@@ -1085,9 +1117,10 @@ impl Table {
     }
 
     /// Checks a query against the description of the table. Returns the
-    /// place of the projection the query is on, and the positions in that
-    /// projection of the columns of the answer.
-    fn check_query(&self, query: &Query) -> Result<(usize, Vec<usize>), QueryError> {
+    /// place of the projection the query is on, the positions in that
+    /// projection of the columns of the answer, and its conditions, each
+    /// with the position of its column.
+    fn check_query<'a>(&self, query: &'a Query) -> Result<Checked<'a>, QueryError> {
         let projections = self.description.projections();
         // The place of the projection a column of the table is in.
         let projection_of = |name: &str| {
@@ -1126,13 +1159,14 @@ impl Table {
                 wanted
             }
         };
-        let column_type = self
-            .description
-            .columns()
-            .iter()
-            .find(|column| column.name() == query.indexed)
-            .expect("a projection names columns of its table")
-            .column_type();
+        let type_of = |name: &str| {
+            let mut columns = self.description.columns().iter();
+            columns
+                .find(|column| column.name() == name)
+                .expect("a projection names columns of its table")
+                .column_type()
+        };
+        let column_type = type_of(&query.indexed);
         for (end, which) in [(&query.low, RangeEnd::Low), (&query.high, RangeEnd::High)] {
             let value = match end {
                 End::Open => continue,
@@ -1155,7 +1189,52 @@ impl Table {
                 }
             }
         }
-        Ok((at, wanted))
+        let mut conditions = Vec::with_capacity(query.conditions.len());
+        for condition in &query.conditions {
+            let name = &condition.column;
+            let Ok(other) = projection_of(name) else {
+                return Err(QueryError::UnknownConditionColumn(name.clone()));
+            };
+            if other != at {
+                return Err(QueryError::ConditionOtherProjection {
+                    column: name.clone(),
+                    projection: projections[other].name().to_string(),
+                    queried: projection.name().to_string(),
+                });
+            }
+            let column_type = type_of(name);
+            match condition.value.column_type() {
+                None => {
+                    return Err(QueryError::MissingCondition {
+                        column: name.clone(),
+                    })
+                }
+                Some(value_type) if value_type != column_type => {
+                    return Err(QueryError::WrongConditionType {
+                        column: name.clone(),
+                        column_type,
+                        value_type,
+                    })
+                }
+                Some(_) => {
+                    if matches!(condition.value, Value::Float(number) if number.is_nan()) {
+                        return Err(QueryError::NotANumberCondition {
+                            column: name.clone(),
+                        });
+                    }
+                }
+            }
+            let position = projection.columns().iter().position(|one| one == name);
+            conditions.push((
+                position.expect("the column is in the projection"),
+                condition,
+            ));
+        }
+        Ok(Checked {
+            projection: at,
+            wanted,
+            conditions,
+        })
     }
 
     /// The state of the table, with its lock held.
@@ -1362,8 +1441,11 @@ fn folder_above(path: &Path) -> &Path {
 mod tests {
     use super::*;
     use crate::table_list::{KeyedList, ProjectionList};
-    use crate::{ColumnType, DeletedRowsError, DescriptionFileError, TableColumn, TableListError};
+    use crate::{
+        ColumnType, Comparison, DeletedRowsError, DescriptionFileError, TableColumn, TableListError,
+    };
     use pli_engine::{open_column_file, ColumnValue};
+    use std::cmp::Ordering;
 
     /// A table of one projection.
     fn one_projection() -> Description {
@@ -3984,6 +4066,626 @@ mod tests {
         let contents = read_log::<u64>(folder.join("log")).expect("read the log");
         assert!(!contents.damaged_end);
         contents.records
+    }
+
+    /// A row of [`condition_table`]: its id, and its values of the columns
+    /// `count`, `weight` and `tag`, with `None` for a missing one.
+    type ConditionRow = (i64, Option<i64>, Option<f64>, Option<&'static str>);
+
+    /// The rows of [`condition_table`], in the order they are inserted:
+    /// the row at place `n` has the row number `n + 1`. Rows 3, 4, 5 and 9
+    /// have missing values, and rows 2 and 12 have a `weight` of `-0.0`.
+    const CONDITION_ROWS: [ConditionRow; 14] = [
+        (6, Some(2), Some(1.5), Some("b")),
+        (2, Some(5), Some(-0.0), Some("a")),
+        (9, None, Some(0.0), Some("")),
+        (4, Some(2), None, Some("ab")),
+        (1, Some(-3), Some(2.5), None),
+        (7, Some(5), Some(1.5), Some("B")),
+        (10, Some(0), Some(f64::INFINITY), Some("b")),
+        (4, Some(7), Some(-2.0), Some("c")),
+        (3, None, None, None),
+        (8, Some(2), Some(0.0), Some("a")),
+        (5, Some(9), Some(1.5), Some("ab")),
+        (7, Some(2), Some(-0.0), Some("b")),
+        (4, Some(5), Some(3.0), Some("\u{e9}")),
+        (11, Some(2), Some(1.5), Some("b")),
+    ];
+
+    /// A table with the rows of [`CONDITION_ROWS`], in buckets of
+    /// `bucket_rows` rows. Its projection `by_id` has an `int`, a `float`
+    /// and a `text` column that are not indexed; `by_price` is indexed on
+    /// a `float`, half the id, and `by_name` on a `text`.
+    fn condition_table(folder: &Path, bucket_rows: usize) -> Table {
+        let description = Description::new(
+            [
+                TableColumn::new("id", ColumnType::Int),
+                TableColumn::new("count", ColumnType::Int),
+                TableColumn::new("weight", ColumnType::Float),
+                TableColumn::new("tag", ColumnType::Text),
+                TableColumn::new("price", ColumnType::Float),
+                TableColumn::new("name", ColumnType::Text),
+            ],
+            [
+                Projection::new("by_id", ["tag", "id", "count", "weight"], "id"),
+                Projection::new("by_price", ["price"], "price"),
+                Projection::new("by_name", ["name"], "name"),
+            ],
+        )
+        .expect("a description");
+        let options = Options {
+            bucket_rows,
+            max_open_buckets: 3,
+            ..Options::default()
+        };
+        let table = Table::create_with(folder, description, options).expect("create");
+        for (id, count, weight, tag) in CONDITION_ROWS {
+            let values = [
+                Value::Int(id),
+                count.map_or(Value::Missing, Value::Int),
+                weight.map_or(Value::Missing, Value::Float),
+                tag.map_or(Value::Missing, text),
+                Value::Float(id as f64 * 0.5),
+                text(&format!("name {id:02}")),
+            ];
+            table.insert(&values).expect("insert");
+        }
+        if bucket_rows == 3 {
+            // Rows are in column files, and 14 rows do not fill buckets
+            // of 3 rows, so rows are in open buckets too.
+            assert!(table.counts().column_files >= 3);
+            assert!(table.state().projections[0].room() < 3);
+        } else {
+            assert_eq!(table.counts().column_files, 0);
+        }
+        table
+    }
+
+    /// The row numbers of the rows of [`CONDITION_ROWS`] that `passes`
+    /// takes, in the order of the id and then of the row number.
+    fn condition_numbers(passes: impl Fn(&ConditionRow) -> bool) -> Vec<u64> {
+        let mut rows: Vec<(i64, u64)> = CONDITION_ROWS
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| passes(row))
+            .map(|(at, row)| (row.0, at as u64 + 1))
+            .collect();
+        rows.sort();
+        rows.into_iter().map(|(_, number)| number).collect()
+    }
+
+    /// Whether a comparison holds for this order of the value of a column
+    /// and the value of a condition.
+    type Holds = fn(Ordering) -> bool;
+
+    /// The five comparisons, each with the orders it holds for.
+    fn comparisons() -> [(Comparison, Holds); 5] {
+        [
+            (Comparison::Equal, Ordering::is_eq),
+            (Comparison::Less, Ordering::is_lt),
+            (Comparison::LessOrEqual, Ordering::is_le),
+            (Comparison::Greater, Ordering::is_gt),
+            (Comparison::GreaterOrEqual, Ordering::is_ge),
+        ]
+    }
+
+    fn selected(table: &Table, query: &Query) -> Vec<u64> {
+        numbers_of(&table.select(query).expect("select"))
+    }
+
+    #[test]
+    fn each_of_the_five_comparisons_on_an_int_a_float_and_a_text_column() {
+        // With buckets of 3 rows the rows are in column files and in open
+        // buckets, and with buckets of 1000 rows in open buckets only.
+        for bucket_rows in [3, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = condition_table(folder.path(), bucket_rows);
+            let mut with_rows = 0;
+            for (comparison, holds) in comparisons() {
+                for with in [2, 5, -3, 100] {
+                    let query = Query::new("id").condition("count", comparison, Value::Int(with));
+                    let expected =
+                        condition_numbers(|row| row.1.is_some_and(|count| holds(count.cmp(&with))));
+                    assert_eq!(selected(&table, &query), expected, "{query:?}");
+                    with_rows += usize::from(!expected.is_empty());
+                }
+                for with in [1.5, 0.0, -0.0, 99.0, f64::NEG_INFINITY] {
+                    let query =
+                        Query::new("id").condition("weight", comparison, Value::Float(with));
+                    let expected = condition_numbers(|row| {
+                        row.2.is_some_and(|weight| {
+                            holds(weight.partial_cmp(&with).expect("two numbers"))
+                        })
+                    });
+                    assert_eq!(selected(&table, &query), expected, "{query:?}");
+                    with_rows += usize::from(!expected.is_empty());
+                }
+                for with in ["b", "ab", "", "zz"] {
+                    let query = Query::new("id").condition("tag", comparison, text(with));
+                    let expected = condition_numbers(|row| {
+                        row.3
+                            .is_some_and(|tag| holds(tag.as_bytes().cmp(with.as_bytes())))
+                    });
+                    assert_eq!(selected(&table, &query), expected, "{query:?}");
+                    with_rows += usize::from(!expected.is_empty());
+                }
+            }
+            assert!(with_rows > 40, "{with_rows}");
+
+            // Some of them once more, with the row numbers written out.
+            let equal =
+                |column: &str, value| Query::new("id").condition(column, Comparison::Equal, value);
+            assert_eq!(
+                selected(&table, &equal("count", Value::Int(2))),
+                [4, 1, 12, 10, 14]
+            );
+            // The two zeros are equal, whichever one is asked for.
+            for zero in [0.0, -0.0] {
+                assert_eq!(
+                    selected(&table, &equal("weight", Value::Float(zero))),
+                    [2, 12, 10, 3]
+                );
+            }
+            // A text is compared by its bytes: "B" and the empty text are
+            // below "b", and a letter outside ASCII is above "c".
+            let query = Query::new("id").condition("tag", Comparison::Less, text("b"));
+            assert_eq!(selected(&table, &query), [2, 4, 11, 6, 10, 3]);
+            let query = Query::new("id").condition("tag", Comparison::Greater, text("c"));
+            assert_eq!(selected(&table, &query), [13]);
+        }
+    }
+
+    #[test]
+    fn a_row_with_a_missing_value_passes_no_condition_on_that_column() {
+        for bucket_rows in [3, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = condition_table(folder.path(), bucket_rows);
+            // With no condition the rows with missing values are there.
+            assert_eq!(
+                selected(&table, &Query::new("id")),
+                [5, 2, 9, 4, 8, 13, 11, 1, 6, 12, 10, 3, 7, 14]
+            );
+            // Every count there is passes these two conditions, and the
+            // rows 3 and 9, which have none, do not.
+            let with_a_count = [5, 2, 4, 8, 13, 11, 1, 6, 12, 10, 7, 14];
+            let query = Query::new("id").condition(
+                "count",
+                Comparison::GreaterOrEqual,
+                Value::Int(i64::MIN),
+            );
+            assert_eq!(selected(&table, &query), with_a_count);
+            let query =
+                Query::new("id").condition("count", Comparison::LessOrEqual, Value::Int(i64::MAX));
+            assert_eq!(selected(&table, &query), with_a_count);
+            // The same for the float and the text column, whose lowest
+            // values are these.
+            let query = Query::new("id").condition(
+                "weight",
+                Comparison::GreaterOrEqual,
+                Value::Float(f64::NEG_INFINITY),
+            );
+            assert_eq!(
+                selected(&table, &query),
+                [5, 2, 8, 13, 11, 1, 6, 12, 10, 3, 7, 14]
+            );
+            let query = Query::new("id").condition("tag", Comparison::GreaterOrEqual, text(""));
+            assert_eq!(
+                selected(&table, &query),
+                [2, 4, 8, 13, 11, 1, 6, 12, 10, 3, 7, 14]
+            );
+            // Whatever the comparison is, no row of an answer has a
+            // missing value in the column of the condition.
+            let conditions = [
+                ("count", 2, Value::Int(2)),
+                ("weight", 3, Value::Float(1.5)),
+                ("tag", 0, text("b")),
+            ];
+            for (comparison, _) in comparisons() {
+                for (column, position, value) in conditions.clone() {
+                    let query = Query::new("id").condition(column, comparison, value);
+                    let rows = table.select(&query).expect("select");
+                    assert!(!rows.is_empty(), "{query:?}");
+                    for row in rows {
+                        assert_ne!(row.values[position], Value::Missing, "{query:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_is_in_the_answer_only_when_it_passes_every_condition() {
+        for bucket_rows in [3, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = condition_table(folder.path(), bucket_rows);
+
+            // Two conditions on two columns. The answer has all columns
+            // of the projection, in its order.
+            let query = Query::new("id")
+                .condition("count", Comparison::Equal, Value::Int(2))
+                .condition("tag", Comparison::Equal, text("b"));
+            let expected = |number, id, weight| {
+                let values = [
+                    text("b"),
+                    Value::Int(id),
+                    Value::Int(2),
+                    Value::Float(weight),
+                ];
+                row(number, values)
+            };
+            assert_eq!(
+                table.select(&query).expect("select"),
+                [
+                    expected(1, 6, 1.5),
+                    expected(12, 7, -0.0),
+                    expected(14, 11, 1.5)
+                ]
+            );
+            // Three conditions on three columns.
+            let query = query.condition("weight", Comparison::Greater, Value::Float(0.0));
+            assert_eq!(selected(&table, &query), [1, 14]);
+
+            // Two conditions on one column: a count between 2 and 9,
+            // without the two.
+            let query = Query::new("id")
+                .condition("count", Comparison::Greater, Value::Int(2))
+                .condition("count", Comparison::Less, Value::Int(9));
+            assert_eq!(selected(&table, &query), [2, 8, 13, 6]);
+            // Two on one column that no value passes together.
+            let query = Query::new("id")
+                .condition("count", Comparison::Less, Value::Int(2))
+                .condition("count", Comparison::Greater, Value::Int(5));
+            assert_eq!(table.select(&query).expect("select"), []);
+
+            // A range and a condition: the ids 4 to 7 with a count of 2.
+            let query = Query::new("id")
+                .low(End::Included(Value::Int(4)))
+                .high(End::Included(Value::Int(7)))
+                .condition("count", Comparison::Equal, Value::Int(2));
+            assert_eq!(selected(&table, &query), [4, 1, 12]);
+
+            // A condition that no row passes, alone and with a range.
+            let query = Query::new("id").condition("count", Comparison::Greater, Value::Int(100));
+            assert_eq!(table.select(&query).expect("select"), []);
+            let query = Query::new("id")
+                .high(End::NotIncluded(Value::Int(9)))
+                .condition("tag", Comparison::Equal, text("none"));
+            assert_eq!(table.select(&query).expect("select"), []);
+        }
+    }
+
+    #[test]
+    fn a_condition_may_name_the_indexed_column() {
+        for bucket_rows in [3, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = condition_table(folder.path(), bucket_rows);
+            let query = Query::new("id").condition("id", Comparison::GreaterOrEqual, Value::Int(7));
+            assert_eq!(selected(&table, &query), [6, 12, 10, 3, 7, 14]);
+            let query = Query::new("id").condition("id", Comparison::Equal, Value::Int(4));
+            assert_eq!(selected(&table, &query), [4, 8, 13]);
+            // With a range on the same column, and with a condition on
+            // another column.
+            let query = Query::new("id")
+                .low(End::Included(Value::Int(4)))
+                .condition("id", Comparison::Less, Value::Int(8))
+                .condition("count", Comparison::Equal, Value::Int(5));
+            assert_eq!(selected(&table, &query), [13, 6]);
+            // On an indexed `float` and on an indexed `text` column.
+            let query =
+                Query::new("price").condition("price", Comparison::LessOrEqual, Value::Float(1.0));
+            assert_eq!(selected(&table, &query), [5, 2]);
+            let query = Query::new("name").condition("name", Comparison::Greater, text("name 09"));
+            assert_eq!(selected(&table, &query), [7, 14]);
+        }
+    }
+
+    #[test]
+    fn a_column_that_only_a_condition_names_is_not_in_the_answer() {
+        for bucket_rows in [3, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = condition_table(folder.path(), bucket_rows);
+            let query = Query::new("id").columns(["tag"]).condition(
+                "count",
+                Comparison::Equal,
+                Value::Int(9),
+            );
+            assert_eq!(
+                table.select(&query).expect("select"),
+                [row(11, [text("ab")])]
+            );
+            // A column that a condition and the answer name is in it.
+            let query = query.columns(["weight", "count"]);
+            assert_eq!(
+                table.select(&query).expect("select"),
+                [row(11, [Value::Float(1.5), Value::Int(9)])]
+            );
+            // An answer with no columns has the row numbers alone.
+            let query = query.columns(Vec::<String>::new());
+            assert_eq!(table.select(&query).expect("select"), [row(11, [])]);
+        }
+    }
+
+    #[test]
+    fn each_refused_condition_has_its_message_and_select_and_delete_refuse_it() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = condition_table(folder.path(), 3);
+        let one =
+            |column: &str, value| Query::new("id").condition(column, Comparison::Equal, value);
+        let other_projection =
+            |column: &str, projection: &str, queried: &str| QueryError::ConditionOtherProjection {
+                column: column.to_string(),
+                projection: projection.to_string(),
+                queried: queried.to_string(),
+            };
+        let wrong_type = |column: &str, column_type, value_type| QueryError::WrongConditionType {
+            column: column.to_string(),
+            column_type,
+            value_type,
+        };
+        let refused = [
+            (
+                one("size", Value::Int(1)),
+                QueryError::UnknownConditionColumn("size".to_string()),
+                "a condition names the column \"size\", and the table has no such column",
+            ),
+            (
+                // The name of a projection is not the name of a column.
+                one("by_id", Value::Int(1)),
+                QueryError::UnknownConditionColumn("by_id".to_string()),
+                "a condition names the column \"by_id\", and the table has no such column",
+            ),
+            (
+                one("price", Value::Float(1.0)),
+                other_projection("price", "by_price", "by_id"),
+                "a condition names the column \"price\", which is in the projection \
+                 \"by_price\", and the query is on the projection \"by_id\"",
+            ),
+            (
+                Query::new("name").condition("count", Comparison::Less, Value::Int(1)),
+                other_projection("count", "by_id", "by_name"),
+                "a condition names the column \"count\", which is in the projection \
+                 \"by_id\", and the query is on the projection \"by_name\"",
+            ),
+            (
+                one("count", Value::Float(2.0)),
+                wrong_type("count", ColumnType::Int, ColumnType::Float),
+                "the column \"count\" is of the type int, \
+                 and the value of its condition is of the type float",
+            ),
+            (
+                one("weight", text("1.5")),
+                wrong_type("weight", ColumnType::Float, ColumnType::Text),
+                "the column \"weight\" is of the type float, \
+                 and the value of its condition is of the type text",
+            ),
+            (
+                one("tag", Value::Int(1)),
+                wrong_type("tag", ColumnType::Text, ColumnType::Int),
+                "the column \"tag\" is of the type text, \
+                 and the value of its condition is of the type int",
+            ),
+            (
+                // On the indexed column too.
+                one("id", text("4")),
+                wrong_type("id", ColumnType::Int, ColumnType::Text),
+                "the column \"id\" is of the type int, \
+                 and the value of its condition is of the type text",
+            ),
+            (
+                one("count", Value::Missing),
+                QueryError::MissingCondition {
+                    column: "count".to_string(),
+                },
+                "the value of the condition on the column \"count\" is a missing value",
+            ),
+            (
+                one("weight", Value::Float(f64::NAN)),
+                QueryError::NotANumberCondition {
+                    column: "weight".to_string(),
+                },
+                "the value of the condition on the column \"weight\" is \"not a number\"",
+            ),
+            (
+                // A good condition before it does not help.
+                one("count", Value::Int(2)).condition("tag", Comparison::Greater, Value::Missing),
+                QueryError::MissingCondition {
+                    column: "tag".to_string(),
+                },
+                "the value of the condition on the column \"tag\" is a missing value",
+            ),
+        ];
+        let before = everything(&table, folder.path());
+        let log = log_len(folder.path());
+        let mut messages = Vec::new();
+        for (query, expected, message) in refused {
+            let by_select = table.select(&query).expect_err("a refused query");
+            let by_delete = table.delete(&query).expect_err("a refused query");
+            assert_eq!(
+                by_select.to_string(),
+                format!("the query is refused: {message}")
+            );
+            assert_eq!(by_delete.to_string(), by_select.to_string());
+            assert!(message.contains(&format!(
+                "{:?}",
+                query.conditions.last().expect("one").column
+            )));
+            for error in [by_select, by_delete] {
+                let Error::Query(error) = error else {
+                    panic!("{error:?}");
+                };
+                assert_eq!(error, expected, "{query:?}");
+            }
+            messages.push(message);
+        }
+        // Each of the five kinds of refused condition has a message of
+        // its own.
+        let kinds = [
+            "has no such column",
+            "which is in the projection",
+            "and the value of its condition is of the type",
+            "is a missing value",
+            "is \"not a number\"",
+        ];
+        for kind in kinds {
+            assert!(messages.iter().any(|message| message.contains(kind)));
+        }
+        messages.sort();
+        messages.dedup();
+        assert_eq!(messages.len(), 11);
+        // No file was read, and nothing was deleted.
+        assert_eq!(everything(&table, folder.path()), before);
+        assert_eq!(log_len(folder.path()), log);
+        assert_eq!(table.counts().files_read_by_select, 0);
+        assert_eq!(table.counts().column_bytes_read_by_select, 0);
+        assert_eq!(table.counts().deleted_rows, 0);
+    }
+
+    #[test]
+    fn delete_with_a_condition_deletes_the_rows_that_pass_it() {
+        for bucket_rows in [3, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = condition_table(folder.path(), bucket_rows);
+            let before = column_file_bytes(folder.path());
+            let mut expected: Vec<u64> = (1..=14).collect();
+
+            // A range and a condition: the ids 4 to 8 with a count of 2.
+            // The named column plays no part.
+            let query = Query::new("id")
+                .low(End::Included(Value::Int(4)))
+                .high(End::Included(Value::Int(8)))
+                .columns(["tag"])
+                .condition("count", Comparison::Equal, Value::Int(2));
+            assert_eq!(selected(&table, &query), [4, 1, 12, 10]);
+            let read = table.counts();
+            assert_eq!(table.delete(&query).expect("delete"), 4);
+            // What a delete reads is not counted as read by `select`.
+            let counts = table.counts();
+            assert_eq!(counts.files_read_by_select, read.files_read_by_select);
+            assert_eq!(
+                counts.column_bytes_read_by_select,
+                read.column_bytes_read_by_select
+            );
+            assert_eq!(counts.deleted_rows, 4);
+            // The rows are gone from every projection, and no other row.
+            expected.retain(|number| ![4, 1, 12, 10].contains(number));
+            assert_eq!(live(&table), expected);
+            assert_eq!(table.delete(&query).expect("delete"), 0);
+
+            // Conditions and no range, on the indexed `float` column.
+            let query =
+                Query::new("price").condition("price", Comparison::Greater, Value::Float(4.5));
+            assert_eq!(table.delete(&query).expect("delete"), 2);
+            expected.retain(|number| ![7, 14].contains(number));
+            assert_eq!(live(&table), expected);
+
+            // Two conditions: of the rows with a count of 5, the one with
+            // the tag "a". The row with a missing tag stays.
+            let query = Query::new("id")
+                .condition("count", Comparison::Equal, Value::Int(5))
+                .condition("tag", Comparison::LessOrEqual, text("a"));
+            assert_eq!(table.delete(&query).expect("delete"), 2);
+            expected.retain(|number| ![2, 6].contains(number));
+            assert_eq!(live(&table), expected);
+
+            // A condition that no row passes deletes nothing.
+            let query = Query::new("id").condition("count", Comparison::Less, Value::Int(-100));
+            assert_eq!(table.delete(&query).expect("delete"), 0);
+            assert_eq!(live(&table), [3, 5, 8, 9, 11, 13]);
+            assert_eq!(table.counts().deleted_rows, 8);
+            assert_eq!(column_file_bytes(folder.path()), before);
+        }
+    }
+
+    #[test]
+    fn a_file_in_which_no_row_passes_a_condition_is_read_less_than_one_with_such_a_row() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = three_files(folder.path());
+        // The columns of the one projection are `note`, `id`, which is
+        // indexed, `price` and `long`. The second file has the ids 5 to 8.
+        let second = folder.path().join("columns-000002");
+        let read_by = |query: &Query| {
+            let before = table.counts();
+            let rows = table.select(query).expect("select");
+            let after = table.counts();
+            assert_eq!(after.files_read_by_select - before.files_read_by_select, 1);
+            let bytes = after.column_bytes_read_by_select - before.column_bytes_read_by_select;
+            (rows, bytes)
+        };
+        let in_range = Query::new("id")
+            .low(End::Included(Value::Int(6)))
+            .high(End::Included(Value::Int(7)))
+            .columns(["long"]);
+        let long = || text(&"long ".repeat(40));
+
+        // No row of the range passes the condition: the indexed column
+        // and the column of the condition are read, and not the row
+        // numbers and not the named column.
+        let none = in_range
+            .clone()
+            .condition("price", Comparison::Greater, Value::Float(100.0));
+        let (rows, bytes_of_none) = read_by(&none);
+        assert_eq!(rows, []);
+        assert_eq!(bytes_of_none, bytes_of_parts(&second, false, &[1, 2]));
+
+        // One row passes it: the row numbers and the named column are
+        // read too. The column `note`, which neither the condition nor
+        // the answer names, is not read.
+        let one =
+            in_range
+                .clone()
+                .condition("price", Comparison::GreaterOrEqual, Value::Float(7.0));
+        let (rows, bytes_of_one) = read_by(&one);
+        assert_eq!(rows, [row(7, [long()])]);
+        assert_eq!(bytes_of_one, bytes_of_parts(&second, true, &[1, 2, 3]));
+        assert!(bytes_of_none < bytes_of_one);
+
+        // The same range with no condition reads the indexed column, the
+        // row numbers and the named column: more than with a condition
+        // that no row passes.
+        let (rows, bytes_of_range) = read_by(&in_range);
+        assert_eq!(rows, [row(6, [long()]), row(7, [long()])]);
+        assert_eq!(bytes_of_range, bytes_of_parts(&second, true, &[1, 3]));
+        assert!(bytes_of_none < bytes_of_range);
+
+        // The columns of two conditions are both read, each once, also
+        // when one is named twice and when one is the indexed column.
+        let two = none
+            .condition("note", Comparison::Equal, text("note 6"))
+            .condition("price", Comparison::Less, Value::Float(200.0))
+            .condition("id", Comparison::Greater, Value::Int(0));
+        let (rows, bytes_of_two) = read_by(&two);
+        assert_eq!(rows, []);
+        assert_eq!(bytes_of_two, bytes_of_parts(&second, false, &[0, 1, 2]));
+
+        // A column that a condition and the answer name is read once.
+        let named = one.columns(["price", "long", "price"]);
+        let (rows, bytes_of_named) = read_by(&named);
+        assert_eq!(
+            rows,
+            [row(7, [Value::Float(7.0), long(), Value::Float(7.0)])]
+        );
+        assert_eq!(bytes_of_named, bytes_of_one);
+    }
+
+    #[test]
+    fn of_a_file_with_no_row_in_the_range_no_column_of_a_condition_is_read() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 3, 1);
+        // The file of `by_id` has the ids 10, 20 and 40.
+        for id in [10, 40, 20] {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        let query = Query::new("id")
+            .low(End::Included(Value::Int(25)))
+            .high(End::Included(Value::Int(35)))
+            .condition("note", Comparison::Equal, text("note 20"));
+        assert_eq!(table.select(&query).expect("select"), []);
+        let counts = table.counts();
+        assert_eq!(counts.files_read_by_select, 1);
+        assert_eq!(
+            counts.column_bytes_read_by_select,
+            bytes_of_parts(&folder.path().join("columns-000001"), false, &[0])
+        );
     }
 
     /// The length of the log file of a table folder.

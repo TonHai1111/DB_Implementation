@@ -35,7 +35,8 @@ on its folder, takes rows, each into every projection, keeps them in open
 buckets of the engine, writes a full bucket as a column file, gives a
 projection back whole, answers a range query, a `Query`, with the rows of
 one projection whose indexed value is in a range and the columns the query
-names, reading only the column files the index of the projection gives and
+names, checks the conditions of the query on other columns of the
+projection row by row, reading only the column files the index of the projection gives and
 of them only the columns that are needed, counts the files and the bytes
 it reads for that, and is opened again as it was closed: a close writes
 the rows that wait in memory as column files and then the table's list,
@@ -86,6 +87,7 @@ and a test of range queries on a table,
 and a test of a table closed and opened again,
 and a test of a table dropped without a close and opened again,
 and a test of rows deleted from a table,
+and a test of queries with conditions on a table,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -149,7 +151,9 @@ columnar/      crate pli-columnar: the portable columnar database, so
                into every projection, a projection is read back
                whole, and a range query gives the rows of one
                projection whose indexed value is in a range, with the
-               columns it names; a close writes the rows that wait
+               columns it names, and a query may add conditions on
+               other columns of its projection, which are checked
+               row by row; a close writes the rows that wait
                in memory and the table's list, and an open reads the
                list and has the table as it was closed; every row
                goes into the log of the table first, and a table
@@ -775,8 +779,12 @@ columnar/
                    column_file_number reads the number from the name
                    of a column file; rows reads every row,
                    from the column files and from the open buckets,
-                   sorted the same way; select gives the rows whose
-                   indexed value is in a range, with the columns at
+                   sorted the same way; select takes an Asked, the
+                   two ends of a range, the conditions of a query,
+                   each with the position of its column in the
+                   projection, and the wanted positions, and gives
+                   the rows whose indexed value is in the range and
+                   that pass every condition, with the columns at
                    the wanted positions of the projection: a range
                    whose low end is above its high end opens no file;
                    the range index is asked for the files whose range
@@ -784,9 +792,12 @@ columnar/
                    lowest or the highest value of all files, and a
                    file that only touches an end that is not included
                    is left out; of a file the indexed column is read
-                   first, and the row numbers and the wanted columns
-                   only when a row of the file is in the range; the
-                   rows of the open buckets in the range are added,
+                   first, the columns of the conditions only when a
+                   row of the file is in the range, and the row
+                   numbers and the wanted columns only when a row of
+                   the file is in the range and passes every
+                   condition; the rows of the open buckets that are
+                   in the range and pass every condition are added,
                    and all are sorted the same way; rows and select
                    take the row numbers of the deleted rows of the
                    table and leave a row with such a number out, from
@@ -799,7 +810,16 @@ columnar/
                    all columns of the projection; low and high set an
                    end of the range of the indexed value, each an End:
                    Open, Included with a value or NotIncluded with a
-                   value; columns names the columns of the answer
+                   value; columns names the columns of the answer;
+                   condition takes the name of a column, a Comparison
+                   and a Value and adds a condition, and a query may
+                   have any number of them; Comparison, with Equal,
+                   Less, LessOrEqual, Greater and GreaterOrEqual;
+                   Condition, used inside the crate only, whose
+                   passes says whether a value of a row passes: an
+                   int and a float are compared by value, with -0.0
+                   equal to 0.0, and a text by its bytes, and a
+                   missing value passes no condition
     description.rs the description of a table: TableColumn, a name and a
                    ColumnType; Projection, a name, the names of its
                    columns and the name of its indexed column;
@@ -872,9 +892,17 @@ columnar/
                    indexed column of a projection, with the projection
                    it is in and the indexed column of that,
                    OtherProjection for a named column of another
-                   projection, with both projections, and WrongEndType,
+                   projection, with both projections, WrongEndType,
                    MissingEnd and NotANumberEnd for an end of the
-                   range, each with RangeEnd, Low or High
+                   range, each with RangeEnd, Low or High, and for a
+                   condition, each with the name of its column,
+                   UnknownConditionColumn for a column the table does
+                   not have, ConditionOtherProjection for a column of
+                   another projection, with both projections,
+                   WrongConditionType for a value of another type
+                   than the column, and MissingCondition and
+                   NotANumberCondition for a value that is Missing or
+                   "not a number"
     table.rs       Table: create makes a table on a folder that is empty
                    or missing from a Description and writes the
                    description file; open opens the table of a folder
@@ -889,8 +917,9 @@ columnar/
                    projection by its name; select takes a Query,
                    checks it against the description, refuses it with
                    a QueryError before any file is read, and gives the
-                   rows of the range from the ProjectionRows of the
-                   projection, each with its row number and the values
+                   rows of the range that pass every condition of the
+                   query from the ProjectionRows of the projection,
+                   each with its row number and the values
                    of the named columns in the order they were named,
                    or of all columns of the projection, sorted by the
                    indexed value and then by the row number; counts
@@ -905,9 +934,11 @@ columnar/
                    below the next row number, and are not deleted yet
                    onto the list of deleted rows, and returns how
                    many that were; delete takes a Query, checks it as
-                   select does, finds the row numbers of its range
-                   with no column but the indexed one, which the
-                   counts of select leave out, and deletes them the
+                   select does, finds the row numbers of the rows of
+                   its range that pass its conditions with no column
+                   but the indexed one and those of the conditions,
+                   which the counts of select leave out, and deletes
+                   them the
                    same way; rows_of and select leave the deleted
                    rows out; a delete adds one delete record for each
                    deleted row, as row_bytes.rs makes it, to the log
@@ -1739,6 +1770,29 @@ e2e/
                        new row numbers, and the deleted ones are not;
                        and a query with no range deletes every row,
                        after which the table takes rows again
+    table_conditions.rs  queries with conditions on a table: a
+                       projection indexed on an int, one on a float
+                       and one on a text column, each with an int, a
+                       float and a text column, buckets of 50 rows and
+                       up to 6 open buckets; 3000 rows from a fixed
+                       seed, with missing values; on each projection
+                       150 queries from the seed with a range and one
+                       condition, 150 with a range and two conditions
+                       and 150 with one to three conditions and no
+                       range, with every comparison, on any column of
+                       the projection, with all columns or named
+                       ones, equal the same query on a list the test
+                       keeps, in row numbers, values and order; on
+                       every projection a query whose condition no row
+                       passes reads fewer column bytes than the same
+                       query without the condition, from the same
+                       files; nine deletes with conditions, of each
+                       of the three kinds on each projection, return
+                       the number of rows the list expects and leave
+                       every projection equal to the list; and 30
+                       queries of each kind more are checked after
+                       the deletes, and again after a close and an
+                       open
     key_types.rs       the four key types, through the public interface
                        of pli-engine only: 5000 keys of each type from a
                        fixed seed are written one after the other into
