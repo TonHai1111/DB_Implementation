@@ -48,11 +48,16 @@
 //! the highest indexed value of all files, and a file that only touches an
 //! end whose value is not included is left out afterwards, by the range of
 //! the file, which the projection keeps under the number of the file. From
-//! a file the indexed column is read first. The row numbers and the wanted
-//! columns are read only when the file has a row in the range, and no
-//! other column is read. The rows of the open buckets that are in the
-//! range are in the answer too. A range whose low end is above its high
-//! end holds no row, and no file is opened for it.
+//! a file the indexed column is read first. The columns of the conditions
+//! of the query are read only when the file has a row in the range, and
+//! the row numbers and the wanted columns only when a row of the file is
+//! in the range and passes every condition. No other column is read. The
+//! rows of the open buckets that are in the range and pass every
+//! condition are in the answer too. A range whose low end is above its
+//! high end holds no row, and no file is opened for it.
+//!
+//! A condition is checked row by row, on the rows that are in the range:
+//! the index is asked for the range alone.
 //!
 //! # Deleted rows
 //!
@@ -82,6 +87,7 @@ use pli_engine::{
     COLUMN_FILE_TEMPORARY_SUFFIX,
 };
 
+use crate::query::Condition;
 use crate::table_list::{indexed_type, KeyedList, ProjectionList};
 use crate::{Description, End, Error, Options, Projection, Row, Value};
 
@@ -92,6 +98,23 @@ pub(crate) struct SelectCounts {
     pub(crate) files: u64,
     /// The bytes that were read from them.
     pub(crate) bytes: u64,
+}
+
+/// What a query asks of a projection. The query was checked: the values
+/// of the two ends have the type of the indexed column, and the value of
+/// a condition has the type of its column.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Asked<'a> {
+    /// The low end of the range of the indexed value.
+    pub(crate) low: &'a End,
+    /// The high end of the range.
+    pub(crate) high: &'a End,
+    /// The conditions, each with the position of its column in the
+    /// projection.
+    pub(crate) conditions: &'a [(usize, &'a Condition)],
+    /// The positions in the projection of the columns of the answer, in
+    /// the order of the answer.
+    pub(crate) wanted: &'a [usize],
 }
 
 /// The value of one row of a column that was read from a column file.
@@ -454,21 +477,20 @@ impl<K: IndexedKey> Keyed<K> {
         files
     }
 
-    /// The rows whose indexed value is in the range from `low` to `high`,
-    /// with the columns at the positions `wanted` of the projection, in
-    /// the order of `wanted`: see the top of this module. The rows are
-    /// sorted by the indexed value and then by the row number. A row
-    /// whose number is in `deleted` is left out.
+    /// The rows whose indexed value is in the range of `asked` and that
+    /// pass every condition of it, with its wanted columns in their
+    /// order: see the top of this module. The rows are sorted by the
+    /// indexed value and then by the row number. A row whose number is in
+    /// `deleted` is left out.
     fn select(
         &self,
         layout: &Layout,
         folder: &Path,
-        (low, high): (&End, &End),
-        wanted: &[usize],
+        asked: &Asked<'_>,
         deleted: &BTreeSet<u64>,
         counts: &mut SelectCounts,
     ) -> Result<Vec<Row>, Error> {
-        let (low, high) = (Self::bound(low), Self::bound(high));
+        let (low, high) = (Self::bound(asked.low), Self::bound(asked.high));
         if holds_no_key(&low, &high) {
             return Ok(Vec::new());
         }
@@ -480,7 +502,7 @@ impl<K: IndexedKey> Keyed<K> {
                 &mut file,
                 layout,
                 (&low, &high),
-                wanted,
+                asked,
                 deleted,
                 &mut found,
             );
@@ -498,7 +520,12 @@ impl<K: IndexedKey> Keyed<K> {
                 }
                 let others = entry.value().expect("a row is a put");
                 let all = layout.decode(key.to_value(), others);
-                let values = wanted.iter().map(|&position| all[position].clone());
+                let passes =
+                    |(position, condition): &(usize, &Condition)| condition.passes(&all[*position]);
+                if !asked.conditions.iter().all(passes) {
+                    continue;
+                }
+                let values = asked.wanted.iter().map(|&position| all[position].clone());
                 let row = Row {
                     number: entry.sequence(),
                     values: values.collect(),
@@ -512,18 +539,21 @@ impl<K: IndexedKey> Keyed<K> {
         Ok(found.into_iter().map(|(_, row)| row).collect())
     }
 
-    /// Adds the rows of one column file that are in the range to `found`.
-    /// The indexed column is read first; the row numbers only when a row
-    /// of the file is in the range, and the wanted columns only when such
-    /// a row is not in `deleted`.
+    /// Adds the rows of one column file that are in the range and pass
+    /// every condition of `asked` to `found`. The indexed column is read
+    /// first; the columns of the conditions only when a row of the file
+    /// is in the range; the row numbers only when such a row passes every
+    /// condition, and the wanted columns only when such a row is not in
+    /// `deleted`.
     fn select_from_file(
         file: &mut ColumnFile,
         layout: &Layout,
         (low, high): (&Bound<K>, &Bound<K>),
-        wanted: &[usize],
+        asked: &Asked<'_>,
         deleted: &BTreeSet<u64>,
         found: &mut Vec<(K, Row)>,
     ) -> Result<(), Error> {
+        let wanted = asked.wanted;
         let indexed = file.read_column(layout.indexed)?;
         let mut in_range: Vec<(usize, K)> = Vec::new();
         for at in 0..indexed.rows() {
@@ -538,14 +568,28 @@ impl<K: IndexedKey> Keyed<K> {
         if in_range.is_empty() {
             return Ok(());
         }
+        // Each column is read once, and the indexed one not again.
+        let mut columns: Vec<Option<Column>> = layout.types.iter().map(|_| None).collect();
+        columns[layout.indexed] = Some(indexed);
+        for &(position, _) in asked.conditions {
+            if columns[position].is_none() {
+                columns[position] = Some(file.read_column(position)?);
+            }
+        }
+        in_range.retain(|(at, _)| {
+            asked.conditions.iter().all(|(position, condition)| {
+                let column = columns[*position].as_ref().expect("the column was read");
+                condition.passes(&value_of(column.value(*at)))
+            })
+        });
+        if in_range.is_empty() {
+            return Ok(());
+        }
         let row_numbers = file.read_row_numbers()?;
         in_range.retain(|(at, _)| !deleted.contains(&row_numbers[*at]));
         if in_range.is_empty() {
             return Ok(());
         }
-        // Each wanted column is read once, and the indexed one not again.
-        let mut columns: Vec<Option<Column>> = layout.types.iter().map(|_| None).collect();
-        columns[layout.indexed] = Some(indexed);
         for &position in wanted {
             if columns[position].is_none() {
                 columns[position] = Some(file.read_column(position)?);
@@ -867,24 +911,22 @@ impl ProjectionRows {
         Ok(rows)
     }
 
-    /// The rows of the projection whose indexed value is in the range from
-    /// `low` to `high`, with the columns at the positions `wanted` of the
-    /// projection, in that order, sorted by the indexed value and then by
-    /// the row number. The values of the two ends were checked: they have
-    /// the type of the indexed column. A row whose number is in `deleted`
-    /// is left out. What is read from the column files is added to
-    /// `counts`. See the top of this module.
+    /// The rows of the projection whose indexed value is in the range of
+    /// `asked` and that pass every condition of it, with its wanted
+    /// columns in their order, sorted by the indexed value and then by
+    /// the row number. A row whose number is in `deleted` is left out.
+    /// What is read from the column files is added to `counts`. See the
+    /// top of this module.
     pub(crate) fn select(
         &self,
         folder: &Path,
-        ends: (&End, &End),
-        wanted: &[usize],
+        asked: &Asked<'_>,
         deleted: &BTreeSet<u64>,
         counts: &mut SelectCounts,
     ) -> Result<Vec<Row>, Error> {
         let layout = &self.layout;
         with_keyed!(&self.kind, keyed => {
-            keyed.select(layout, folder, ends, wanted, deleted, counts)
+            keyed.select(layout, folder, asked, deleted, counts)
         })
     }
 

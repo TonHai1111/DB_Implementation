@@ -4,12 +4,13 @@
 //! projection, a range query gives the rows of a range, and a table that
 //! was closed is opened with its rows. A table that is dropped without a
 //! close is opened with its rows too: they come back from its log. Rows
-//! are deleted, by their row numbers and by a query, and stay deleted.
+//! are deleted, by their row numbers and by a query, and stay deleted. A
+//! query with conditions gives, and deletes, the rows that pass them all.
 
 use pli_columnar::{
-    ColumnType, Counts, DeletedRowsError, Description, DescriptionError, End, Error, LogError,
-    Options, Projection, Query, QueryError, Row, RowError, Table, TableColumn, TableListError,
-    Value,
+    ColumnType, Comparison, Counts, DeletedRowsError, Description, DescriptionError, End, Error,
+    LogError, Options, Projection, Query, QueryError, Row, RowError, Table, TableColumn,
+    TableListError, Value,
 };
 
 fn description() -> Description {
@@ -530,4 +531,97 @@ fn rows_are_deleted_by_their_numbers_and_by_a_query_and_stay_deleted() {
         error.to_string(),
         "the file of the deleted rows: the checksum of the file does not fit its bytes"
     );
+}
+
+#[test]
+fn a_query_with_conditions_gives_and_deletes_the_rows_that_pass_them_all() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let options = Options {
+        bucket_rows: 4,
+        ..Options::default()
+    };
+    let table = Table::create_with(folder.path(), description(), options).expect("create");
+    // The names of the rows with the ids 1 to 10: every third one has
+    // none, and the others are "even" or "odd".
+    for id in 1..=10 {
+        let name = match (id % 3, id % 2) {
+            (0, _) => Value::Missing,
+            (_, 0) => text("even"),
+            _ => text("odd"),
+        };
+        let row = [Value::Int(id), Value::Float(id as f64), name];
+        table.insert(&row).expect("insert");
+    }
+    assert!(table.counts().column_files > 0);
+    let numbers = |query: &Query| -> Vec<u64> {
+        let rows = table.select(query).expect("select");
+        rows.iter().map(|row| row.number).collect()
+    };
+
+    // A range and a condition on another column of the projection. The
+    // rows without a name pass no condition on it.
+    let from_2_to_8 = Query::new("id")
+        .low(End::Included(Value::Int(2)))
+        .high(End::Included(Value::Int(8)));
+    let even = from_2_to_8
+        .clone()
+        .condition("name", Comparison::Equal, text("even"));
+    assert_eq!(numbers(&even), [2, 4, 8]);
+    let not_even = from_2_to_8
+        .clone()
+        .condition("name", Comparison::Greater, text("even"));
+    assert_eq!(numbers(&not_even), [5, 7]);
+    // Two conditions, one of them on the indexed column. The column of a
+    // condition is in the answer only when it is named.
+    let query = even
+        .clone()
+        .condition("id", Comparison::Less, Value::Int(8))
+        .columns(["id"]);
+    assert_eq!(
+        table.select(&query).expect("select"),
+        [
+            Row {
+                number: 2,
+                values: vec![Value::Int(2)]
+            },
+            Row {
+                number: 4,
+                values: vec![Value::Int(4)]
+            }
+        ]
+    );
+    // Each of the five comparisons, on the `float` projection.
+    let by_price =
+        |comparison| Query::new("price").condition("price", comparison, Value::Float(9.0));
+    assert_eq!(numbers(&by_price(Comparison::Equal)), [9]);
+    assert_eq!(numbers(&by_price(Comparison::Less)).len(), 8);
+    assert_eq!(numbers(&by_price(Comparison::LessOrEqual)).len(), 9);
+    assert_eq!(numbers(&by_price(Comparison::Greater)), [10]);
+    assert_eq!(numbers(&by_price(Comparison::GreaterOrEqual)), [9, 10]);
+
+    // A refused condition names its column, for `select` and `delete`.
+    let refused = from_2_to_8
+        .clone()
+        .condition("price", Comparison::Equal, Value::Float(1.0));
+    for error in [
+        table.select(&refused).expect_err("a refused query"),
+        table.delete(&refused).expect_err("a refused query"),
+    ] {
+        assert_eq!(
+            error.to_string(),
+            "the query is refused: a condition names the column \"price\", which is in \
+             the projection \"by_price\", and the query is on the projection \"by_id\""
+        );
+        assert!(matches!(
+            error,
+            Error::Query(QueryError::ConditionOtherProjection { .. })
+        ));
+    }
+
+    // A delete with a condition deletes the rows that pass it, and no
+    // other row of the range.
+    assert_eq!(table.delete(&even).expect("delete"), 3);
+    assert_eq!(numbers(&from_2_to_8), [3, 5, 6, 7]);
+    assert_eq!(numbers(&Query::new("price")), [1, 3, 5, 6, 7, 9, 10]);
+    table.close().expect("close");
 }
