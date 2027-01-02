@@ -21,6 +21,13 @@ const BUCKET_FILE_PREFIX: &str = "bucket-";
 /// the choice does not follow the keys or the lookups.
 const DELETES_SEED: u64 = 0xDE1E_7ED0_DE1E_7ED0;
 
+/// Mixed into the seed for the keys of the nearest searches, so that they
+/// do not follow the keys, the deletes, the lookups or the scans.
+const NEAREST_SEED: u64 = 0x0EA2_E570_0EA2_E570;
+
+/// The nearest search of a store of the key type `K`: [`Store::nearest`].
+type Nearest<K> = fn(&Store<K>, &K, usize) -> Result<Vec<(K, Vec<u8>)>, pli_local::Error>;
+
 /// Runs the workload of `config` on a new store in `folder`, and returns
 /// what it counted and how long it took.
 ///
@@ -59,21 +66,36 @@ const DELETES_SEED: u64 = 0xDE1E_7ED0_DE1E_7ED0;
 /// for one scan. The times the log was written to and forced to disk are
 /// counted by the store too.
 ///
+/// The nearest searches follow the scans, on a store of number keys, one
+/// after the other in this thread, whatever the writer and reader threads
+/// were. Each asks for the `nearest_k` keys nearest to a key of its own:
+/// a number chosen at random from the seed, from the lowest key that was
+/// put up to the highest, which need not be a key of the store. So a
+/// search returns `nearest_k` keys, or all keys when the store holds
+/// fewer. The bucket files the searches read are counted by the store and
+/// reported as an average for one search. A store of text keys has no
+/// nearest search, and a store no key was put into is not searched.
+///
 /// The folder must be missing or empty. It holds the closed store when the
 /// run is over. A bucket capacity of 0 is an error of the store, and a
 /// configuration that [`Config::check`] refuses is an error.
 pub fn run(config: &Config, folder: &Path) -> Result<Report, Error> {
     match config.key_type {
-        KeyType::U64 => run_with_keys::<u64>(config, folder),
-        KeyType::I64 => run_with_keys::<i64>(config, folder),
-        KeyType::Float => run_with_keys::<FloatKey>(config, folder),
-        KeyType::Text => run_with_keys::<String>(config, folder),
+        KeyType::U64 => run_with_keys::<u64>(config, folder, Some(Store::nearest)),
+        KeyType::I64 => run_with_keys::<i64>(config, folder, Some(Store::nearest)),
+        KeyType::Float => run_with_keys::<FloatKey>(config, folder, Some(Store::nearest)),
+        KeyType::Text => run_with_keys::<String>(config, folder, None),
     }
 }
 
 /// [`run`] on a store of the key type `K`, which is the key type of the
-/// configuration.
-fn run_with_keys<K: BenchKey>(config: &Config, folder: &Path) -> Result<Report, Error> {
+/// configuration. `nearest` is the nearest search of the store, or `None`
+/// for a key type that has none: then no nearest search runs.
+fn run_with_keys<K: BenchKey>(
+    config: &Config,
+    folder: &Path,
+    nearest: Option<Nearest<K>>,
+) -> Result<Report, Error> {
     config.check().map_err(Error::BadConfig)?;
     match fs::read_dir(folder) {
         Ok(mut entries) => {
@@ -187,6 +209,24 @@ fn run_with_keys<K: BenchKey>(config: &Config, folder: &Path) -> Result<Report, 
         scan_entries += store.scan(range)?.len() as u64;
     }
     let scan_time = started.elapsed();
+
+    // The nearest searches, between the lowest and the highest key put.
+    let put = || keys.iter().chain(&more_keys).copied();
+    let searched = match (nearest, put().min(), put().max()) {
+        (Some(_), Some(lowest), Some(highest)) => {
+            nearest_keys(lowest, highest, config.nearest_searches(), config.seed)
+        }
+        _ => Vec::new(),
+    };
+    let mut nearest_keys_found = 0;
+    let started = Instant::now();
+    if let Some(nearest) = nearest {
+        for &key in &searched {
+            let found = nearest(&store, &K::from_number(key), config.nearest_k)?;
+            nearest_keys_found += found.len() as u64;
+        }
+    }
+    let nearest_time = started.elapsed();
     let after_reopen = store.counts();
     let log_bytes_before_close = store.stats()?.log_bytes;
     store.close()?;
@@ -220,14 +260,13 @@ fn run_with_keys<K: BenchKey>(config: &Config, folder: &Path) -> Result<Report, 
         log_forced_to_disk: before_reopen.log_forced_to_disk + after_reopen.log_forced_to_disk,
         log_bytes_before_close,
         entries_recovered,
+        nearest_keys_found,
+        files_read_per_nearest: average(after_reopen.files_read_by_nearest, searched.len()),
         puts_per_second: per_second(keys.len(), put_time),
         deletes_per_second: per_second(deleted.len(), delete_time),
         lookups_per_second: per_second(lookups, lookup_time),
-        average_scan_time: if scans == 0 {
-            Duration::ZERO
-        } else {
-            scan_time.div_f64(scans as f64)
-        },
+        average_scan_time: average_time(scan_time, scans),
+        average_nearest_time: average_time(nearest_time, searched.len()),
     })
 }
 
@@ -248,6 +287,20 @@ fn keys_to_delete(keys: &[u64], count: usize, seed: u64) -> Vec<u64> {
     let mut left = keys.to_vec();
     (0..count)
         .map(|_| left.swap_remove(rng.below(left.len() as u64) as usize))
+        .collect()
+}
+
+/// The keys of the nearest searches: `count` numbers chosen at random from
+/// the seed, each from `lowest` up to `highest`, both among them. The same
+/// seed gives the same keys. `lowest` must not be above `highest`.
+fn nearest_keys(lowest: u64, highest: u64, count: usize, seed: u64) -> Vec<u64> {
+    let mut rng = Rng::new(seed ^ NEAREST_SEED);
+    (0..count)
+        .map(|_| match (highest - lowest).checked_add(1) {
+            Some(range) => lowest + rng.below(range),
+            // From the lowest u64 to the highest: every number.
+            None => rng.next(),
+        })
         .collect()
 }
 
@@ -300,6 +353,16 @@ fn average(total: u64, count: usize) -> f64 {
     }
 }
 
+/// The average time of one of `count` things that took `time` together. No
+/// time when there was nothing.
+fn average_time(time: Duration, count: usize) -> Duration {
+    if count == 0 {
+        Duration::ZERO
+    } else {
+        time.div_f64(count as f64)
+    }
+}
+
 /// How many of `count` things were done in one second, when all of them
 /// took `time`. 0 when nothing was done or no time was measured.
 fn per_second(count: usize, time: Duration) -> f64 {
@@ -329,6 +392,16 @@ mod tests {
             writers: 1,
             readers: 0,
             key_type: KeyType::U64,
+            nearest: Some(0),
+            nearest_k: 5,
+        }
+    }
+
+    /// The same run with 12 nearest searches for 5 keys each.
+    fn searching(pattern: Pattern) -> Config {
+        Config {
+            nearest: Some(12),
+            ..config(pattern)
         }
     }
 
@@ -986,5 +1059,172 @@ mod tests {
         assert_eq!(per_second(0, Duration::from_secs(1)), 0.0);
         assert_eq!(per_second(10, Duration::ZERO), 0.0);
         assert_eq!(per_second(10, Duration::from_millis(500)), 20.0);
+    }
+
+    #[test]
+    fn the_keys_of_the_nearest_searches_follow_the_seed_and_lie_between_the_two_keys() {
+        let (lowest, highest) = (1_000, 1_250);
+        let searched = nearest_keys(lowest, highest, 500, 11);
+        assert_eq!(searched.len(), 500);
+        assert!(searched.iter().all(|key| (lowest..=highest).contains(key)));
+        assert_eq!(searched, nearest_keys(lowest, highest, 500, 11));
+        assert_ne!(searched, nearest_keys(lowest, highest, 500, 12));
+        // All over the range, both ends among them.
+        assert!(searched.contains(&lowest));
+        assert!(searched.contains(&highest));
+        let different: HashSet<u64> = searched.iter().copied().collect();
+        assert!(different.len() > 200, "{}", different.len());
+        // Not the keys of the deletes or of the pattern for the same seed.
+        assert_ne!(searched[..5], keys(Pattern::Random, 5, 11));
+
+        assert!(nearest_keys(lowest, highest, 0, 11).is_empty());
+        assert_eq!(nearest_keys(7, 7, 3, 11), [7, 7, 7]);
+        // The whole range of the numbers does not overflow.
+        let anywhere = nearest_keys(0, u64::MAX, 50, 11);
+        assert_eq!(anywhere, nearest_keys(0, u64::MAX, 50, 11));
+        assert!(anywhere.iter().any(|&key| key > u64::MAX / 2));
+        assert!(anywhere.iter().any(|&key| key < u64::MAX / 2));
+    }
+
+    #[test]
+    fn the_nearest_searches_of_a_run_find_k_keys_each() {
+        for pattern in Pattern::ALL {
+            let folder = folder();
+            let config = searching(pattern);
+            let report = run(&config, folder.path()).expect("run");
+            // 12 searches for 5 keys each, on a store of 250 keys.
+            assert_eq!(report.nearest_keys_found, 12 * 5, "{pattern}");
+            let files = report.bucket_files as f64;
+            assert!(report.files_read_per_nearest >= 1.0, "{pattern}");
+            assert!(report.files_read_per_nearest < files, "{pattern}");
+
+            // The same searches again, on the store the run left: between
+            // the lowest and the highest key, and the files as counted.
+            let keys = keys(pattern, 250, 11);
+            let lowest = *keys.iter().min().expect("a key");
+            let highest = *keys.iter().max().expect("a key");
+            let store = Store::<u64>::open(folder.path()).expect("open the store");
+            for key in nearest_keys(lowest, highest, 12, 11) {
+                assert!((lowest..=highest).contains(&key));
+                assert_eq!(store.nearest(&key, 5).expect("nearest").len(), 5);
+            }
+            let read = store.counts().files_read_by_nearest;
+            assert_eq!(report.files_read_per_nearest, read as f64 / 12.0);
+
+            let again = run(&config, self::folder().path()).expect("run");
+            assert_eq!(again.nearest_keys_found, report.nearest_keys_found);
+            assert_eq!(again.files_read_per_nearest, report.files_read_per_nearest);
+        }
+    }
+
+    #[test]
+    fn ascending_keys_keep_a_nearest_search_to_a_few_files() {
+        // 16 files, each with 16 keys next to each other: the 5 nearest
+        // keys are in the file of the key or in that and a file beside it.
+        let report = run(&searching(Pattern::Sequential), folder().path()).expect("run");
+        assert_eq!(report.bucket_files, 16);
+        assert!((1.0..=2.0).contains(&report.files_read_per_nearest));
+    }
+
+    #[test]
+    fn the_nearest_searches_count_the_same_for_the_three_number_key_types() {
+        for pattern in Pattern::ALL {
+            let of = |key_type| {
+                let config = Config {
+                    deletes: 100,
+                    key_type,
+                    ..searching(pattern)
+                };
+                run(&config, folder().path()).expect("run")
+            };
+            let u64_keys = of(KeyType::U64);
+            assert_eq!(u64_keys.nearest_keys_found, 12 * 5, "{pattern}");
+            for key_type in [KeyType::I64, KeyType::Float] {
+                let report = of(key_type);
+                let name = key_type.name();
+                assert_eq!(report.nearest_keys_found, 60, "{pattern} {name}");
+                assert_eq!(
+                    report.files_read_per_nearest, u64_keys.files_read_per_nearest,
+                    "{pattern} {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_for_more_keys_than_the_store_holds_finds_all_of_them() {
+        // 250 keys, 240 of them deleted: every search finds the 10 left.
+        let config = Config {
+            deletes: 240,
+            nearest_k: 50,
+            ..searching(Pattern::Drifting)
+        };
+        let report = run(&config, folder().path()).expect("run");
+        assert_eq!(report.nearest_keys_found, 12 * 10);
+    }
+
+    #[test]
+    fn no_nearest_search_runs_without_keys_without_searches_or_on_text_keys() {
+        let none = |config: Config| {
+            let report = run(&config, folder().path()).expect("run");
+            assert_eq!(report.nearest_keys_found, 0);
+            assert_eq!(report.files_read_per_nearest, 0.0);
+            assert_eq!(report.average_nearest_time, Duration::ZERO);
+            report
+        };
+        none(Config {
+            keys: 0,
+            ..searching(Pattern::Random)
+        });
+        none(Config {
+            nearest: Some(0),
+            ..searching(Pattern::Random)
+        });
+        none(config(Pattern::Random));
+        // Text keys have no nearest search: none runs when none is asked
+        // for, and a number above 0 is refused.
+        for nearest in [None, Some(0)] {
+            let report = none(Config {
+                key_type: KeyType::Text,
+                nearest,
+                ..searching(Pattern::Random)
+            });
+            assert_eq!(report.config.nearest_searches(), 0);
+        }
+        let text = Config {
+            key_type: KeyType::Text,
+            ..searching(Pattern::Random)
+        };
+        let error = run(&text, folder().path()).expect_err("text keys");
+        assert!(matches!(error, Error::BadConfig(_)), "{error}");
+        assert!(error
+            .to_string()
+            .contains("the nearest search needs number keys"));
+    }
+
+    #[test]
+    fn the_nearest_searches_find_their_keys_whatever_the_threads_are() {
+        // With reader threads as many keys again are put, above the keys
+        // from before: the searches lie between the lowest and the highest
+        // of all of them, and each still finds its 5 keys.
+        for (writers, readers, put) in [(1, 0, 250), (4, 0, 250), (1, 3, 500), (4, 3, 500)] {
+            let config = Config {
+                writers,
+                readers,
+                ..searching(Pattern::Drifting)
+            };
+            let report = run(&config, folder().path()).expect("run");
+            assert_eq!(report.keys_put, put, "{writers} {readers}");
+            assert_eq!(report.scan_entries, 6 * 9, "{writers} {readers}");
+            assert_eq!(report.nearest_keys_found, 12 * 5, "{writers} {readers}");
+            assert!(report.files_read_per_nearest > 0.0, "{writers} {readers}");
+        }
+    }
+
+    #[test]
+    fn average_time_is_no_time_when_there_was_nothing() {
+        assert_eq!(average_time(Duration::from_secs(3), 0), Duration::ZERO);
+        let one = average_time(Duration::from_secs(3), 2);
+        assert_eq!(one, Duration::from_millis(1_500));
     }
 }

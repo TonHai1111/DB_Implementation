@@ -58,7 +58,8 @@ are numbers,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
-`--sync-writes`, `--deletes`, `--writers`, `--readers` and `--key-type`, and the `cli` crate with the command-line program `pli`,
+`--sync-writes`, `--deletes`, `--writers`, `--readers` and `--key-type`, and
+`--nearest` and `--nearest-k` for nearest searches on a store of number keys, and the `cli` crate with the command-line program `pli`,
 which has the command `nearest` for the nearest search on a store of number keys,
 and the `compare` crate with the comparison program `pli-compare`, which
 runs one workload against this project's store, a plain map in memory and
@@ -112,7 +113,8 @@ local/         crate pli-local: the portable store: several open buckets
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
-               with one run and a program that prints its table
+               with one run, with nearest searches on number keys, and
+               a program that prints its table
 cli/           crate pli-cli: the command-line program pli, a library
                with one function that runs a command and a program
                that calls it: put, get, delete, scan, stats, check,
@@ -182,7 +184,7 @@ store from outside; the CRC-32 of the bucket file is written in
 - Nothing uses `pli-e2e`.
 - `pli-bench` uses the stores the way a user would, through their public
   functions only. Nothing uses it except `pli-e2e`, which runs it at a small
-  size, and `pli-compare`, which takes `Pattern` and the key generator,
+  size, through `run` and through `program`, and `pli-compare`, which takes `Pattern` and the key generator,
   `keys`, from it. Its random numbers come from a small generator written in
   the crate.
 - `pli-cli` uses the portable store through its public functions only, and
@@ -588,24 +590,38 @@ local/
                    store does not open
 ```
 
-The `bench` crate is a library and a program. The library has one public
-function, `run`, and the types it takes and returns:
+The `bench` crate is a library and a program. The library has the public
+function `run` and the types it takes and returns, and the public function
+`program`, which is the program behind its command line: it takes the
+arguments and two writers, for the standard output and the error output,
+and returns the exit code, 0, 2 for a command line that is refused and 1
+for a run that failed or an output that cannot be written. So `pli-e2e` runs the program without starting it:
 
 ```
 bench/
   Cargo.toml
   src/
     lib.rs         declares the modules and the public API
-    main.rs        the program pli-bench: reads the configuration from the
+    main.rs        the program pli-bench: hands the command line and the
+                   two outputs to program and ends with its exit code
+    program.rs     program, public: reads the configuration from the
                    command line, the options --sync-writes, --deletes,
-                   --writers, --readers and --key-type too, refuses a
-                   wrong value, a missing or unknown key type with a line
-                   that lists the four names, calls run and prints the
-                   report
+                   --writers, --readers, --key-type, --nearest and
+                   --nearest-k too, refuses a wrong value, a missing or
+                   unknown key type with a line that lists the four
+                   names, a --nearest-k of 0 and a --nearest above 0
+                   with text keys, calls run, prints the report and
+                   returns the exit code, 1 with a line on the error
+                   output when the report cannot be written; and the
+                   usage text
     config.rs      Config, the configuration of one run, with check, which
                    refuses more deletes than keys, no writer thread,
-                   more than MAX_THREADS threads, and the key type float
-                   when the run can make a key of 2^53 or more, and
+                   more than MAX_THREADS threads, the key type float
+                   when the run can make a key of 2^53 or more, a
+                   nearest search for 0 keys, and nearest searches on
+                   text keys; nearest_searches, the number of nearest
+                   searches of a run: the number asked for, and without
+                   one 100 on number keys and 0 on text keys; and
                    Pattern, the three load patterns: sequential, random,
                    drifting
     keys.rs        keys, public: the keys of each pattern for a seed, each
@@ -625,17 +641,22 @@ bench/
                    the seed, close, reopen, run the lookups, from several
                    threads beside one thread that puts new keys above
                    the others when readers are asked for, run the scans,
+                   run the nearest searches on a store of number keys,
+                   in one thread, each for a key chosen from the seed
+                   between the lowest and the highest key that was put,
                    close, and count the files and the bytes in the
                    folder, the empty log of the store among them, the
                    lookups found and not found, the bucket files a
                    lookup and a scan read, on average, the times the
                    store wrote to its log and forced it to disk, which is
                    0 without sync_writes in the Config, the size of the
-                   log before the last close and the entries the reopen
-                   recovered
+                   log before the last close, the entries the reopen
+                   recovered, the keys the nearest searches found and
+                   the bucket files one of them read, on average
     report.rs      Report: the exact counts and the timings of a run, and
-                   the table it is printed as, with the key type among
-                   the settings, where a count that depends on timing
+                   the table it is printed as, with the key type and the
+                   two numbers of the nearest searches among the
+                   settings, where a count that depends on timing
                    with several writers has the kind "by timing"
     error.rs       Error, the error type of run: a wrong configuration,
                    a folder that is not empty, the folder, the store
@@ -645,8 +666,9 @@ bench/
                    deletes, with four writers, with four readers and
                    with all of them together; a wrong value is refused
                    by run and by the program itself, which is also run
-                   with the new options; the public key generator gives
-                   the keys a run puts
+                   with the new options, with each key type and with
+                   --nearest and --nearest-k, whose rows are checked;
+                   the public key generator gives the keys a run puts
 ```
 
 The `cli` crate is a library and a program too. The library has one public
@@ -980,7 +1002,16 @@ e2e/
                        equals the row of the u64 run, those two rows are
                        equal for i64 and float and, the log bytes with
                        readers, larger for text,
-                       and the table has the row of the key type; no
+                       and the table has the row of the key type; a run
+                       with --nearest and --nearest-k for each pattern
+                       and each of the three number key types, through
+                       program, the function behind the command line:
+                       the keys found are the searches times k, the
+                       files per nearest are the same for the three key
+                       types and, for the sequential pattern, below the
+                       bucket files; a run of text keys makes no nearest
+                       search and ends with exit code 0, and one that
+                       asks for some is refused with exit code 2; no
                        timing is checked
     store_routing.rs   the portable store with several open buckets:
                        100,000 evenly spread random keys, scans of a

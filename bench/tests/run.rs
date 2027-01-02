@@ -19,6 +19,8 @@ fn a_run_reports_exact_counts_and_prints_them_in_its_table() {
         writers: 1,
         readers: 0,
         key_type: pli_bench::KeyType::U64,
+        nearest: Some(9),
+        nearest_k: 4,
     };
     let report: Report = run(&config, &folder.path().join("store")).expect("run");
     assert_eq!(report.config.pattern, Pattern::Random);
@@ -35,9 +37,12 @@ fn a_run_reports_exact_counts_and_prints_them_in_its_table() {
     let files = report.bucket_files as f64;
     assert!((1.0..=files).contains(&report.files_read_per_lookup));
     assert!((1.0..=files).contains(&report.files_read_per_scan));
+    // 9 nearest searches for 4 keys each.
+    assert_eq!(report.nearest_keys_found, 36);
+    assert!((1.0..files).contains(&report.files_read_per_nearest));
 
     let table = report.to_string();
-    assert_eq!(table.lines().count(), 31);
+    assert_eq!(table.lines().count(), 36);
     let row = |measure: &str| {
         let line = table
             .lines()
@@ -66,6 +71,12 @@ fn a_run_reports_exact_counts_and_prints_them_in_its_table() {
     assert_eq!(row("log written to"), "300");
     assert_eq!(row("log bytes at close"), "13");
     assert_eq!(row("entries recovered"), "0");
+    assert_eq!(row("nearest searches"), "9");
+    assert_eq!(row("nearest k "), "4");
+    assert_eq!(row("nearest keys found"), "36");
+    let nearest = format!("{:.3}", report.files_read_per_nearest);
+    assert_eq!(row("files per nearest"), nearest);
+    assert!(table.contains("timing      average nearest (us)  "));
     assert!(!table.contains("by timing"));
 }
 
@@ -267,8 +278,14 @@ fn the_program_takes_the_new_options_and_prints_their_rows() {
     ]);
     assert!(output.status.success(), "{output:?}");
     let table = String::from_utf8(output.stdout).expect("text");
-    assert_eq!(table.lines().count(), 31, "{table}");
+    assert_eq!(table.lines().count(), 36, "{table}");
     let count = |value: u64| ("count".to_string(), value.to_string());
+    // Without the two options of the nearest search: 100 searches for 10
+    // keys each, in one thread, whatever the writers and the readers are.
+    assert_eq!(row(&table, "nearest searches").1, "100");
+    assert_eq!(row(&table, "nearest k ").1, "10");
+    assert_eq!(row(&table, "nearest keys found"), count(1_000));
+    assert_eq!(row(&table, "files per nearest").0, "by timing");
     assert_eq!(row(&table, "deletes ").1, "80");
     assert_eq!(row(&table, "writer threads").1, "2");
     assert_eq!(row(&table, "reader threads").1, "2");
@@ -303,6 +320,20 @@ fn the_program_refuses_a_wrong_value_with_a_clear_message() {
         ),
         (vec!["--deletes", "x"], "\"x\" of --deletes is not a number"),
         (vec!["--deletes"], "the option --deletes needs a value"),
+        (
+            vec!["--nearest", "some"],
+            "\"some\" of --nearest is not a number",
+        ),
+        (vec!["--nearest"], "the option --nearest needs a value"),
+        (
+            vec!["--nearest-k", "-3"],
+            "\"-3\" of --nearest-k is not a number",
+        ),
+        (vec!["--nearest-k", "0"], "--nearest-k must be at least 1"),
+        (
+            vec!["--key-type", "text", "--nearest", "5"],
+            "the nearest search needs number keys",
+        ),
         (
             vec!["--key-type"],
             "--key-type has no key type after it: it takes u64, i64, float or text",
@@ -432,21 +463,66 @@ fn the_program_takes_each_key_type_and_prints_its_row() {
     // Without the option the keys are u64.
     let plain = table_of(&[]);
     assert_eq!(row(&plain, "key type"), ("setting".into(), "u64".into()));
-    assert_eq!(plain.lines().count(), 31, "{plain}");
+    assert_eq!(plain.lines().count(), 36, "{plain}");
     for name in ["u64", "i64", "float", "text"] {
         let table = table_of(&["--key-type", name]);
         assert_eq!(row(&table, "key type"), ("setting".into(), name.into()));
-        // Every count that does not hold the bytes of a key is the same.
+        // Every count that does not hold the bytes of a key is the same,
+        // but for the two of the nearest searches with text keys, which
+        // have no nearest search.
+        let of_nearest = |row: &str| name == "text" && row.contains("nearest");
         for (of_type, of_u64) in table.lines().zip(plain.lines()) {
-            if of_type.starts_with("count") && !of_type.contains("bytes on disk") {
+            if of_type.starts_with("count")
+                && !of_type.contains("bytes on disk")
+                && !of_nearest(of_type)
+            {
                 assert_eq!(of_type, of_u64, "{name}");
             }
         }
+        // 100 searches for 10 keys each on number keys, none on text keys.
+        let searches = if name == "text" { 0 } else { 100 };
+        let setting = ("setting".into(), searches.to_string());
+        assert_eq!(row(&table, "nearest searches"), setting, "{name}");
+        let found = ("count".into(), (searches * 10).to_string());
+        assert_eq!(row(&table, "nearest keys found"), found, "{name}");
         let bytes = |table: &str| row(table, "bytes on disk").1.parse::<u64>().expect("bytes");
         if name == "text" {
             assert!(bytes(&table) > bytes(&plain));
         } else {
             assert_eq!(bytes(&table), bytes(&plain), "{name}");
         }
+    }
+}
+
+#[test]
+fn the_program_takes_the_options_of_the_nearest_search_and_prints_their_rows() {
+    let table_of = |more: &[&str]| {
+        let small = ["--keys", "200", "--bucket-capacity", "32", "--pattern"];
+        let output = program(&[&small[..], more].concat());
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("text")
+    };
+    let count = |value: &str| ("count".to_string(), value.to_string());
+    for pattern in ["sequential", "random", "drifting"] {
+        let table = table_of(&[pattern, "--nearest", "20", "--nearest-k", "3"]);
+        assert_eq!(row(&table, "nearest searches").1, "20", "{pattern}");
+        assert_eq!(row(&table, "nearest k ").1, "3", "{pattern}");
+        assert_eq!(row(&table, "nearest keys found"), count("60"));
+        let (kind, files) = row(&table, "files per nearest");
+        assert_eq!(kind, "count", "{pattern}");
+        assert!(files.parse::<f64>().expect("a number") >= 1.0, "{files}");
+        let (kind, time) = row(&table, "average nearest (us)");
+        assert_eq!(kind, "timing", "{pattern}");
+        assert!(time.parse::<f64>().expect("a number") >= 0.0, "{time}");
+
+        // The same options make the same searches, and another seed others.
+        let again = table_of(&[pattern, "--nearest", "20", "--nearest-k", "3"]);
+        assert_eq!(row(&again, "files per nearest").1, files, "{pattern}");
+
+        // No search, and a count of 0 in both rows.
+        let table = table_of(&[pattern, "--nearest", "0"]);
+        assert_eq!(row(&table, "nearest searches").1, "0", "{pattern}");
+        assert_eq!(row(&table, "nearest keys found"), count("0"));
+        assert_eq!(row(&table, "files per nearest"), count("0.000"));
     }
 }

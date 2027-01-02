@@ -94,7 +94,19 @@ pub struct Config {
     /// each is turned into a key of this type by a rule that keeps their
     /// order. `u64` unless asked for.
     pub key_type: KeyType,
+    /// The number of nearest searches, which run after the scans, in one
+    /// thread. `None` unless asked for, and then it is
+    /// [`DEFAULT_NEAREST`] on a store of number keys and 0 on a store of
+    /// text keys, which has no nearest search: two texts have no distance.
+    /// [`Config::nearest_searches`] gives the number of a run.
+    pub nearest: Option<usize>,
+    /// The number of keys each nearest search asks for. At least 1.
+    pub nearest_k: usize,
 }
+
+/// The number of nearest searches of a run on number keys when none is
+/// asked for.
+pub const DEFAULT_NEAREST: usize = 100;
 
 /// The highest number of writer threads and of reader threads of a run.
 pub const MAX_THREADS: usize = 256;
@@ -119,6 +131,18 @@ impl Config {
                 ));
             }
         }
+        if self.nearest_k == 0 {
+            return Err(
+                "--nearest-k must be at least 1: a nearest search asks for a key".to_string(),
+            );
+        }
+        if self.key_type == KeyType::Text && self.nearest_searches() > 0 {
+            return Err(format!(
+                "the nearest search needs number keys: --key-type text takes no \
+                 --nearest above 0, and {} were asked for",
+                self.nearest_searches()
+            ));
+        }
         if self.key_type == KeyType::Float {
             if let Some(highest) = self.highest_key() {
                 if highest >= u128::from(FLOAT_EXACT_LIMIT) {
@@ -132,6 +156,16 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// The number of nearest searches of a run: the number that was asked
+    /// for, and without one [`DEFAULT_NEAREST`] for number keys and 0 for
+    /// text keys.
+    pub fn nearest_searches(&self) -> usize {
+        self.nearest.unwrap_or(match self.key_type {
+            KeyType::U64 | KeyType::I64 | KeyType::Float => DEFAULT_NEAREST,
+            KeyType::Text => 0,
+        })
     }
 
     /// The highest number a run of this configuration can make a key of,
@@ -164,6 +198,8 @@ impl Default for Config {
             writers: 1,
             readers: 0,
             key_type: KeyType::U64,
+            nearest: None,
+            nearest_k: 10,
         }
     }
 }
@@ -203,6 +239,9 @@ mod tests {
         assert_eq!(config.writers, 1);
         assert_eq!(config.readers, 0);
         assert_eq!(config.key_type, KeyType::U64);
+        assert_eq!(config.nearest, None);
+        assert_eq!(config.nearest_searches(), 100);
+        assert_eq!(config.nearest_k, 10);
         assert_eq!(config.check(), Ok(()));
     }
 
@@ -305,5 +344,64 @@ mod tests {
         assert!(error.contains("--writers must not be above 256"), "{error}");
         let error = config(1, MAX_THREADS + 1).check().expect_err("readers");
         assert!(error.contains("--readers must not be above 256"), "{error}");
+    }
+
+    #[test]
+    fn a_run_makes_100_nearest_searches_on_number_keys_and_none_on_text_keys() {
+        let config = |key_type, nearest| Config {
+            key_type,
+            nearest,
+            ..Config::default()
+        };
+        for key_type in [KeyType::U64, KeyType::I64, KeyType::Float] {
+            assert_eq!(config(key_type, None).nearest_searches(), 100);
+            assert_eq!(config(key_type, Some(0)).nearest_searches(), 0);
+            assert_eq!(config(key_type, Some(7)).nearest_searches(), 7);
+            assert_eq!(config(key_type, Some(7)).check(), Ok(()));
+        }
+        assert_eq!(config(KeyType::Text, None).nearest_searches(), 0);
+        assert_eq!(config(KeyType::Text, None).check(), Ok(()));
+        assert_eq!(config(KeyType::Text, Some(0)).check(), Ok(()));
+    }
+
+    #[test]
+    fn nearest_searches_on_text_keys_are_refused() {
+        for nearest in [1, 100] {
+            let config = Config {
+                key_type: KeyType::Text,
+                nearest: Some(nearest),
+                ..Config::default()
+            };
+            assert_eq!(config.nearest_searches(), nearest);
+            let error = config.check().expect_err("text keys have no distance");
+            assert!(
+                error.contains("the nearest search needs number keys"),
+                "{error}"
+            );
+            assert!(error.contains("--key-type text"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_nearest_search_for_no_key_is_refused() {
+        for (key_type, nearest) in [
+            (KeyType::U64, None),
+            (KeyType::Float, Some(0)),
+            (KeyType::Text, None),
+        ] {
+            let config = Config {
+                key_type,
+                nearest,
+                nearest_k: 0,
+                ..Config::default()
+            };
+            let error = config.check().expect_err("no key asked for");
+            assert!(error.contains("--nearest-k must be at least 1"), "{error}");
+        }
+        let one = Config {
+            nearest_k: 1,
+            ..Config::default()
+        };
+        assert_eq!(one.check(), Ok(()));
     }
 }
