@@ -16,6 +16,17 @@ second time here.
 `local/src/store.rs` describes the folder as a whole: which file is written
 when, and what `Store::open` does with each.
 
+## The column file
+
+The engine has a second kind of bucket file, the column file. It is not a
+file of the store folder above: the table of milestone 4 will write it, and
+nothing writes it yet.
+
+| File | What it holds | Format version | Described in |
+| ---- | ------------- | -------------- | ------------ |
+| The caller chooses the name. | A column file: the rows of one bucket of a projection of a table, laid out by column. After a header with the marker `PLICOLMN` comes a directory with one line for the row numbers and one for each column: the type of the column, where its part starts, how many bytes it has and the CRC-32 of those bytes. The header and the directory have a CRC-32 of their own. Then come the parts: the row numbers, and each column, with one bit for each row when the column has missing values. One column is read without the others. It is written once and never changed. | 1 is written and read. | `engine/src/column_file.rs` (`pli_engine::column_file`) |
+| The name with `.tmp` at its end. | A column file that is being written. It gets its real name when it is complete. | That of the file it becomes. | `engine/src/column_file.rs` |
+
 ## On every machine
 
 A store folder written on one machine is read on every other. Every number
@@ -27,7 +38,7 @@ a store file uses the byte order of the machine (`to_ne_bytes`,
 `from_ne_bytes`) or a number whose size is that of the machine (a `usize`
 written as it is): a length is written as a `u64`, or as a `u32` in the log.
 `e2e/tests/portable_bytes.rs` checks the source of `pli-engine` and
-`pli-local` for this: a number that is read is a `u32`, a `u64` or an `i64`,
+`pli-local`, the column file included, for this: a number that is read is a `u32`, a `u64` or an `i64`,
 and nothing else, an `f64` read from bytes as it is included, is accepted.
 
 ## The rule for a change of a format

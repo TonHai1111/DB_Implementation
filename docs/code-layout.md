@@ -3,13 +3,15 @@
 These are the rules for the Rust code in this repository. Every change follows
 them, whether a person or an agent writes it.
 
-Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with seven
+Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with nine
 modules, `interval`, `bucket`, `bucket_file`, `interval_index`, `log`,
 `open_buckets`, the open buckets with their owned ranges, which the store
 keeps its open buckets in, and
 `key`, the key types of milestone 4, which the other six use, with the
 distance between two number keys and the buckets of the range index nearest
-first, which the store's search for the nearest keys uses, the `local`
+first, which the store's search for the nearest keys uses, and `column` and
+`column_file`, the columns of a table and the column file, the second kind
+of bucket file, which nothing uses yet, the `local`
 crate with a `Store` that takes a key type, has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 gives the k keys nearest to a key when its keys are numbers,
@@ -55,6 +57,7 @@ and a test of the open buckets of the engine with text keys and with
 floating-point keys,
 and a test of the k nearest keys of a store, for the three key types that
 are numbers,
+and a test of the column file with 29 columns,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -244,6 +247,49 @@ engine/
                    CRC-32 computed one bit at a time;
                    a file is written under a temporary name, its name
                    with `.tmp` at the end, and renamed when complete
+    column.rs      ColumnType, the type of a column of a table: Int,
+                   Float and Text, with tag, 1, 2 and 3, from_tag, and
+                   name and from_name with the names int, float and
+                   text; Column, the values of one column for the rows
+                   of one file, an i64, an f64 or text for each row, or
+                   no value, a missing value; from_ints, from_floats and
+                   from_texts make one from a list of values;
+                   column_type, rows, has_missing and is_present; value
+                   gives the value of a row as a ColumnValue, which
+                   borrows a text and does not copy it; a text column
+                   is one String with the texts of all rows and a list
+                   of where each starts, and not a String for each row;
+                   a column with missing values has one bit for each
+                   row
+    column_file.rs the column file, the second kind of bucket file, for
+                   the rows of one bucket of a projection of a table,
+                   laid out by column; the file format, version 1, with
+                   the marker PLICOLMN, is described at the top of the
+                   file: a header, a directory with one line for the
+                   row numbers and one for each column, with the type,
+                   the start, the length and the CRC-32 of the part,
+                   a CRC-32 of the header and the directory, and then
+                   the parts; write_column_file takes a path, the row
+                   numbers and the columns, writes the file under a
+                   temporary name, its name with `.tmp` at the end
+                   (COLUMN_FILE_TEMPORARY_SUFFIX), and renames it, and
+                   refuses columns with another number of rows than
+                   there are row numbers before anything is written;
+                   open_column_file reads and checks the header and the
+                   directory only and gives a ColumnFile, with rows,
+                   column_count and column_type; read_row_numbers and
+                   read_column read one part by itself and check its
+                   checksum, and a text column that is read takes
+                   memory a fixed number of times; bytes_read says how
+                   many bytes of the file were read so far;
+                   ColumnFileError, with Io, BadMarker, UnknownVersion,
+                   Truncated, ChecksumMismatch with the part as a
+                   ColumnFilePart, the header, the row numbers or a
+                   column by its position, UnknownColumnType, NotUtf8
+                   and WrongContent for a part whose content does not
+                   fit the number of rows; a damaged part does not stop
+                   the reading of the other parts; nothing uses the
+                   column file yet: the table of milestone 4 will
     interval_index.rs  IntervalIndex<K> and BucketId: which buckets can
                    hold keys in a range, with keys of any type K that
                    is a Key; IntervalIndex alone is IntervalIndex<u64>;
@@ -347,6 +393,8 @@ engine/
     log.rs         the log through the public API
     key.rs         the key types through the public API
     open_buckets.rs  the open buckets through the public API
+    column_file.rs the columns and the column file through the public
+                   API
     put_get.rs     (later)
     data/          small test inputs (later)
   benches/         performance measurements (later)
@@ -1199,7 +1247,20 @@ e2e/
                        usize written or read as it is, every number read
                        is a u32, a u64 or an i64 in little-endian byte
                        order; a floating-point number goes through
-                       to_bits and from_bits, as a u64
+                       to_bits and from_bits, as a u64; column.rs and
+                       column_file.rs of the engine are among the files
+                       it checks, and column_file.rs among those that
+                       must write and read numbers
+    column_file.rs     the column file as a table will use it: a file of
+                       29 columns, int, float and text in turn, and 4000
+                       rows from a fixed seed, with missing values, is
+                       written; two of the columns and the row numbers
+                       are read back and every value is compared, and
+                       the bytes read are below a fifth of the length
+                       of the file; then one byte inside another column
+                       is changed: that column is refused with a
+                       checksum error that names it, and the two
+                       columns from before are still read
     key_types.rs       the four key types, through the public interface
                        of pli-engine only: 5000 keys of each type from a
                        fixed seed are written one after the other into
