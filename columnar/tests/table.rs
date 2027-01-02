@@ -1,11 +1,12 @@
 //! Integration test of the public API: a table is made on a folder from a
 //! description, closed and opened again, and its folder is open in one
 //! table at a time. Rows are inserted into it and read back from every
-//! projection, and a range query gives the rows of a range.
+//! projection, a range query gives the rows of a range, and a table that
+//! was closed is opened with its rows.
 
 use pli_columnar::{
     ColumnType, Counts, Description, DescriptionError, End, Error, Options, Projection, Query,
-    QueryError, Row, RowError, Table, TableColumn, Value,
+    QueryError, Row, RowError, Table, TableColumn, TableListError, Value,
 };
 
 fn description() -> Description {
@@ -178,7 +179,7 @@ fn a_refused_row_changes_nothing() {
 }
 
 #[test]
-fn a_table_that_is_opened_again_is_empty() {
+fn a_table_that_is_closed_is_opened_with_its_rows() {
     let folder = tempfile::tempdir().expect("a temporary folder");
     let options = Options {
         bucket_rows: 2,
@@ -199,19 +200,53 @@ fn a_table_that_is_opened_again_is_empty() {
         }
     );
     assert!(folder.path().join("columns-000004").exists());
+    let by_id = table.rows_of("by_id").expect("rows");
+    let by_price = table.rows_of("by_price").expect("rows");
+    assert_eq!(by_id.len(), 5);
     table.close().expect("close");
+    // The close wrote the row that waited in memory, of each projection,
+    // and the table's list.
+    assert!(folder.path().join("columns-000006").exists());
+    assert!(folder.path().join("table-list").exists());
 
     let table = Table::open_with(folder.path(), options).expect("open");
     assert_eq!(
         table.counts(),
         Counts {
-            column_files: 0,
+            column_files: 6,
             files_read_by_select: 0,
             column_bytes_read_by_select: 0,
         }
     );
-    assert_eq!(table.rows_of("by_id").expect("rows"), []);
-    assert!(!folder.path().join("columns-000001").exists());
+    assert_eq!(table.rows_of("by_id").expect("rows"), by_id);
+    assert_eq!(table.rows_of("by_price").expect("rows"), by_price);
+    assert_eq!(table.select(&Query::new("id")).expect("select"), by_id);
+    // The next row gets the next row number.
+    let number = table
+        .insert(&[Value::Int(5), Value::Float(0.5), Value::Missing])
+        .expect("insert");
+    assert_eq!(number, 6);
+
+    // Dropped without a close: the row is not there at the next open.
+    drop(table);
+    let table = Table::open_with(folder.path(), options).expect("open");
+    assert_eq!(table.rows_of("by_id").expect("rows"), by_id);
+
+    // A list that was changed is refused.
+    drop(table);
+    let list = folder.path().join("table-list");
+    let mut bytes = std::fs::read(&list).expect("read");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    std::fs::write(&list, &bytes).expect("write");
+    let error = Table::open_with(folder.path(), options).expect_err("a changed list");
+    assert!(
+        matches!(error, Error::TableList(TableListError::ChecksumMismatch)),
+        "{error:?}"
+    );
+    bytes[last] ^= 0x01;
+    std::fs::write(&list, &bytes).expect("write");
+    let table = Table::open_with(folder.path(), options).expect("open");
 
     let zero = Options {
         bucket_rows: 0,

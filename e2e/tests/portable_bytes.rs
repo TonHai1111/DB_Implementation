@@ -144,7 +144,7 @@ fn no_file_format_code_uses_the_byte_order_or_the_number_sizes_of_the_machine() 
     rust_files(&workspace.join("columnar").join("src"), &mut files);
     files.sort();
 
-    // The five modules that hold a file format are among them, and they
+    // The six modules that hold a file format are among them, and they
     // do write and read numbers, so the check has something to look at.
     for module in [
         "bucket_file.rs",
@@ -152,6 +152,7 @@ fn no_file_format_code_uses_the_byte_order_or_the_number_sizes_of_the_machine() 
         "description_file.rs",
         "log.rs",
         "store_list.rs",
+        "table_list.rs",
     ] {
         let path = files
             .iter()

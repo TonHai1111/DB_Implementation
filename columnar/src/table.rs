@@ -1,7 +1,8 @@
 //! The table: a folder with the description of a table in it, and rows.
 //!
-//! [`Table::create`] makes a table on a folder from a [`Description`], and
-//! [`Table::open`] opens the table of a folder. [`Table::insert`] and
+//! [`Table::create`] makes a table on a folder from a [`Description`],
+//! [`Table::close`] closes it, and [`Table::open`] opens the table of a
+//! folder as it was closed. [`Table::insert`] and
 //! [`Table::insert_rows`] insert rows, [`Table::rows_of`] reads a
 //! projection back whole, and [`Table::select`] answers a [`Query`]: the
 //! rows of one projection whose indexed value is in a range, with the
@@ -22,6 +23,10 @@
 //!   projection it belongs to. The engine has the format, and the module
 //!   `projection_rows` says what a file holds. While a file is written it
 //!   has its name with `.tmp` at the end.
+//! - `table-list`: the table's list, the state of the table when it was
+//!   last closed. The module `table_list` has its format. `close` writes
+//!   it, under the temporary name `table-list.tmp` first. A table that was
+//!   never closed has none.
 //!
 //! `create` makes a table only in a folder that is empty or not there yet:
 //! a folder with a table, or with any other file or folder in it, is
@@ -39,12 +44,40 @@
 //! value, and writes a bucket that is full into the folder as one column
 //! file. The module `projection_rows` has the details.
 //!
-//! For now a table does not remember its rows when it is opened again:
-//! nothing in the folder says which column file belongs to which
-//! projection, and the rows of the open buckets are in memory only. So
-//! `open` gives an empty table, and removes the column files it finds in
-//! the folder: the files with exactly the name of a column file, with or
-//! without `.tmp` at the end. Any other file, and every folder, stays.
+//! # A close and an open
+//!
+//! The rows of the open buckets are in memory only, and nothing in a
+//! column file says which projection it belongs to. [`Table::close`] is
+//! the save point of the table: it writes every open bucket that holds
+//! rows as a column file, forces the column files written since the last
+//! save point to disk, and then writes the table's list: the next row
+//! number, the number of the next column file, and for every projection
+//! its column files with their ranges of indexed values and the starts of
+//! its open buckets. The list is forced to disk, and the folder after it.
+//!
+//! [`Table::open`] reads the list and has the table as it was closed:
+//! every row, in every projection, with its row number; empty open buckets
+//! with the same starts; and the next row number and file number where
+//! they were. It reads no column file for that. A folder with a
+//! description and no list is an empty table.
+//!
+//! A table that is dropped without a close, or whose program ends, loses
+//! the rows that were inserted since its last close: it opens as it was at
+//! that close. The log of a table is still to come.
+//!
+//! Every file is written under a temporary name first and renamed, so a
+//! crash never leaves a half-written file under a real name. What a crash
+//! can leave, `open` removes, after it has found the folder sound: a file
+//! with a temporary name, `table-list.tmp`, `table-description.tmp` or
+//! the name of a column file with `.tmp` at the end; and a column file
+//! that the list does not name, which was written after the last close.
+//! Only regular files with exactly such a name are removed: any other
+//! file, and every folder, stays.
+//!
+//! `open` fails, and changes nothing in the folder, when the list cannot
+//! be used, with [`Error::TableList`], and when the list names a column
+//! file that is not in the folder, with [`Error::MissingColumnFile`],
+//! which names the file.
 //!
 //! # Several threads
 //!
@@ -77,7 +110,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::description_file::{self, read_description, write_description};
-use crate::projection_rows::{column_file_name, is_column_file_name, ProjectionRows, SelectCounts};
+use crate::projection_rows::{
+    column_file_name, column_file_number, is_column_file_name, ProjectionRows, SelectCounts,
+};
+use crate::table_list::{self, read_table_list, write_table_list, TableList};
 use crate::{
     Description, End, Error, Options, Projection, Query, QueryError, RangeEnd, Row, RowError, Value,
 };
@@ -127,6 +163,9 @@ struct State {
     next_file: u64,
     /// The rows of every projection, in the order of the description.
     projections: Vec<ProjectionRows>,
+    /// The number the next column file had at the last save point: the
+    /// column files with a number below it were forced to disk.
+    next_file_at_save_point: u64,
     /// What `select` has read since the table was opened.
     select_counts: SelectCounts,
 }
@@ -137,6 +176,32 @@ impl State {
         for projection in &mut self.projections {
             projection.write_full(folder, &mut self.next_file)?;
         }
+        Ok(())
+    }
+
+    /// The table's list of this state.
+    fn list(&self) -> TableList {
+        TableList {
+            next_row: self.next_row,
+            next_file: self.next_file,
+            projections: self.projections.iter().map(ProjectionRows::list).collect(),
+        }
+    }
+
+    /// The save point of a close: see the top of this module.
+    fn save_point(&mut self, folder: &Path) -> Result<(), Error> {
+        for projection in &mut self.projections {
+            projection.write_open(folder, &mut self.next_file)?;
+        }
+        let files = self.projections.iter().flat_map(ProjectionRows::files);
+        for &number in files.filter(|&&number| number >= self.next_file_at_save_point) {
+            // Opened for writing: Windows forces a file to disk only then.
+            let path = folder.join(column_file_name(number));
+            OpenOptions::new().write(true).open(path)?.sync_all()?;
+        }
+        write_table_list(folder, &self.list())?;
+        sync_folder(folder)?;
+        self.next_file_at_save_point = self.next_file;
         Ok(())
     }
 
@@ -203,25 +268,33 @@ impl Table {
         check_empty(fs::read_dir(folder)?, true)?;
         write_description(folder, &description)?;
         sync_folder(folder)?;
-        Ok(Table::new(folder, description, &options, lock))
+        Ok(Table::new(folder, description, &options, lock, None))
     }
 
     /// Opens the table in `folder`, with the default [`Options`].
     ///
-    /// For now a table does not remember its rows when it is opened again:
-    /// `open` gives an empty table, whose first row gets the row number 1
-    /// again, and removes the column files it finds in the folder: the
-    /// files with exactly the name of a column file, `columns-` and a
-    /// number of six digits, with or without `.tmp` at the end. A file
-    /// with any other name stays, and so does every folder. The table's
-    /// list and the log, which let a table be opened with its rows, are
-    /// still to come.
+    /// The table is as it was when it was last closed: it has every row,
+    /// in every projection, with its row number, its open buckets have
+    /// the starts they had, and the next row and the next column file get
+    /// the numbers they would have got. The table's list, which
+    /// [`Table::close`] wrote, says all of it, and no column file is read.
+    /// A table that was never closed is empty, and its first row gets the
+    /// row number 1.
+    ///
+    /// What a crash can leave in the folder is removed: a file with a
+    /// temporary name, which is `table-list.tmp`, `table-description.tmp`
+    /// or the name of a column file with `.tmp` at the end, and a column
+    /// file that the list does not name. A file with any other name
+    /// stays, and so does every folder.
     ///
     /// Fails with [`Error::NoTable`] on a folder that is missing or holds
     /// no table, and creates nothing. Fails with [`Error::InUse`] when a
-    /// table is open on the folder, and with [`Error::DescriptionFile`]
-    /// when the description of the table cannot be used. Nothing in the
-    /// folder is changed then.
+    /// table is open on the folder, with [`Error::DescriptionFile`] when
+    /// the description of the table cannot be used, with
+    /// [`Error::TableList`] when the table's list cannot be used or does
+    /// not fit the description, and with [`Error::MissingColumnFile`],
+    /// which names the file, when the list names a column file that is not
+    /// in the folder. Nothing in the folder is changed then.
     pub fn open(folder: impl AsRef<Path>) -> Result<Table, Error> {
         Table::open_with(folder, Options::default())
     }
@@ -255,17 +328,58 @@ impl Table {
         };
         let lock = lock_file(lock)?;
         let description = read_description(folder)?.ok_or(Error::NoTable)?;
-        remove_column_files(folder)?;
-        Ok(Table::new(folder, description, &options, lock))
+        let list = read_table_list(folder, &description)?;
+        // The numbers of the column files the list names, in ascending
+        // order.
+        let mut named: Vec<u64> = list
+            .iter()
+            .flat_map(|list| &list.projections)
+            .flat_map(|projection| projection.file_numbers())
+            .collect();
+        named.sort_unstable();
+        for &number in &named {
+            let name = column_file_name(number);
+            let is_there = match fs::metadata(folder.join(&name)) {
+                Ok(metadata) => metadata.is_file(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(Error::Io(error)),
+            };
+            if !is_there {
+                return Err(Error::MissingColumnFile(name));
+            }
+        }
+        // The folder is sound. Only now is anything in it changed.
+        remove_leftover_files(folder, &named)?;
+        Ok(Table::new(folder, description, &options, lock, list))
     }
 
-    /// An empty table on `folder`, whose lock is held through `lock`. The
-    /// kind of every projection is chosen here, from the description.
-    fn new(folder: &Path, description: Description, options: &Options, lock: File) -> Table {
+    /// A table on `folder`, whose lock is held through `lock`, as `list`
+    /// says it was at its last save point, and empty with no list. The
+    /// list was read with `description`. The kind of every projection is
+    /// chosen here, from the description.
+    fn new(
+        folder: &Path,
+        description: Description,
+        options: &Options,
+        lock: File,
+        list: Option<TableList>,
+    ) -> Table {
+        let (next_row, next_file, of_projections) = match list {
+            Some(list) => (
+                list.next_row,
+                list.next_file,
+                list.projections.into_iter().map(Some).collect(),
+            ),
+            None => (1, 1, vec![None; description.projections().len()]),
+        };
         let projections: Vec<ProjectionRows> = description
             .projections()
             .iter()
-            .map(|projection| ProjectionRows::new(&description, projection, options))
+            .zip(of_projections)
+            .map(|(projection, list)| match list {
+                Some(list) => ProjectionRows::from_list(&description, projection, options, list),
+                None => ProjectionRows::new(&description, projection, options),
+            })
             .collect();
         let indexed = description
             .columns()
@@ -282,9 +396,10 @@ impl Table {
             folder: folder.to_path_buf(),
             indexed,
             state: Mutex::new(State {
-                next_row: 1,
-                next_file: 1,
+                next_row,
+                next_file,
                 projections,
+                next_file_at_save_point: next_file,
                 select_counts: SelectCounts::default(),
             }),
             _lock: lock,
@@ -569,10 +684,20 @@ impl Table {
         &self.description
     }
 
-    /// Closes the table, and gives up the lock on its folder. A table that
-    /// is dropped gives it up too.
+    /// Closes the table, and gives up the lock on its folder. It is the
+    /// save point of the table: every open bucket that holds rows is
+    /// written as a column file, and then the table's list is written into
+    /// the folder as the file `table-list` and forced to disk, so that
+    /// [`Table::open`] has the table as it is now.
+    ///
+    /// A table that is dropped gives up the lock too, and writes nothing:
+    /// it opens as it was at its last close.
+    ///
+    /// Fails with [`Error::Io`] when a file cannot be written. The table is
+    /// closed then too, and opens as it was at its last close.
     pub fn close(self) -> Result<(), Error> {
-        Ok(())
+        let mut state = self.state();
+        state.save_point(&self.folder)
     }
 }
 
@@ -587,15 +712,27 @@ fn check_options(options: &Options) -> Result<(), Error> {
     Ok(())
 }
 
-/// Removes every column file in `folder`, and every column file that was
-/// being written: the regular files with exactly the name of a column
-/// file, with or without `.tmp` at the end. A file with any other name
+/// Removes from `folder` what a table that stopped without a close left
+/// there: the files with a temporary name, of a write that did not finish,
+/// and the column files whose numbers are not in `named`, the numbers of
+/// the column files of the table's list, in ascending order. Only regular
+/// files with exactly such a name are removed: a file with any other name
 /// stays, and so does every folder.
-fn remove_column_files(folder: &Path) -> io::Result<()> {
+fn remove_leftover_files(folder: &Path, named: &[u64]) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
-        let has_the_name = entry.file_name().to_str().is_some_and(is_column_file_name);
-        if has_the_name && entry.file_type()?.is_file() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_leftover = if is_column_file_name(name) {
+            // A column file that was being written, or one with a number
+            // the list does not name.
+            column_file_number(name).is_none_or(|number| named.binary_search(&number).is_err())
+        } else {
+            name == table_list::TEMPORARY_FILE_NAME || name == description_file::TEMPORARY_FILE_NAME
+        };
+        if is_leftover && entry.file_type()?.is_file() {
             fs::remove_file(entry.path())?;
         }
     }
@@ -651,7 +788,8 @@ fn sync_folder(folder: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ColumnType, DescriptionFileError, TableColumn};
+    use crate::table_list::{KeyedList, ProjectionList};
+    use crate::{ColumnType, DescriptionFileError, TableColumn, TableListError};
     use pli_engine::{open_column_file, ColumnValue};
 
     /// A table of one projection.
@@ -1808,38 +1946,596 @@ mod tests {
         assert_eq!(table.rows_of("by_id").expect("rows").len(), 9);
     }
 
+    /// Opens the table `typed` of a folder with buckets of `bucket_rows`
+    /// rows.
+    fn typed_reopened(folder: &Path, bucket_rows: usize, max_open_buckets: usize) -> Table {
+        let options = Options {
+            bucket_rows,
+            max_open_buckets,
+        };
+        Table::open_with(folder, options).expect("open")
+    }
+
+    /// The rows of every projection of a table `typed`, through `rows_of`
+    /// and through `select` with no range.
+    fn typed_rows(table: &Table) -> Vec<Vec<Row>> {
+        [("by_id", "id"), ("by_price", "price"), ("by_name", "name")]
+            .map(|(projection, indexed)| {
+                let rows = table.rows_of(projection).expect("rows");
+                let selected = table.select(&Query::new(indexed)).expect("select");
+                assert_eq!(selected, rows, "{projection}");
+                rows
+            })
+            .to_vec()
+    }
+
+    /// The starts of the open buckets of every projection of a list: the
+    /// list with no column file.
+    fn starts_of(list: &TableList) -> Vec<ProjectionList> {
+        let mut projections = list.projections.clone();
+        for projection in &mut projections {
+            match projection {
+                ProjectionList::Int(list) => list.files.clear(),
+                ProjectionList::Float(list) => list.files.clear(),
+                ProjectionList::Text(list) => list.files.clear(),
+            }
+        }
+        projections
+    }
+
+    /// The list in a folder of a table `typed`.
+    fn list_in(folder: &Path) -> TableList {
+        read_table_list(folder, &typed())
+            .expect("read the list")
+            .expect("a list")
+    }
+
     #[test]
-    fn a_table_that_is_opened_again_is_empty_and_its_column_files_are_removed() {
+    fn close_writes_the_list_of_a_table_with_no_row() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        typed_table(folder.path(), 2, 4).close().expect("close");
+        assert_eq!(
+            names(folder.path()),
+            ["lock", "table-description", "table-list"]
+        );
+        let list = list_in(folder.path());
+        assert_eq!((list.next_row, list.next_file), (1, 1));
+        for projection in &list.projections {
+            assert_eq!(projection.file_numbers(), Vec::<u64>::new());
+        }
+
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(table.counts(), no_select(0));
+        assert_eq!(typed_rows(&table), [vec![], vec![], vec![]]);
+        assert_eq!(table.insert(&typed_row(1, "a", 1.0)).expect("insert"), 1);
+    }
+
+    #[test]
+    fn close_writes_every_open_bucket_that_holds_rows_and_then_the_list() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 4, 3);
+        // Four rows fill the one bucket of every projection, which is
+        // split: the files 1 to 3. Of the next three rows one goes into
+        // the lower half of `by_id` and two into the upper half.
+        for id in [40, 10, 30, 20, 5, 35, 45] {
+            let name = format!("name {id:02}");
+            table
+                .insert(&typed_row(id, &name, id as f64))
+                .expect("insert");
+        }
+        assert_eq!(table.counts(), no_select(3));
+        let rows = typed_rows(&table);
+        let before = table.state().list();
+        assert_eq!((before.next_row, before.next_file), (8, 4));
+        table.close().expect("close");
+
+        // Two open buckets of every projection held rows: six files more,
+        // in the order of the projections, and no file is left under a
+        // temporary name.
+        let mut expected: Vec<String> = (1..=9).map(column_file_name).collect();
+        expected.extend(["lock", "table-description", "table-list"].map(String::from));
+        assert_eq!(names(folder.path()), expected);
+        assert_eq!(
+            rows_of_file(&folder.path().join("columns-000004")),
+            [row(5, [Value::Int(5), text("note 5")])]
+        );
+        assert_eq!(
+            rows_of_file(&folder.path().join("columns-000005")),
+            [
+                row(6, [Value::Int(35), text("note 35")]),
+                row(7, [Value::Int(45), text("note 45")]),
+            ]
+        );
+
+        // The list has the numbers, the files of every projection with
+        // their lowest and highest values, and the starts as they were: a
+        // bucket that is written at a close is not split.
+        let list = list_in(folder.path());
+        assert_eq!((list.next_row, list.next_file), (8, 10));
+        assert_eq!(starts_of(&list), starts_of(&before));
+        let range = |low, high| pli_engine::Interval::new(low, high).expect("an interval");
+        assert_eq!(
+            list.projections[0],
+            ProjectionList::Int(KeyedList {
+                files: vec![(1, range(10, 40)), (4, range(5, 5)), (5, range(35, 45))],
+                starts: vec![30],
+            })
+        );
+        let numbers: Vec<Vec<u64>> = list
+            .projections
+            .iter()
+            .map(ProjectionList::file_numbers)
+            .collect();
+        assert_eq!(numbers, [[1, 4, 5], [2, 6, 7], [3, 8, 9]]);
+
+        // The table opens as it was closed.
+        let table = typed_reopened(folder.path(), 4, 3);
+        assert_eq!(table.state().list(), list);
+        assert_eq!(table.counts(), no_select(9));
+        assert_eq!(typed_rows(&table), rows);
+        for projection in &table.state().projections {
+            assert_eq!(projection.open_bucket_count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_table_with_rows_only_in_files_is_closed_and_opened() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 1);
+        for id in 1..=6 {
+            let name = format!("name {id}");
+            table
+                .insert(&typed_row(id, &name, id as f64))
+                .expect("insert");
+        }
+        // Every row is in a file: no open bucket holds one.
+        assert_eq!(table.counts(), no_select(9));
+        let rows = typed_rows(&table);
+        let before = table.state().list();
+        let files = names(folder.path());
+        table.close().expect("close");
+        // The close writes no column file, only the list.
+        let mut with_the_list = files.clone();
+        with_the_list.push("table-list".to_string());
+        assert_eq!(names(folder.path()), with_the_list);
+        assert_eq!(list_in(folder.path()), before);
+
+        let table = typed_reopened(folder.path(), 2, 1);
+        assert_eq!(table.state().list(), before);
+        assert_eq!(table.counts(), no_select(9));
+        assert_eq!(typed_rows(&table), rows);
+        // A range is answered from the files of the list, through the
+        // index.
+        let query = Query::new("id")
+            .low(End::Included(Value::Int(3)))
+            .high(End::Included(Value::Int(4)));
+        let read_before = table.counts().files_read_by_select;
+        let selected = table.select(&query).expect("select");
+        assert_eq!(
+            selected,
+            [
+                row(3, [Value::Int(3), text("note 3")]),
+                row(4, [Value::Int(4), text("note 4")]),
+            ]
+        );
+        // Of the three files of `by_id`, the one with the ids 3 and 4.
+        assert_eq!(table.counts().files_read_by_select, read_before + 1);
+    }
+
+    #[test]
+    fn a_table_with_open_buckets_that_were_split_is_closed_and_opened() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 4, 5);
+        let ids = [50, 12, 87, 33, 64, 5, 91, 28, 70, 41, 19, 99, 56, 3, 77, 36];
+        for id in ids {
+            let name = format!("name {id:02}");
+            table
+                .insert(&typed_row(id, &name, id as f64 * -0.5))
+                .expect("insert");
+        }
+        let rows = typed_rows(&table);
+        let before = table.state().list();
+        for projection in &table.state().projections {
+            assert!(projection.open_bucket_count() > 2);
+        }
+        let in_files = table.counts().column_files;
+        table.close().expect("close");
+
+        let table = typed_reopened(folder.path(), 4, 5);
+        let after = table.state().list();
+        // The same starts, the same next row number, and the files of
+        // before the close first, with their ranges.
+        assert_eq!(starts_of(&after), starts_of(&before));
+        assert_eq!(after.next_row, 17);
+        assert!(table.counts().column_files > in_files);
+        assert_eq!(after.next_file, table.counts().column_files + 1);
+        assert_eq!(after, list_in(folder.path()));
+        // Every row, in every projection, with its row number.
+        assert_eq!(typed_rows(&table), rows);
+        assert_eq!(rows[0].len(), ids.len());
+
+        // A second close with nothing new writes the same list, and no
+        // other file.
+        let files = names(folder.path());
+        table.close().expect("close");
+        assert_eq!(names(folder.path()), files);
+        assert_eq!(list_in(folder.path()), after);
+    }
+
+    #[test]
+    fn rows_inserted_after_an_open_get_the_next_row_numbers() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 3, 4);
+        for id in 1..=5 {
+            assert_eq!(
+                table.insert(&typed_row(id, "a", 1.0)).expect("insert"),
+                id as u64
+            );
+        }
+        table.close().expect("close");
+        let files = column_files(folder.path());
+
+        let table = typed_reopened(folder.path(), 3, 4);
+        assert_eq!(table.insert(&typed_row(6, "b", 2.0)).expect("insert"), 6);
+        let numbers = table
+            .insert_rows(&[typed_row(7, "b", 2.0), typed_row(8, "b", 2.0)])
+            .expect("insert");
+        assert_eq!(numbers, [7, 8]);
+        // The three rows filled a bucket of every projection: the files
+        // get the numbers after those of before the close.
+        let mut expected = files.clone();
+        expected.extend((files.len() as u64 + 1..=files.len() as u64 + 3).map(column_file_name));
+        assert_eq!(column_files(folder.path()), expected);
+        let by_name: Vec<u64> = table
+            .rows_of("by_name")
+            .expect("rows")
+            .iter()
+            .map(|row| row.number)
+            .collect();
+        assert_eq!(by_name, [1, 2, 3, 4, 5, 6, 7, 8]);
+        table.close().expect("close");
+
+        // And once more, after a second close.
+        let table = typed_reopened(folder.path(), 3, 4);
+        assert_eq!(table.rows_of("by_id").expect("rows").len(), 8);
+        assert_eq!(table.insert(&typed_row(9, "c", 3.0)).expect("insert"), 9);
+    }
+
+    #[test]
+    fn a_table_that_was_never_closed_is_opened_empty_and_its_column_files_are_removed() {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let table = typed_table(folder.path(), 2, 4);
         for id in 1..=5 {
             table.insert(&typed_row(id, "a", 1.0)).expect("insert");
         }
         assert_eq!(table.counts(), no_select(6));
-        table.close().expect("close");
+        drop(table);
         // A column file that was being written, and a file of another kind.
         fs::write(folder.path().join("columns-000007.tmp"), b"half").expect("write");
         fs::write(folder.path().join("notes.txt"), b"kept").expect("write");
         assert_eq!(names(folder.path()).len(), 10);
 
-        let options = Options {
-            bucket_rows: 2,
-            max_open_buckets: 4,
-        };
-        let table = Table::open_with(folder.path(), options).expect("open");
+        // A description and no list: an empty table.
+        let table = typed_reopened(folder.path(), 2, 4);
         assert_eq!(
             names(folder.path()),
             ["lock", "notes.txt", "table-description"]
         );
         assert_eq!(table.counts(), no_select(0));
-        for name in ["by_id", "by_price", "by_name"] {
-            assert_eq!(table.rows_of(name).expect("rows"), []);
-        }
-        // The row numbers and the numbers of the files start again.
+        assert_eq!(typed_rows(&table), [vec![], vec![], vec![]]);
+        // The row numbers and the numbers of the files start at 1.
         assert_eq!(table.insert(&typed_row(1, "a", 1.0)).expect("insert"), 1);
         assert_eq!(table.insert(&typed_row(2, "a", 1.0)).expect("insert"), 2);
         assert!(folder.path().join("columns-000001").exists());
         assert_eq!(table.rows_of("by_id").expect("rows").len(), 2);
+    }
+
+    #[test]
+    fn a_table_dropped_without_a_close_opens_as_it_was_at_its_last_close() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        for id in 1..=5 {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        let rows = typed_rows(&table);
+        table.close().expect("close");
+        let closed = files(folder.path());
+
+        // Five rows more: four of them in new column files, one in memory.
+        let table = typed_reopened(folder.path(), 2, 4);
+        for id in 6..=10 {
+            table.insert(&typed_row(id, "b", 2.0)).expect("insert");
+        }
+        assert!(names(folder.path()).len() > closed.len());
+        assert_eq!(table.rows_of("by_id").expect("rows").len(), 10);
+        drop(table);
+
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(typed_rows(&table), rows);
+        // The column files that were written after the close are gone,
+        // and the next row and the next file get their numbers again.
+        assert_eq!(table.insert(&typed_row(6, "c", 3.0)).expect("insert"), 6);
+        drop(table);
+        drop(typed_reopened(folder.path(), 2, 4));
+        assert_eq!(files(folder.path()), closed);
+    }
+
+    /// A folder of a table `typed` that was closed with rows in six column
+    /// files, and the leftovers of a crash next to them: a column file the
+    /// list does not name, and files with temporary names.
+    fn closed_with_leftovers(folder: &Path) {
+        let table = typed_table(folder, 2, 4);
+        for id in 1..=4 {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        table.close().expect("close");
+        assert_eq!(column_files(folder).len(), 6);
+        for name in ["columns-000007", "columns-000008.tmp", "table-list.tmp"] {
+            fs::write(folder.join(name), b"left").expect("write");
+        }
+    }
+
+    /// Opens the folder of [`closed_with_leftovers`] with `bytes` as its
+    /// list, and checks that the open is refused and changes no file.
+    fn open_with_list(bytes: &[u8]) -> Error {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        closed_with_leftovers(folder.path());
+        fs::write(folder.path().join("table-list"), bytes).expect("write");
+        let before = files(folder.path());
+        let error = Table::open(folder.path()).expect_err("a list that cannot be used");
+        assert_eq!(files(folder.path()), before);
+        error
+    }
+
+    /// The bytes of the list of [`closed_with_leftovers`].
+    fn closed_list() -> Vec<u8> {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        closed_with_leftovers(folder.path());
+        fs::read(folder.path().join("table-list")).expect("read")
+    }
+
+    #[test]
+    fn open_refuses_a_list_that_is_cut_off_and_changes_nothing() {
+        let bytes = closed_list();
+        for len in [0, 1, 7, 8, 11, 12, 28, bytes.len() / 2, bytes.len() - 1] {
+            let error = open_with_list(&bytes[..len]);
+            assert!(
+                matches!(error, Error::TableList(TableListError::Truncated)),
+                "cut to {len} bytes: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "the table's list: the end of the file is cut off"
+            );
+        }
+    }
+
+    #[test]
+    fn open_refuses_a_list_with_one_byte_changed_and_changes_nothing() {
+        let bytes = closed_list();
+        // A byte of the next row number, of a lowest value, and the last
+        // byte.
+        for at in [12, 48, bytes.len() - 1] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 0x01;
+            let error = open_with_list(&changed);
+            assert!(
+                matches!(error, Error::TableList(TableListError::ChecksumMismatch)),
+                "byte {at}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "the table's list: the checksum of the file does not fit its bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn open_refuses_a_list_with_a_wrong_marker_or_an_unknown_version() {
+        let mut bytes = closed_list();
+        bytes[..8].copy_from_slice(b"PLITABLE");
+        let error = open_with_list(&bytes);
+        assert!(
+            matches!(error, Error::TableList(TableListError::BadMarker)),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "the table's list: the file does not start with the marker PLITLIST"
+        );
+
+        let mut bytes = closed_list();
+        bytes[8] = 2;
+        let error = open_with_list(&bytes);
+        assert!(
+            matches!(error, Error::TableList(TableListError::UnknownVersion(2))),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "the table's list: the file has the unknown format version 2"
+        );
+    }
+
+    /// The bytes of the file of `list`.
+    fn list_file_of(list: &TableList) -> Vec<u8> {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        write_table_list(folder.path(), list).expect("write");
+        fs::read(folder.path().join("table-list")).expect("read")
+    }
+
+    #[test]
+    fn open_refuses_a_list_that_does_not_fit_the_description() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        closed_with_leftovers(folder.path());
+        let list = list_in(folder.path());
+
+        // Another number of projections.
+        let mut fewer = list.clone();
+        fewer.projections.pop();
+        let error = open_with_list(&list_file_of(&fewer));
+        assert!(
+            matches!(
+                error,
+                Error::TableList(TableListError::ProjectionCount {
+                    list: 2,
+                    description: 3
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "the table's list: the list has 2 projections, \
+             and the description of the table has 3"
+        );
+
+        // Starts that are not in ascending order.
+        let mut unordered = list.clone();
+        let ProjectionList::Float(by_price) = &mut unordered.projections[1] else {
+            panic!("a float projection");
+        };
+        let key = |number| pli_engine::FloatKey::new(number).expect("a number");
+        by_price.starts = vec![key(2.0), key(1.0)];
+        let error = open_with_list(&list_file_of(&unordered));
+        assert!(
+            matches!(
+                &error,
+                Error::TableList(TableListError::StartsNotAscending { projection })
+                    if projection == "by_price"
+            ),
+            "{error:?}"
+        );
+
+        // A lowest value above a highest: the two values of the first
+        // file of `by_id`, which are 8 bytes each, change places.
+        let bytes = list_file_of(&list);
+        let ProjectionList::Int(by_id) = &list.projections[0] else {
+            panic!("an int projection");
+        };
+        let (file, range) = &by_id.files[0];
+        assert!(range.low() < range.high());
+        let mut content = bytes[..bytes.len() - 4].to_vec();
+        let (low, high) = content[48..64].split_at_mut(8);
+        low.swap_with_slice(high);
+        content.extend_from_slice(&pli_engine::crc32(&content).to_le_bytes());
+        let error = open_with_list(&content);
+        assert!(
+            matches!(
+                &error,
+                Error::TableList(TableListError::LowAboveHigh { file: refused })
+                    if refused == file
+            ),
+            "{error:?}"
+        );
+
+        // A column file with the number of the next one.
+        let mut ahead = list.clone();
+        ahead.next_file = 6;
+        let error = open_with_list(&list_file_of(&ahead));
+        assert!(
+            matches!(
+                error,
+                Error::TableList(TableListError::BadFileNumber { file: 6, next: 6 })
+            ),
+            "{error:?}"
+        );
+
+        // The list of a table with another description.
+        let other = tempfile::tempdir().expect("a temporary folder");
+        Table::create(other.path(), one_projection())
+            .expect("create")
+            .close()
+            .expect("close");
+        let bytes = fs::read(other.path().join("table-list")).expect("read");
+        let error = open_with_list(&bytes);
+        assert!(
+            matches!(
+                error,
+                Error::TableList(TableListError::ProjectionCount { .. })
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn open_refuses_a_missing_column_file_by_its_name_and_changes_nothing() {
+        for missing in ["columns-000001", "columns-000005", "columns-000006"] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            closed_with_leftovers(folder.path());
+            fs::remove_file(folder.path().join(missing)).expect("remove");
+            let before = files(folder.path());
+            for _ in 0..2 {
+                let error = Table::open(folder.path()).expect_err("a missing file");
+                assert!(
+                    matches!(&error, Error::MissingColumnFile(name) if name == missing),
+                    "{error:?}"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "the table's list names the column file {missing}, \
+                         which is not in the folder"
+                    )
+                );
+                assert_eq!(files(folder.path()), before);
+            }
+        }
+
+        // A folder with the name of the file is no column file, and the
+        // file that was being written is not the file either.
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        closed_with_leftovers(folder.path());
+        let path = folder.path().join("columns-000002");
+        fs::rename(&path, folder.path().join("columns-000002.tmp")).expect("rename");
+        fs::create_dir(&path).expect("make a folder");
+        let error = Table::open(folder.path()).expect_err("a missing file");
+        assert!(
+            matches!(&error, Error::MissingColumnFile(name) if name == "columns-000002"),
+            "{error:?}"
+        );
+        assert!(folder.path().join("columns-000002.tmp").exists());
+    }
+
+    #[test]
+    fn open_removes_the_leftovers_of_a_crash() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        closed_with_leftovers(folder.path());
+        fs::write(folder.path().join("table-description.tmp"), b"left").expect("write");
+        fs::write(folder.path().join("notes.txt"), b"kept").expect("write");
+        let list = fs::read(folder.path().join("table-list")).expect("read");
+
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(
+            names(folder.path()),
+            [
+                "columns-000001",
+                "columns-000002",
+                "columns-000003",
+                "columns-000004",
+                "columns-000005",
+                "columns-000006",
+                "lock",
+                "notes.txt",
+                "table-description",
+                "table-list"
+            ]
+        );
+        assert_eq!(table.counts(), no_select(6));
+        assert_eq!(table.rows_of("by_id").expect("rows").len(), 4);
+        // The number of the file that was removed is given again.
+        table.insert(&typed_row(5, "a", 1.0)).expect("insert");
+        table.insert(&typed_row(6, "a", 1.0)).expect("insert");
+        assert!(folder.path().join("columns-000007").exists());
+        assert_ne!(
+            fs::read(folder.path().join("columns-000007")).expect("read"),
+            b"left"
+        );
+        drop(table);
+        assert_eq!(
+            fs::read(folder.path().join("table-list")).expect("read"),
+            list
+        );
     }
 
     #[test]
@@ -1880,7 +2576,7 @@ mod tests {
         let mut expected: Vec<String> = kept
             .iter()
             .chain(&folders)
-            .chain(&["lock", "table-description"])
+            .chain(&["lock", "table-description", "table-list"])
             .map(|name| name.to_string())
             .collect();
         expected.sort();

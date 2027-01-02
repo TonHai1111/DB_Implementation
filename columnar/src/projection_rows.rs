@@ -26,6 +26,18 @@
 //! [`OpenBuckets::take_and_split`] does it. The bucket stays in memory
 //! until its file is complete.
 //!
+//! # A close, and the open after it
+//!
+//! When the table is closed, [`ProjectionRows::write_open`] writes every
+//! open bucket that holds rows as a column file in the same way, full or
+//! not. No range is split then: the open buckets keep their starts.
+//! [`ProjectionRows::list`] gives what the table's list holds of the
+//! projection, its column files with their ranges and the starts of its
+//! open buckets, and [`ProjectionRows::from_list`] makes the projection
+//! again from that when the table is opened: the same files in the index,
+//! and empty open buckets with the same starts. No column file is read for
+//! it.
+//!
 //! # A range query
 //!
 //! [`ProjectionRows::select`] gives the rows whose indexed value is in a
@@ -62,6 +74,7 @@ use pli_engine::{
     COLUMN_FILE_TEMPORARY_SUFFIX,
 };
 
+use crate::table_list::{indexed_type, KeyedList, ProjectionList};
 use crate::{Description, End, Error, Options, Projection, Row, Value};
 
 /// What the range queries of a table have read from its column files.
@@ -118,6 +131,15 @@ fn holds_no_key<K: Ord>(low: &Bound<K>, high: &Bound<K>) -> bool {
 /// What the name of every column file of a table starts with.
 const COLUMN_FILE_PREFIX: &str = "columns-";
 
+/// The number of the column file with the name `name`. `None` for every
+/// other name, that of a column file that is being written too.
+pub(crate) fn column_file_number(name: &str) -> Option<u64> {
+    name.strip_prefix(COLUMN_FILE_PREFIX)
+        .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok())
+        .filter(|&number| column_file_name(number) == name)
+}
+
 /// The name of the column file with the number `number`: `columns-` and
 /// the number in six digits.
 pub(crate) fn column_file_name(number: u64) -> String {
@@ -131,10 +153,7 @@ pub(crate) fn is_column_file_name(name: &str) -> bool {
     let name = name
         .strip_suffix(COLUMN_FILE_TEMPORARY_SUFFIX)
         .unwrap_or(name);
-    name.strip_prefix(COLUMN_FILE_PREFIX)
-        .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|digits| digits.parse().ok())
-        .is_some_and(|number| column_file_name(number) == name)
+    column_file_number(name).is_some()
 }
 
 /// A key type of the engine that is the value of an indexed column.
@@ -332,6 +351,52 @@ impl<K: IndexedKey> Keyed<K> {
         }
     }
 
+    /// The open buckets and the index a projection had when `list` was
+    /// written: its column files in the index, and empty open buckets with
+    /// the starts of the list. The list was checked when it was read.
+    fn from_list(list: KeyedList<K>, options: &Options) -> Keyed<K> {
+        let open =
+            OpenBuckets::from_starts(list.starts, options.max_open_buckets, options.bucket_rows)
+                .expect("the starts of a list that was read are in ascending order");
+        let mut keyed = Keyed {
+            open,
+            index: IntervalIndex::new(),
+            ranges: BTreeMap::new(),
+            all_files: None,
+        };
+        for (number, interval) in list.files {
+            keyed.add_file(number, interval);
+        }
+        keyed
+    }
+
+    /// What the table's list holds of the projection, whose column files
+    /// have the numbers `files`, in the order they were written.
+    fn list(&self, files: &[u64]) -> KeyedList<K> {
+        KeyedList {
+            files: files
+                .iter()
+                .map(|number| (*number, self.ranges[number].clone()))
+                .collect(),
+            starts: self.open.starts().to_vec(),
+        }
+    }
+
+    /// Takes the column file with the number `number` into the index, with
+    /// `interval`, its lowest and highest indexed value.
+    fn add_file(&mut self, number: u64, interval: Interval<K>) {
+        self.index.insert(interval.clone(), BucketId(number));
+        self.all_files = Some(match &self.all_files {
+            None => interval.clone(),
+            Some(all) => Interval::new(
+                all.low().min(interval.low()).clone(),
+                all.high().max(interval.high()).clone(),
+            )
+            .expect("the lowest value is not above the highest"),
+        });
+        self.ranges.insert(number, interval);
+    }
+
     /// The end of a range as a bound of keys. The end was checked: its
     /// value has the type of the indexed column.
     fn bound(end: &End) -> Bound<K> {
@@ -522,34 +587,62 @@ impl<K: IndexedKey> Keyed<K> {
         next_file: &mut u64,
     ) -> Result<(), Error> {
         while let Some(at) = self.open.buckets().iter().position(|b| b.is_full()) {
-            let mut rows = Vec::with_capacity(self.open.capacity());
-            self.rows_of_bucket(layout, at, &mut rows);
-            rows.sort_by(|one, other| layout.compare(one, other));
-            let row_numbers: Vec<u64> = rows.iter().map(|row| row.number).collect();
-            write_column_file(
-                folder.join(column_file_name(*next_file)),
-                &row_numbers,
-                &layout.columns_of(&rows),
-            )?;
-            let interval = self
-                .open
-                .bucket(at)
-                .interval()
-                .expect("a full bucket holds a row");
-            self.index.insert(interval.clone(), BucketId(*next_file));
-            self.all_files = Some(match &self.all_files {
-                None => interval.clone(),
-                Some(all) => Interval::new(
-                    all.low().min(interval.low()).clone(),
-                    all.high().max(interval.high()).clone(),
-                )
-                .expect("the lowest value is not above the highest"),
-            });
-            self.ranges.insert(*next_file, interval);
-            files.push(*next_file);
-            *next_file += 1;
+            self.write_bucket(at, layout, folder, files, next_file)?;
             self.open.take_and_split(at);
         }
+        Ok(())
+    }
+
+    /// Writes every open bucket that holds rows as one column file, full
+    /// or not, for a close. No range is split: every open bucket is empty
+    /// after it and has the start it had. The numbers are given as
+    /// [`Keyed::write_full`] gives them. When a file cannot be written,
+    /// its bucket stays as it is.
+    fn write_open(
+        &mut self,
+        layout: &Layout,
+        folder: &Path,
+        files: &mut Vec<u64>,
+        next_file: &mut u64,
+    ) -> Result<(), Error> {
+        for at in 0..self.open.count() {
+            if !self.open.bucket(at).is_empty() {
+                self.write_bucket(at, layout, folder, files, next_file)?;
+                self.open.take(at);
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the rows of the open bucket at `at`, which holds a row, as
+    /// the column file with the number `next_file`, takes the file into
+    /// the index, adds its number to `files` and counts `next_file` up.
+    /// The bucket stays as it is: the caller takes it out.
+    fn write_bucket(
+        &mut self,
+        at: usize,
+        layout: &Layout,
+        folder: &Path,
+        files: &mut Vec<u64>,
+        next_file: &mut u64,
+    ) -> Result<(), Error> {
+        let mut rows = Vec::with_capacity(self.open.bucket(at).len());
+        self.rows_of_bucket(layout, at, &mut rows);
+        rows.sort_by(|one, other| layout.compare(one, other));
+        let row_numbers: Vec<u64> = rows.iter().map(|row| row.number).collect();
+        write_column_file(
+            folder.join(column_file_name(*next_file)),
+            &row_numbers,
+            &layout.columns_of(&rows),
+        )?;
+        let interval = self
+            .open
+            .bucket(at)
+            .interval()
+            .expect("the bucket holds a row");
+        self.add_file(*next_file, interval);
+        files.push(*next_file);
+        *next_file += 1;
         Ok(())
     }
 }
@@ -626,6 +719,58 @@ impl ProjectionRows {
             kind,
             files: Vec::new(),
         }
+    }
+
+    /// The rows of the projection `projection` as they were when `list`
+    /// was written: its rows are in the column files of the list, and its
+    /// open buckets are empty and have the starts of the list. The list is
+    /// one that was read with `description`, so it has the key type of
+    /// the indexed column.
+    pub(crate) fn from_list(
+        description: &Description,
+        projection: &Projection,
+        options: &Options,
+        list: ProjectionList,
+    ) -> ProjectionRows {
+        debug_assert_eq!(
+            indexed_type(description, projection),
+            match &list {
+                ProjectionList::Int(_) => ColumnType::Int,
+                ProjectionList::Float(_) => ColumnType::Float,
+                ProjectionList::Text(_) => ColumnType::Text,
+            }
+        );
+        let mut rows = ProjectionRows::new(description, projection, options);
+        rows.files = list.file_numbers();
+        rows.kind = match list {
+            ProjectionList::Int(list) => Kind::Int(Keyed::from_list(list, options)),
+            ProjectionList::Float(list) => Kind::Float(Keyed::from_list(list, options)),
+            ProjectionList::Text(list) => Kind::Text(Keyed::from_list(list, options)),
+        };
+        rows
+    }
+
+    /// What the table's list holds of the projection: its column files
+    /// with their ranges, and the starts of its open buckets.
+    pub(crate) fn list(&self) -> ProjectionList {
+        match &self.kind {
+            Kind::Int(keyed) => ProjectionList::Int(keyed.list(&self.files)),
+            Kind::Float(keyed) => ProjectionList::Float(keyed.list(&self.files)),
+            Kind::Text(keyed) => ProjectionList::Text(keyed.list(&self.files)),
+        }
+    }
+
+    /// Writes every open bucket that holds rows into `folder` as one
+    /// column file, full or not. See [`Keyed::write_open`].
+    pub(crate) fn write_open(&mut self, folder: &Path, next_file: &mut u64) -> Result<(), Error> {
+        let (layout, files) = (&self.layout, &mut self.files);
+        with_keyed!(&mut self.kind, keyed => keyed.write_open(layout, folder, files, next_file))
+    }
+
+    /// The numbers of the column files of the projection, in the order
+    /// they were written.
+    pub(crate) fn files(&self) -> &[u64] {
+        &self.files
     }
 
     /// Adds the row with the number `row_number` and the values `values`,
@@ -768,6 +913,16 @@ mod tests {
             "000001",
         ] {
             assert!(!is_column_file_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_number_of_a_column_file_is_read_from_its_name_alone() {
+        assert_eq!(column_file_number("columns-000001"), Some(1));
+        assert_eq!(column_file_number("columns-123456"), Some(123_456));
+        assert_eq!(column_file_number("columns-1234567"), Some(1_234_567));
+        for name in ["columns-000001.tmp", "columns-1", "columns-+00001", "lock"] {
+            assert_eq!(column_file_number(name), None, "{name}");
         }
     }
 

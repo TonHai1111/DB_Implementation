@@ -4,8 +4,10 @@
 //! So far a table is made on a folder from a [`Description`], closed, and
 //! opened again, rows are inserted into it, a projection of it is read back
 //! whole, and a [`Query`] asks for the rows of a projection whose indexed
-//! value is in a range, with the columns it names. A table does not
-//! remember its rows yet when it is opened again.
+//! value is in a range, with the columns it names. A table that is closed
+//! is opened again as it was: closing writes the rows that wait in memory
+//! and the table's list, and opening reads the list. A table that is
+//! dropped without a close opens as it was at its last close.
 
 mod description;
 mod description_file;
@@ -14,6 +16,7 @@ mod options;
 mod projection_rows;
 mod query;
 mod table;
+mod table_list;
 mod value;
 
 pub use description::{Description, DescriptionError, Projection, TableColumn, MAX_NAME_LEN};
@@ -23,4 +26,5 @@ pub use options::Options;
 pub use pli_engine::ColumnType;
 pub use query::{End, Query};
 pub use table::{Counts, Table};
+pub use table_list::TableListError;
 pub use value::{Row, Value};
