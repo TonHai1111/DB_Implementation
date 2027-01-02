@@ -27,9 +27,23 @@ nothing writes it yet.
 | The caller chooses the name. | A column file: the rows of one bucket of a projection of a table, laid out by column. After a header with the marker `PLICOLMN` comes a directory with one line for the row numbers and one for each column: the type of the column, where its part starts, how many bytes it has and the CRC-32 of those bytes. The header and the directory have a CRC-32 of their own. Then come the parts: the row numbers, and each column, with one bit for each row when the column has missing values. One column is read without the others. It is written once and never changed. | 1 is written and read. | `engine/src/column_file.rs` (`pli_engine::column_file`) |
 | The name with `.tmp` at its end. | A column file that is being written. It gets its real name when it is complete. | That of the file it becomes. | `engine/src/column_file.rs` |
 
+## The files of a table folder
+
+The columnar database, `pli-columnar`, keeps a table in one folder. So far a
+table has its description and no rows.
+
+| File | What it holds | Format version | Described in |
+| ---- | ------------- | -------------- | ------------ |
+| `table-description` | The description the table was made with: after the marker `PLITABLE` and the format version, the columns in their order, each with its name and the number of its type, and the projections, each with its name, the names of its columns and the name of its indexed column. A name is its length, a `u32`, and its bytes in UTF-8. A CRC-32 of every byte before it is at the end. It is written once, by `Table::create`, and never changed. | 1 is written and read. | `columnar/src/description_file.rs` (`pli_columnar::description_file`) |
+| `lock` | Nothing. The file is empty: the table holds a lock of the operating system on it while it is open, so that one program at a time uses the folder. | None: it has no bytes. | `columnar/src/table.rs` (`pli_columnar::table`) |
+| `table-description.tmp` | A description that is being written. It gets its real name when it is complete. | That of the file it becomes. | `columnar/src/description_file.rs` |
+
+`columnar/src/table.rs` describes the folder as a whole.
+
 ## On every machine
 
-A store folder written on one machine is read on every other. Every number
+A store folder or a table folder written on one machine is read on every
+other. Every number
 in a file has a fixed size, a `u8`, a `u32`, a `u64` or an `i64`, and is in
 little-endian byte order, whatever the machine. A floating-point number is
 written as the `u64` of its bits (`to_bits`) and read back through
@@ -37,8 +51,9 @@ written as the `u64` of its bits (`to_bits`) and read back through
 a store file uses the byte order of the machine (`to_ne_bytes`,
 `from_ne_bytes`) or a number whose size is that of the machine (a `usize`
 written as it is): a length is written as a `u64`, or as a `u32` in the log.
-`e2e/tests/portable_bytes.rs` checks the source of `pli-engine` and
-`pli-local`, the column file included, for this: a number that is read is a `u32`, a `u64` or an `i64`,
+`e2e/tests/portable_bytes.rs` checks the source of `pli-engine`,
+`pli-local` and `pli-columnar`, the column file and the description file
+of a table included, for this: a number that is read is a `u32`, a `u64` or an `i64`,
 and nothing else, an `f64` read from bytes as it is included, is accepted.
 
 ## The rule for a change of a format

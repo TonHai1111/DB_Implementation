@@ -27,7 +27,11 @@ threads, which read while others write, lines the writes of several threads
 up and adds the ones that wait together to the log with one write, and whose
 folder is checked for damage, for any key type, and is asked for the key
 type of its store, its
-`Options` and its store list, and
+`Options` and its store list, the `columnar` crate with a `Table` that is
+made on a folder from a `Description`, its columns and its projections,
+checked against the rules of the model, written into the folder as the
+file `table-description`, closed and opened again, and that holds a lock
+on its folder and no rows yet, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
 a test of the store writing full buckets to disk, a test of keys that are
@@ -58,6 +62,7 @@ floating-point keys,
 and a test of the k nearest keys of a store, for the three key types that
 are numbers,
 and a test of the column file with 29 columns,
+and a test of a table and its description,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -113,6 +118,11 @@ local/         crate pli-local: the portable store: several open buckets
                temporary name and renamed when complete; every put and
                delete goes into a log first, and a store whose program
                crashed is opened again with everything it had confirmed
+columnar/      crate pli-columnar: the portable columnar database, so
+               far a table and its description: a table is made on a
+               folder from a description of its columns and its
+               projections, closed, and opened again; it holds a lock
+               on its folder, and no rows yet
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
@@ -131,8 +141,9 @@ compare/       crate pli-compare: the comparison program, a library and
                store is timed, its answers are checked against a
                plain map
 docs/          the roadmap, the milestone pages, this file,
-               file-formats.md: the files of a store folder and the
-               rule for a change of a format, and comparison-1.md: the
+               file-formats.md: the files of a store folder and of a
+               table folder, and the rule for a change of a format,
+               and comparison-1.md: the
                first report of the comparison program
 .gitattributes marks everything under e2e/tests/data/ as binary, so git
                changes no byte of it on any system
@@ -145,8 +156,8 @@ cpp/ python/ simulation/ data/ results/    the papers' research code
 ```
 
 - A crate is added only by the issue that first needs it. The workspace has
-  six members so far, `engine/`, `local/`, `bench/`, `cli/`, `compare/` and
-  `e2e/`.
+  seven members so far, `engine/`, `local/`, `columnar/`, `bench/`, `cli/`,
+  `compare/` and `e2e/`.
 - The research code is reference material. Rust work does not change anything
   under `cpp/`, `python/`, `simulation/`, `data/` or `results/`.
 - `/target/` (Cargo's build output) is never committed.
@@ -154,9 +165,9 @@ cpp/ python/ simulation/ data/ results/    the papers' research code
 ## Which crate may use which
 
 ```
-pli-local  ─┐
-            ├─>  pli-engine
-pli-cloud  ─┘
+pli-local    ─┐
+pli-columnar ─┼─>  pli-engine
+pli-cloud    ─┘
 pli-bench  ──>  pli-local, and pli-cloud (later)
 pli-cli    ──>  pli-local
 pli-compare ─>  pli-local, pli-bench, and from outside the workspace redb,
@@ -164,12 +175,14 @@ pli-compare ─>  pli-local, pli-bench, and from outside the workspace redb,
 pli-e2e    ──>  all of the above
 ```
 
-So far `pli-e2e` uses `pli-engine`, `pli-local`, `pli-bench`, `pli-cli` and
-`pli-compare`, the five crates there are. `pli-local` uses `pli-engine` for
-its buckets, bucket files and range index. `pli-bench` uses `pli-local`
+So far `pli-e2e` uses `pli-engine`, `pli-local`, `pli-columnar`, `pli-bench`,
+`pli-cli` and `pli-compare`, the six crates there are. `pli-local` uses
+`pli-engine` for its buckets, bucket files and range index. `pli-columnar`
+uses `pli-engine` only, for the column types and the function `crc32`, and
+not `pli-local`: the two stores are built on the engine side by side. `pli-bench` uses `pli-local`
 only, and so does `pli-cli`. `pli-compare` uses `pli-local` and `pli-bench`.
 Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
-all six so far. `pli-compare` is the one crate with a dependency from
+all seven so far. `pli-compare` is the one crate with a dependency from
 outside the workspace other than `tempfile`: the crate `redb`, in its
 newest released version, 5.0.1, for the store it compares with, and, only
 with its Cargo feature `rocksdb`, the crate `rocksdb`, 0.25.0, with the
@@ -178,12 +191,15 @@ crate has any other dependency from
 outside the workspace, and the engine and the stores never depend on a
 store from outside; the CRC-32 of the bucket file is written in
 `pli-engine` itself, the log of `pli-engine` uses it for its records, and
-`pli-local` uses that same function, `crc32`, for its store list.
+`pli-local` uses that same function, `crc32`, for its store list, and
+`pli-columnar` for its description file.
 `pli-local` writes and reads its log with the log of `pli-engine`.
 
 - `pli-engine` uses no other crate of this workspace, and has no network code.
-- `pli-local` and `pli-cloud` use `pli-engine` through its public functions
-  only. The engine never uses them.
+- `pli-local`, `pli-columnar` and `pli-cloud` use `pli-engine` through its
+  public functions only. The engine never uses them. `pli-columnar` does
+  not use `pli-local`, and has no dependency from outside the workspace
+  apart from `tempfile` for its tests. Nothing uses it yet except `pli-e2e`.
 - Nothing uses `pli-e2e`.
 - `pli-bench` uses the stores the way a user would, through their public
   functions only. Nothing uses it except `pli-e2e`, which runs it at a small
@@ -636,6 +652,60 @@ local/
                    a list of another key type than u64, the bucket
                    files and the log are reported as unusable, and the
                    store does not open
+```
+
+The `columnar` crate has the same shape:
+
+```
+columnar/
+  Cargo.toml
+  src/
+    lib.rs         declares the modules and the public API; it gives out
+                   ColumnType of pli-engine too
+    description.rs the description of a table: TableColumn, a name and a
+                   ColumnType; Projection, a name, the names of its
+                   columns and the name of its indexed column;
+                   Description, the columns in a fixed order and the
+                   projections, made with Description::new, which checks
+                   the rules listed at the top of the file and returns a
+                   DescriptionError that names the rule and the name
+                   that breaks it: NoColumns, NoProjections, BadName,
+                   DuplicateColumn, DuplicateProjection, UnknownColumn,
+                   ColumnInNoProjection, ColumnInSeveralProjections and
+                   IndexedColumnNotInProjection; MAX_NAME_LEN, the 64
+                   characters of a name
+    description_file.rs  the file table-description: the marker
+                   PLITABLE, the format version 1, the columns, the
+                   projections and a CRC-32 of every byte before it,
+                   with every number little-endian and every name as
+                   its length and its bytes in UTF-8; the format is
+                   described at the top of the file; it is written
+                   under the temporary name table-description.tmp and
+                   renamed; DescriptionFileError, with BadMarker,
+                   UnknownVersion, ChecksumMismatch, Truncated,
+                   UnknownColumnType, NotUtf8 and BadDescription for a
+                   content that breaks a rule of a description
+    error.rs       Error, the one error type of every function of Table,
+                   with a message of one line for each kind: Io, InUse,
+                   NoTable, TableExists, FolderNotEmpty and
+                   DescriptionFile
+    table.rs       Table: create makes a table on a folder that is empty
+                   or missing from a Description and writes the
+                   description file; open opens the table of a folder
+                   and creates nothing; description gives the
+                   description back; close closes the table; the lock on
+                   the folder, an exclusive lock of the operating system
+                   on the empty file lock, taken with File::try_lock and
+                   held from create or open until the table is closed or
+                   dropped; the folder and the lock are described at the
+                   top of the file
+  tests/
+    table.rs       integration test of the public API: a table is made,
+                   closed and opened with its description; a second open
+                   of an open folder fails with Error::InUse until the
+                   table is closed or dropped; a folder with no table is
+                   not opened, and one with a table is not made again; a
+                   description that breaks a rule is refused
 ```
 
 The `bench` crate is a library and a program. The library has the public
@@ -1242,15 +1312,16 @@ e2e/
                        CRC-32 of the bytes before them and the crc32 of
                        pli-engine; then one byte of a bucket file is
                        changed and check reports its checksum
-    portable_bytes.rs  a check of the source text of pli-engine and
-                       pli-local: no to_ne_bytes or from_ne_bytes, no
+    portable_bytes.rs  a check of the source text of pli-engine,
+                       pli-local and pli-columnar: no to_ne_bytes or from_ne_bytes, no
                        usize written or read as it is, every number read
                        is a u32, a u64 or an i64 in little-endian byte
                        order; a floating-point number goes through
                        to_bits and from_bits, as a u64; column.rs and
                        column_file.rs of the engine are among the files
                        it checks, and column_file.rs among those that
-                       must write and read numbers
+                       must write and read numbers, as is
+                       description_file.rs of pli-columnar
     column_file.rs     the column file as a table will use it: a file of
                        29 columns, int, float and text in turn, and 4000
                        rows from a fixed seed, with missing values, is
@@ -1261,6 +1332,14 @@ e2e/
                        is changed: that column is refused with a
                        checksum error that names it, and the two
                        columns from before are still read
+    table_description.rs  a table and its description: the table of six
+                       columns and three projections from "How a table
+                       works" in milestone-4.md is made on a folder,
+                       closed and opened, and has the same description;
+                       each broken rule of a description is refused with
+                       its message; a second open of the folder is
+                       refused while the table is open; a table dropped
+                       without a close is opened again
     key_types.rs       the four key types, through the public interface
                        of pli-engine only: 5000 keys of each type from a
                        fixed seed are written one after the other into
@@ -1321,8 +1400,8 @@ e2e/
                        version 1 and a list of version 2, with no log
 ```
 
-[`file-formats.md`](file-formats.md) lists the files of a store folder with
-their format versions, and states the rule: a change of a format gets a new
+[`file-formats.md`](file-formats.md) lists the files of a store folder and
+of a table folder with their format versions, and states the rule: a change of a format gets a new
 version number, every older version is still read, and a new kept store is
 added under `e2e/tests/data/` next to the old ones, which stay.
 
@@ -1540,5 +1619,5 @@ The plan for the first seven skills is in [`skills-step.md`](skills-step.md).
 ## Not settled yet
 
 - The crate name `pli-cloud` is proposed. It can still change before the
-  first issue uses it. `pli-engine`, `pli-local`, `pli-bench`, `pli-cli`, `pli-compare` and `pli-e2e` are in use.
+  first issue uses it. `pli-engine`, `pli-local`, `pli-columnar`, `pli-bench`, `pli-cli`, `pli-compare` and `pli-e2e` are in use.
 - Where benchmarks against the research code live, and how they are run.
