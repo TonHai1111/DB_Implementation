@@ -66,6 +66,14 @@ pub struct Report {
     /// Count: the entries the reopen put back from the log. The store was
     /// closed before it, so there are none.
     pub entries_recovered: u64,
+    /// Count: the keys all nearest searches returned together. A search
+    /// returns the keys it asked for, or every key of the store when the
+    /// store holds fewer.
+    pub nearest_keys_found: u64,
+    /// Count: the bucket files one nearest search read, on average: the
+    /// files all nearest searches read, as the store counted them, divided
+    /// by the searches.
+    pub files_read_per_nearest: f64,
 
     /// Timing: puts per second. The time is that of the puts before the
     /// reopen and of the close after them, which writes the last buckets.
@@ -76,6 +84,8 @@ pub struct Report {
     pub lookups_per_second: f64,
     /// Timing: the average time of one scan.
     pub average_scan_time: Duration,
+    /// Timing: the average time of one nearest search.
+    pub average_nearest_time: Duration,
 }
 
 /// The kind of a row whose value is the same in every run.
@@ -89,10 +99,10 @@ impl fmt::Display for Report {
     /// A count that depends on timing in this run has the kind `by timing`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let config = &self.config;
-        let microseconds = self.average_scan_time.as_secs_f64() * 1_000_000.0;
+        let microseconds = |time: Duration| format!("{:.1}", time.as_secs_f64() * 1_000_000.0);
         // With several writers the order of the puts depends on timing.
         let by_order = if config.writers > 1 { BY_TIMING } else { COUNT };
-        let rows: [(&str, &str, String); 29] = [
+        let rows: [(&str, &str, String); 34] = [
             ("setting", "pattern", config.pattern.to_string()),
             ("setting", "keys", config.keys.to_string()),
             ("setting", "seed", config.seed.to_string()),
@@ -117,6 +127,12 @@ impl fmt::Display for Report {
             ("setting", "writer threads", config.writers.to_string()),
             ("setting", "reader threads", config.readers.to_string()),
             ("setting", "key type", config.key_type.name().to_string()),
+            (
+                "setting",
+                "nearest searches",
+                config.nearest_searches().to_string(),
+            ),
+            ("setting", "nearest k", config.nearest_k.to_string()),
             (COUNT, "keys put", self.keys_put.to_string()),
             (COUNT, "keys deleted", self.keys_deleted.to_string()),
             (COUNT, "lookups found", self.lookups_found.to_string()),
@@ -155,6 +171,16 @@ impl fmt::Display for Report {
                 self.entries_recovered.to_string(),
             ),
             (
+                COUNT,
+                "nearest keys found",
+                self.nearest_keys_found.to_string(),
+            ),
+            (
+                by_order,
+                "files per nearest",
+                format!("{:.3}", self.files_read_per_nearest),
+            ),
+            (
                 "timing",
                 "puts per second",
                 format!("{:.0}", self.puts_per_second),
@@ -169,12 +195,21 @@ impl fmt::Display for Report {
                 "lookups per second",
                 format!("{:.0}", self.lookups_per_second),
             ),
-            ("timing", "average scan (us)", format!("{microseconds:.1}")),
+            (
+                "timing",
+                "average scan (us)",
+                microseconds(self.average_scan_time),
+            ),
+            (
+                "timing",
+                "average nearest (us)",
+                microseconds(self.average_nearest_time),
+            ),
         ];
-        writeln!(f, "{:<10}  {:<18}  {:>14}", "kind", "measure", "value")?;
-        writeln!(f, "{:-<10}  {:-<18}  {:->14}", "", "", "")?;
+        writeln!(f, "{:<10}  {:<20}  {:>14}", "kind", "measure", "value")?;
+        writeln!(f, "{:-<10}  {:-<20}  {:->14}", "", "", "")?;
         for (kind, measure, value) in rows {
-            writeln!(f, "{kind:<10}  {measure:<18}  {value:>14}")?;
+            writeln!(f, "{kind:<10}  {measure:<20}  {value:>14}")?;
         }
         Ok(())
     }
@@ -202,6 +237,8 @@ mod tests {
                 writers: 1,
                 readers: 0,
                 key_type: KeyType::U64,
+                nearest: Some(50),
+                nearest_k: 4,
             },
             keys_put: 1_000,
             keys_deleted: 0,
@@ -216,47 +253,55 @@ mod tests {
             log_forced_to_disk: if sync_writes { 1_000 } else { 0 },
             log_bytes_before_close: 12,
             entries_recovered: 0,
+            nearest_keys_found: 200,
+            files_read_per_nearest: 1.5,
             puts_per_second: 123_456.7,
             deletes_per_second: 0.0,
             lookups_per_second: 2_345.2,
             average_scan_time: Duration::from_nanos(1_234_560),
+            average_nearest_time: Duration::from_nanos(98_760),
         }
     }
 
     #[test]
     fn the_report_is_printed_as_one_table() {
         let expected = "\
-kind        measure                      value
-----------  ------------------  --------------
-setting     pattern                   drifting
-setting     keys                          1000
-setting     seed                             7
-setting     bucket capacity                 64
-setting     lookups                        200
-setting     scans                           20
-setting     scan width (keys)               10
-setting     sync writes                    off
-setting     deletes                          0
-setting     writer threads                   1
-setting     reader threads                   0
-setting     key type                       u64
-count       keys put                      1000
-count       keys deleted                     0
-count       lookups found                  200
-count       lookups not found                0
-count       scan entries                   200
-count       bucket files                    16
-count       bytes on disk                32808
-count       files per lookup             1.250
-count       files per scan               2.000
-count       log written to                1000
-count       log forced to disk               0
-count       log bytes at close              12
-count       entries recovered                0
-timing      puts per second             123457
-timing      deletes per second               0
-timing      lookups per second            2345
-timing      average scan (us)           1234.6
+kind        measure                        value
+----------  --------------------  --------------
+setting     pattern                     drifting
+setting     keys                            1000
+setting     seed                               7
+setting     bucket capacity                   64
+setting     lookups                          200
+setting     scans                             20
+setting     scan width (keys)                 10
+setting     sync writes                      off
+setting     deletes                            0
+setting     writer threads                     1
+setting     reader threads                     0
+setting     key type                         u64
+setting     nearest searches                  50
+setting     nearest k                          4
+count       keys put                        1000
+count       keys deleted                       0
+count       lookups found                    200
+count       lookups not found                  0
+count       scan entries                     200
+count       bucket files                      16
+count       bytes on disk                  32808
+count       files per lookup               1.250
+count       files per scan                 2.000
+count       log written to                  1000
+count       log forced to disk                 0
+count       log bytes at close                12
+count       entries recovered                  0
+count       nearest keys found               200
+count       files per nearest              1.500
+timing      puts per second               123457
+timing      deletes per second                 0
+timing      lookups per second              2345
+timing      average scan (us)             1234.6
+timing      average nearest (us)            98.8
 ";
         assert_eq!(report(false).to_string(), expected);
     }
@@ -274,12 +319,12 @@ timing      average scan (us)           1234.6
             changed,
             [
                 (
-                    "setting     sync writes                     on",
-                    "setting     sync writes                    off"
+                    "setting     sync writes                       on",
+                    "setting     sync writes                      off"
                 ),
                 (
-                    "count       log forced to disk            1000",
-                    "count       log forced to disk               0"
+                    "count       log forced to disk              1000",
+                    "count       log forced to disk                 0"
                 ),
             ]
         );
@@ -300,18 +345,18 @@ timing      average scan (us)           1234.6
         report.deletes_per_second = 987.6;
         let table = report.to_string();
         for row in [
-            "setting     deletes                        300",
-            "setting     writer threads                   1",
-            "setting     reader threads                   4",
-            "count       keys put                      2000",
-            "count       keys deleted                   300",
-            "count       lookups found                  140",
-            "count       lookups not found               60",
-            "count       log written to                2300",
-            "count       log forced to disk            2300",
-            "count       log bytes at close           33012",
-            "count       entries recovered                0",
-            "timing      deletes per second             988",
+            "setting     deletes                          300",
+            "setting     writer threads                     1",
+            "setting     reader threads                     4",
+            "count       keys put                        2000",
+            "count       keys deleted                     300",
+            "count       lookups found                    140",
+            "count       lookups not found                 60",
+            "count       log written to                  2300",
+            "count       log forced to disk              2300",
+            "count       log bytes at close             33012",
+            "count       entries recovered                  0",
+            "timing      deletes per second               988",
         ] {
             assert!(table.lines().any(|line| line == row), "{row}\n{table}");
         }
@@ -325,19 +370,19 @@ timing      average scan (us)           1234.6
         for (key_type, row) in [
             (
                 KeyType::U64,
-                "setting     key type                       u64",
+                "setting     key type                         u64",
             ),
             (
                 KeyType::I64,
-                "setting     key type                       i64",
+                "setting     key type                         i64",
             ),
             (
                 KeyType::Float,
-                "setting     key type                     float",
+                "setting     key type                       float",
             ),
             (
                 KeyType::Text,
-                "setting     key type                      text",
+                "setting     key type                        text",
             ),
         ] {
             let mut report = report(false);
@@ -364,12 +409,13 @@ timing      average scan (us)           1234.6
         assert_eq!(
             marked,
             [
-                "by timing   bucket files                    16",
-                "by timing   bytes on disk                32808",
-                "by timing   files per lookup             1.250",
-                "by timing   files per scan               2.000",
-                "by timing   log written to                 734",
-                "by timing   log forced to disk             734",
+                "by timing   bucket files                      16",
+                "by timing   bytes on disk                  32808",
+                "by timing   files per lookup               1.250",
+                "by timing   files per scan                 2.000",
+                "by timing   log written to                   734",
+                "by timing   log forced to disk               734",
+                "by timing   files per nearest              1.500",
             ]
         );
         // Every other row is as with one writer, but for the setting.
@@ -377,9 +423,43 @@ timing      average scan (us)           1234.6
         one.config.writers = 1;
         let one = one.to_string();
         let changed = table.lines().zip(one.lines()).filter(|(a, b)| a != b);
-        assert_eq!(changed.count(), 7);
-        assert!(table.contains("setting     writer threads                   4"));
-        assert!(table.contains("count       keys put                      1000"));
-        assert!(table.contains("count       log bytes at close              12"));
+        assert_eq!(changed.count(), 8);
+        assert!(table.contains("setting     writer threads                     4"));
+        assert!(table.contains("count       keys put                        1000"));
+        assert!(table.contains("count       log bytes at close                12"));
+    }
+
+    #[test]
+    fn the_table_shows_the_nearest_searches_with_their_counts_and_their_time() {
+        let mut report = report(false);
+        report.config.nearest = Some(120);
+        report.config.nearest_k = 10;
+        report.nearest_keys_found = 1_200;
+        report.files_read_per_nearest = 2.0 / 3.0;
+        report.average_nearest_time = Duration::from_nanos(12_340);
+        let table = report.to_string();
+        let rows = [
+            "setting     nearest searches                 120",
+            "setting     nearest k                         10",
+            "count       nearest keys found              1200",
+            "count       files per nearest              0.667",
+            "timing      average nearest (us)            12.3",
+        ];
+        for row in rows {
+            assert_eq!(table.lines().filter(|line| *line == row).count(), 1);
+        }
+        // No other row changes.
+        let before = self::report(false).to_string();
+        let changed = table.lines().zip(before.lines()).filter(|(a, b)| a != b);
+        assert_eq!(changed.count(), rows.len());
+
+        // The row of the searches is the number of the run: without one
+        // asked for, 100 on number keys and none on text keys.
+        report.config.nearest = None;
+        let table = report.to_string();
+        assert!(table.contains("setting     nearest searches                 100"));
+        report.config.key_type = KeyType::Text;
+        let table = report.to_string();
+        assert!(table.contains("setting     nearest searches                   0"));
     }
 }

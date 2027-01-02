@@ -37,6 +37,14 @@
 //! table but `bytes on disk` and `log bytes at close`, the two that count
 //! the bytes of keys, must equal the row of the run of `u64` keys. These
 //! runs are small: their log stays far below the limit of the store.
+//!
+//! The nearest searches are checked in runs of their own, made through the
+//! function behind the command line of the program, with its exit code:
+//! one for each pattern and each of the three key types that are numbers.
+//! A search finds the keys it asks for, the files it reads do not depend on
+//! the key type, and a run of text keys makes no search. The other runs of
+//! this file make no nearest search, so their counts are those of the puts,
+//! the lookups and the scans.
 
 use std::collections::HashSet;
 use std::fs;
@@ -253,6 +261,9 @@ fn config(pattern: Pattern) -> Config {
         writers: 1,
         readers: 0,
         key_type: KeyType::U64,
+        // The nearest searches have a test of their own, the last one.
+        nearest: Some(0),
+        nearest_k: 10,
     }
 }
 
@@ -409,8 +420,8 @@ fn a_small_run_with_sync_writes_forces_the_log_to_disk_once_for_every_key() {
         assert_eq!(row("sync writes"), "on", "{pattern}");
         assert_eq!(row("log forced to disk"), "1000", "{pattern}");
         let plain_table = plain.to_string();
-        assert!(plain_table.contains("sync writes                    off"));
-        assert!(plain_table.contains("log forced to disk               0"));
+        assert!(plain_table.contains("sync writes                      off"));
+        assert!(plain_table.contains("log forced to disk                 0"));
     }
 }
 
@@ -489,6 +500,8 @@ fn a_scan_wider_than_the_store_and_a_run_without_lookups() {
         writers: 1,
         readers: 0,
         key_type: KeyType::U64,
+        nearest: Some(0),
+        nearest_k: 10,
     };
     let report = run(&config, folder.path()).expect("run");
     assert_eq!(report.keys_put, 30);
@@ -644,7 +657,7 @@ fn a_small_run_with_four_writers_puts_every_key_once() {
         let marked: Vec<&str> = table
             .lines()
             .filter(|line| line.starts_with("by timing"))
-            .map(|line| line[12..30].trim_end())
+            .map(|line| line[12..32].trim_end())
             .collect();
         let depend_on_timing = [
             "bucket files",
@@ -653,6 +666,7 @@ fn a_small_run_with_four_writers_puts_every_key_once() {
             "files per scan",
             "log written to",
             "log forced to disk",
+            "files per nearest",
         ];
         assert_eq!(marked, depend_on_timing, "{pattern}");
     }
@@ -863,8 +877,8 @@ fn a_small_run_counts_the_same_for_each_key_type_in_each_pattern() {
         let of_u64 = run(&config(pattern), &path).expect("run");
         let u64_table = of_u64.to_string();
         let u64_rows = count_rows(&u64_table);
-        // Thirteen counts with one writer thread, none of them by timing.
-        assert_eq!(u64_rows.len(), 13, "{u64_table}");
+        // Fifteen counts with one writer thread, none of them by timing.
+        assert_eq!(u64_rows.len(), 15, "{u64_table}");
         assert!(!u64_table.contains("by timing"), "{u64_table}");
         assert_eq!(row(&u64_table, "keys put"), count(KEYS), "{pattern}");
         let expected = model(&keys_in_arrival_order(&path), BUCKET_CAPACITY as usize);
@@ -975,5 +989,171 @@ fn a_small_run_counts_the_same_for_each_key_type_in_each_pattern() {
                 assert_eq!(log_bytes, u64_log_bytes, "{pattern} {name}");
             }
         }
+    }
+}
+
+const NEAREST: u64 = 30;
+const NEAREST_K: u64 = 7;
+
+/// Runs the program `pli-bench` with these arguments, through the function
+/// its `main` calls, and returns its exit code, what it printed and what it
+/// wrote to the error output.
+fn program(arguments: &[&str]) -> (u8, String, String) {
+    let arguments: Vec<String> = arguments.iter().map(|text| text.to_string()).collect();
+    let (mut output, mut error_output) = (Vec::new(), Vec::new());
+    let code = pli_bench::program(&arguments, &mut output, &mut error_output);
+    let text = |bytes| String::from_utf8(bytes).expect("text");
+    (code, text(output), text(error_output))
+}
+
+/// The value of the row of the table with exactly this measure, and the
+/// kind of the row.
+fn row_named(table: &str, measure: &str) -> (String, String) {
+    let found: Vec<(String, String)> = table
+        .lines()
+        .filter(|line| line.len() > 32 && line[12..32].trim_end() == measure)
+        .map(|line| {
+            let value = line.split_whitespace().last().expect("a value");
+            (line[..10].trim_end().to_string(), value.to_string())
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "the row {measure} once:\n{table}");
+    found[0].clone()
+}
+
+#[test]
+fn a_small_run_of_each_pattern_and_number_key_type_runs_the_nearest_searches() {
+    let (keys, capacity) = (KEYS.to_string(), BUCKET_CAPACITY.to_string());
+    let (lookups, scans) = (LOOKUPS.to_string(), SCANS.to_string());
+    let (width, searches, k) = (
+        SCAN_WIDTH.to_string(),
+        NEAREST.to_string(),
+        NEAREST_K.to_string(),
+    );
+    let setting = |value: u64| ("setting".to_string(), value.to_string());
+    for pattern in ["sequential", "random", "drifting"] {
+        // The table of a run with these options more, on a folder of its
+        // own, which ended with exit code 0.
+        let table_of = |more: &[&str]| {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let path = folder.path().join("store");
+            let path = path.to_str().expect("a folder name that is text");
+            let small = [
+                "--pattern",
+                pattern,
+                "--keys",
+                &keys,
+                "--seed",
+                "2026",
+                "--bucket-capacity",
+                &capacity,
+                "--lookups",
+                &lookups,
+                "--scans",
+                &scans,
+                "--scan-width",
+                &width,
+                "--folder",
+                path,
+            ];
+            let (code, table, error_output) = program(&[&small[..], more].concat());
+            assert_eq!(code, 0, "{pattern} {more:?}: {error_output}");
+            assert_eq!(error_output, "", "{pattern} {more:?}");
+            table
+        };
+
+        // The files one search reads, for each of the three key types.
+        let mut files_per_nearest = Vec::new();
+        for name in ["u64", "i64", "float"] {
+            let table = table_of(&[
+                "--key-type",
+                name,
+                "--nearest",
+                &searches,
+                "--nearest-k",
+                &k,
+            ]);
+            assert_eq!(row_named(&table, "pattern").1, pattern);
+            assert_eq!(row_named(&table, "key type").1, name, "{pattern}");
+            assert_eq!(row_named(&table, "nearest searches"), setting(NEAREST));
+            assert_eq!(row_named(&table, "nearest k"), setting(NEAREST_K));
+            // Every search finds the keys it asks for: the store holds
+            // far more of them.
+            let found = count(NEAREST * NEAREST_K);
+            assert_eq!(row_named(&table, "nearest keys found"), found, "{name}");
+            let (kind, files) = row_named(&table, "files per nearest");
+            assert_eq!(kind, "count", "{pattern} {name}");
+            // In the form of `files per scan`: three places.
+            assert_eq!(files.split('.').nth(1).map(str::len), Some(3), "{files}");
+            let read: f64 = files.parse().expect("a number");
+            let (kind, bucket_files) = row_named(&table, "bucket files");
+            assert_eq!(kind, "count", "{pattern} {name}");
+            let bucket_files: u64 = bucket_files.parse().expect("a number");
+            // A search that finds keys read at least one file: after the
+            // reopen every key is in a bucket file.
+            assert!(read >= 1.0, "{pattern} {name}: {read}");
+            assert!(read <= bucket_files as f64, "{pattern} {name}: {read}");
+            if pattern == "sequential" {
+                // The files hold keys next to each other, so the 7 nearest
+                // keys are in the file of the key, or in it and a file
+                // beside it: far below the 16 files of the store.
+                assert_eq!(bucket_files, SEQUENTIAL_BUCKET_FILES, "{name}");
+                assert!(read <= 2.0, "{name}: {read}");
+                assert!(read < bucket_files as f64, "{name}: {read}");
+            }
+            let (kind, time) = row_named(&table, "average nearest (us)");
+            assert_eq!(kind, "timing", "{pattern} {name}");
+            assert!(time.parse::<f64>().expect("a number") >= 0.0, "{time}");
+            files_per_nearest.push(files);
+
+            // Without the two options: 100 searches for 10 keys each.
+            let table = table_of(&["--key-type", name]);
+            assert_eq!(row_named(&table, "nearest searches"), setting(100));
+            assert_eq!(row_named(&table, "nearest k"), setting(10));
+            assert_eq!(row_named(&table, "nearest keys found"), count(1_000));
+        }
+        // The same files are read whatever the key type.
+        assert_eq!(files_per_nearest[1], files_per_nearest[0], "{pattern}");
+        assert_eq!(files_per_nearest[2], files_per_nearest[0], "{pattern}");
+
+        // The same options make the same searches.
+        let again = table_of(&["--nearest", &searches, "--nearest-k", &k]);
+        let files = row_named(&again, "files per nearest").1;
+        assert_eq!(files, files_per_nearest[0], "{pattern}");
+
+        // A run of text keys makes no search when --nearest is not given,
+        // and ends with exit code 0. So does a run that asks for none.
+        for more in [&["--key-type", "text"][..], &["--nearest", "0"][..]] {
+            let table = table_of(more);
+            assert_eq!(row_named(&table, "nearest searches"), setting(0));
+            assert_eq!(row_named(&table, "nearest k"), setting(10));
+            assert_eq!(row_named(&table, "nearest keys found"), count(0));
+            let none = ("count".to_string(), "0.000".to_string());
+            assert_eq!(row_named(&table, "files per nearest"), none, "{pattern}");
+            assert_eq!(row_named(&table, "keys put"), count(KEYS), "{pattern}");
+        }
+    }
+
+    // Text keys with searches asked for, and a search for no key, are
+    // refused: exit code 2, nothing printed and no folder made.
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let path = folder.path().join("store");
+    let name = path.to_str().expect("a folder name that is text");
+    for (arguments, message) in [
+        (
+            ["--key-type", "text", "--nearest", "5", "--folder", name],
+            "the nearest search needs number keys",
+        ),
+        (
+            ["--key-type", "u64", "--nearest-k", "0", "--folder", name],
+            "--nearest-k must be at least 1",
+        ),
+    ] {
+        let (code, output, error_output) = program(&arguments);
+        assert_eq!(code, 2, "{arguments:?}");
+        assert_eq!(output, "", "{arguments:?}");
+        assert!(error_output.starts_with("pli-bench: "), "{error_output}");
+        assert!(error_output.contains(message), "{error_output}");
+        assert!(!path.exists(), "{arguments:?}");
     }
 }
