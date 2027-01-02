@@ -12,7 +12,8 @@ Written 2026-12-27. Milestone 1 is built; its page is
 [`comparison-1.md`](comparison-1.md). Milestone 4 is being built; its page is
 [`milestone-4.md`](milestone-4.md), agreed by Hai on 2027-01-01, and the
 first three stages, #106 to #112, #122 to #127 and #135 to #138, are built,
-and the first six issues of the fourth, the table, are #144 to #149. Milestones 5 to 9
+and of the fourth, the table, #144 to #149 are built and #158 to #166 are
+written. Milestones 5 to 9
 are sketches: their content can still change, and each gets its own detailed
 page before its first issue is written. Their order was agreed by Hai on 2026-12-27; see
 [The order, and what changed](#the-order-and-what-changed). Between
