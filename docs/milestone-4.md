@@ -242,6 +242,45 @@ No crate gets a dependency from outside the workspace.
   order, and many on random keys, where the ranges of the files overlap.
   The tuning of milestone 6 is what narrows them.
 
+## Numbers so far
+
+### The key types, after the second stage
+
+`pli-bench --keys 200000`, once with each `--key-type`, on 2027-01-01, in
+the factory's container on a Mac, while the factory was working on the same
+machine. The counts are exact. The timings are one run each and rough; the
+run with text keys was made twice and gave the same picture.
+
+The counts are the same for all four key types: 200, 207 and 200 bucket
+files for the sequential, the random and the drifting pattern, and 1.000,
+16.023 and 1.004 files read for a lookup. The store on disk is 6.6 MB with
+keys of 8 bytes and 9.8 MB with the text keys of the program, which are 20
+bytes and a length.
+
+| Key type | Lookups a second, sequential | Random | Drifting | A scan of 100 keys, sequential |
+| -------- | ---------------------------- | ------ | -------- | ------------------------------ |
+| `u64` | 17,128 | 1,041 | 17,093 | 71 µs |
+| `i64` | 17,356 | 1,081 | 15,573 | 72 µs |
+| `float` | 16,006 | 1,004 | 14,453 | 78 µs |
+| `text` | 4,940 | 306 | 4,524 | 254 µs |
+
+- **The three number key types cost the same.** The engine written once for
+  any key type is as fast for `u64` as the engine written for `u64` was:
+  about 18,000 lookups a second before the first stage, on the sequential
+  pattern.
+- **Text keys are about 3.5 times slower to read**, in lookups and in scans,
+  though the files are only 1.5 times larger. A lookup reads one whole
+  bucket file of 1,000 entries, and each text key of it becomes a `String`
+  of its own: memory is taken for it and its bytes are checked to be UTF-8.
+  That is the likely cause; it is read from the code and not yet measured.
+  Loading is less touched: 500,000 to 600,000 puts a second against 650,000
+  to 700,000.
+- **What follows from it.** For the key-value store this goes on the list of
+  the tuning milestone: find a key in a bucket file without building every
+  key of the file. For the table, the column file of this milestone is
+  written so that a query compares the bytes of a text key in place and
+  builds a `String` only for the rows of its answer.
+
 ## Left for later
 
 - **Queries over several columns with an index**: a range on several
