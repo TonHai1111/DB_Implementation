@@ -27,6 +27,12 @@ Commands:
   delete <folder> <key>        delete the key
   scan <folder> <low> <high>   print one line for each key from <low> to
                                <high>, ascending: the key, a tab, the value
+  nearest <folder> <key> <count>
+                               print one line for each of the <count> keys
+                               nearest to <key>, as scan prints a line:
+                               nearest first, and of two keys at the same
+                               distance the lower one first; only
+                               for stores of the key types u64, i64 and float
   stats <folder>               print what the store holds, and its key type
   check <folder>               read every file of the store and print every
                                problem found, one per line, and a last line
@@ -48,11 +54,11 @@ and how a key of each is written:
            \"not a number\" is no key, and -0 is the key 0
   text     any text, such as alice; the order of text keys is the order of
            their bytes in UTF-8
-A key that starts with one - is a key, not an option. scan prints a key as
-it is written here. In a text key it prints a tab as \\t, a line feed as
-\\n, a carriage return as \\r and a backslash as \\\\, so a line is always
-one key, a tab and the value. A key on the command line is taken as it is
-typed.
+A key that starts with one - is a key, not an option. scan and nearest print
+a key as it is written here. In a text key scan prints a tab as \\t, a line
+feed as \\n, a carriage return as \\r and a backslash as \\\\, so a line is
+always one key, a tab and the value. A key on the command line is taken as
+it is typed.
 
 Options:
   --key-type <type>
@@ -62,8 +68,8 @@ Options:
                another key type than the store has fails and changes
                nothing.
   --hex        put takes the value as hexadecimal digits, two for a byte;
-               get and scan print values that way. Without it, get and
-               scan refuse a value that is not valid UTF-8 text.
+               get, scan and nearest print values that way. Without it,
+               they refuse a value that is not valid UTF-8 text.
   --           what follows is no option, so a value or a key can start
                with --
   --help       print this text
@@ -83,11 +89,12 @@ Exit codes: 0 done; 1 the key is not there (get), or the store is damaged
 /// The exit code is 0 when the command did its work. It is 1 when `get`
 /// found no value for the key, and when `check` found the store damaged.
 /// It is 2 for an error: a wrong command, a missing or extra argument, a
-/// key that is not a key of the key type of the store, a `--key-type` that
-/// names no key type or another one than the store has, a store that is in
-/// use, a store that cannot be opened, an argument that is not valid UTF-8
-/// text, and anything else that kept the command from its work. Then
-/// nothing was written to `output`.
+/// key that is not a key of the key type of the store, a count of `nearest`
+/// that is not a whole number from 0 up, `nearest` on a store of text keys,
+/// a `--key-type` that names no key type or another one than the store has,
+/// a store that is in use, a store that cannot be opened, an argument that
+/// is not valid UTF-8 text, and anything else that kept the command from
+/// its work. Then nothing was written to `output`.
 pub fn run<A: AsRef<OsStr>>(
     arguments: &[A],
     output: &mut dyn Write,
@@ -162,6 +169,9 @@ mod tests {
             "get <folder> <key>",
             "delete <folder> <key>",
             "scan <folder> <low> <high>",
+            "nearest <folder> <key> <count>",
+            "nearest first",
+            "for stores of the key types u64, i64 and float",
             "stats <folder>",
             "check <folder>",
             "--hex",

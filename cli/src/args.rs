@@ -39,6 +39,13 @@ pub(crate) enum Work {
         high: String,
         hex: bool,
     },
+    /// Print the `count` keys nearest to the key with their values, the
+    /// values as hexadecimal digits with `hex`.
+    Nearest {
+        key: String,
+        count: usize,
+        hex: bool,
+    },
     /// Print what the store holds.
     Stats,
     /// Check the store for damage.
@@ -97,6 +104,7 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
         "get" => (&["<folder>", "<key>"], true),
         "delete" => (&["<folder>", "<key>"], false),
         "scan" => (&["<folder>", "<low>", "<high>"], true),
+        "nearest" => (&["<folder>", "<key>", "<count>"], true),
         "stats" | "check" => (&["<folder>"], false),
         _ => return Err(format!("unknown command {name:?}: see pli --help")),
     };
@@ -136,6 +144,16 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
             high: given[2].to_string(),
             hex,
         },
+        "nearest" => Work::Nearest {
+            key: given[1].to_string(),
+            count: read_count(given[2]).ok_or_else(|| {
+                format!(
+                    "the count {:?} is not a whole number from 0 up: {usage}",
+                    given[2]
+                )
+            })?,
+            hex,
+        },
         "stats" => Work::Stats,
         _ => Work::Check,
     };
@@ -144,6 +162,15 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Command, String> {
         key_type,
         work,
     })
+}
+
+/// The count in `text`: decimal digits and nothing else. A count above
+/// the highest `usize` is read as that, since no store holds more keys.
+fn read_count(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(text.parse().unwrap_or(usize::MAX))
 }
 
 #[cfg(test)]
@@ -189,6 +216,14 @@ mod tests {
         Work::Scan {
             low: low.to_string(),
             high: high.to_string(),
+            hex,
+        }
+    }
+
+    fn nearest(key: &str, count: usize, hex: bool) -> Work {
+        Work::Nearest {
+            key: key.to_string(),
+            count,
             hex,
         }
     }
@@ -253,6 +288,46 @@ mod tests {
             parse_line("scan --hex some/folder 3 9"),
             on_store(scan("3", "9", true))
         );
+    }
+
+    #[test]
+    fn nearest_is_read_with_its_folder_key_and_count() {
+        assert_eq!(
+            parse_line("nearest some/folder 40 3"),
+            on_store(nearest("40", 3, false))
+        );
+        assert_eq!(
+            parse_line("nearest some/folder -1.5 0"),
+            on_store(nearest("-1.5", 0, false))
+        );
+        for line in [
+            "nearest --hex some/folder 40 3",
+            "nearest some/folder 40 3 --hex",
+        ] {
+            assert_eq!(parse_line(line), on_store(nearest("40", 3, true)), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_count_above_what_a_store_can_hold_is_read_as_the_highest_count() {
+        assert_eq!(
+            parse_line("nearest some/folder 40 99999999999999999999999999"),
+            on_store(nearest("40", usize::MAX, false))
+        );
+    }
+
+    #[test]
+    fn a_count_that_is_not_a_whole_number_from_0_up_is_refused_and_named() {
+        for count in ["three", "-1", "1.5", "+3", "3x", "0x10"] {
+            let error = error_of(&format!("nearest f 40 {count}"));
+            assert!(
+                error.contains(&format!("the count {count:?} is not a whole number")),
+                "{error}"
+            );
+        }
+        let arguments = ["nearest", "f", "40", ""].map(String::from);
+        let error = parse(&arguments).expect_err("an error");
+        assert!(error.contains("the count \"\" is not"), "{error}");
     }
 
     #[test]
@@ -321,6 +396,7 @@ mod tests {
             "get f k",
             "delete f k",
             "scan f a b",
+            "nearest f a 3",
             "stats f",
             "check f",
         ] {
@@ -390,6 +466,9 @@ mod tests {
             ("get f", "<key>"),
             ("delete f", "<key>"),
             ("scan f 1", "<high>"),
+            ("nearest", "<folder>"),
+            ("nearest f", "<key>"),
+            ("nearest f 40", "<count>"),
             ("stats", "<folder>"),
             ("check", "<folder>"),
         ] {
@@ -408,6 +487,7 @@ mod tests {
             "get f 1 more",
             "delete f 1 more",
             "scan f 1 2 more",
+            "nearest f 40 3 more",
             "stats f more",
             "check f more",
         ] {

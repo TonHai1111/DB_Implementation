@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use pli_local::{check, key_type, Error, FloatKey, Interval, Key, KeyType, Store};
+use pli_local::{check, key_type, Error, FloatKey, Interval, Key, KeyType, NumberKey, Store};
 
 use crate::args::{Command, Work};
 use crate::hex;
@@ -22,6 +22,9 @@ pub(crate) type Outcome = (String, u8);
 /// `put` and `delete` make a new store in an empty or missing folder, of
 /// the key type `--key-type` names, and of `u64` keys without the option.
 /// The other commands never make one: on a folder with no store they fail.
+///
+/// `nearest` works on a store of number keys only. On a store of text keys
+/// it is an error, and the store is not opened.
 pub(crate) fn execute(command: &Command) -> Result<Outcome, String> {
     let Command::OnStore {
         folder,
@@ -55,6 +58,16 @@ pub(crate) fn execute(command: &Command) -> Result<Outcome, String> {
         }
         Err(error) => return Err(failed(folder, error)),
     };
+    if let Work::Nearest { key, count, hex } = work {
+        // Only a number key has a distance, so this is not work for a
+        // store of any key type, as the work of `work_on` is.
+        return match key_type {
+            KeyType::U64 => nearest_of::<u64>(folder, key, *count, *hex),
+            KeyType::I64 => nearest_of::<i64>(folder, key, *count, *hex),
+            KeyType::Float => nearest_of::<FloatKey>(folder, key, *count, *hex),
+            KeyType::Text => Err(no_nearest(folder, key_type)),
+        };
+    }
     match key_type {
         KeyType::U64 => work_on::<u64>(folder, work),
         KeyType::I64 => work_on::<i64>(folder, work),
@@ -130,10 +143,42 @@ fn work_on<K: Key>(folder: &Path, work: &Work) -> Result<Outcome, String> {
             );
             Ok((lines, 0))
         }
+        // The nearest search is not for every key type: `execute` hands
+        // it to `nearest_of` for a store of number keys.
+        Work::Nearest { .. } => Err(no_nearest(folder, K::TYPE)),
         // The check is not the work of a store that is open: `execute`
         // hands it to `check_store`.
         Work::Check => check_store(folder),
     }
+}
+
+/// Prints the `count` keys nearest to the key in `key` of the store of
+/// number keys of the type `K` in `folder`, in the order `Store::nearest`
+/// gives them, each on a line as `scan` prints it.
+fn nearest_of<K: NumberKey>(
+    folder: &Path,
+    key: &str,
+    count: usize,
+    hex: bool,
+) -> Result<Outcome, String> {
+    let key = read_key::<K>(key)?;
+    let store = Store::<K>::open_existing(folder).map_err(|error| failed(folder, error))?;
+    let entries = store.nearest(&key, count);
+    let mut lines = String::new();
+    for (key, value) in finish(folder, store, entries)? {
+        let _ = writeln!(lines, "{}\t{}", printed(&key), text(&key, &value, hex)?);
+    }
+    Ok((lines, 0))
+}
+
+/// The message of `nearest` on a store whose keys are no numbers.
+fn no_nearest(folder: &Path, key_type: KeyType) -> String {
+    format!(
+        "{}: the nearest search needs a store of number keys, of the type u64, i64 or float: \
+         the store has keys of the type {}",
+        folder.display(),
+        key_type.name()
+    )
 }
 
 /// Checks the store in `folder` for damage and prints every problem.
@@ -499,6 +544,7 @@ mod tests {
             for arguments in [
                 vec!["get", store, "1"],
                 vec!["scan", store, "0", "9"],
+                vec!["nearest", store, "0", "9"],
                 vec!["stats", store],
                 vec!["check", store],
             ] {
@@ -521,6 +567,7 @@ mod tests {
             vec!["get", store, "1"],
             vec!["delete", store, "1"],
             vec!["scan", store, "0", "9"],
+            vec!["nearest", store, "0", "9"],
             vec!["stats", store],
             vec!["check", store],
         ] {
@@ -542,6 +589,7 @@ mod tests {
             vec!["get", store, "1"],
             vec!["delete", store, "1"],
             vec!["scan", store, "0", "9"],
+            vec!["nearest", store, "0", "9"],
             vec!["stats", store],
         ] {
             let message = error(&arguments);
@@ -676,6 +724,7 @@ mod tests {
             for arguments in [
                 vec!["get", store, "1"],
                 vec!["scan", store, "0", "9"],
+                vec!["nearest", store, "0", "9"],
                 vec!["stats", store],
                 vec!["check", store],
             ] {
@@ -886,6 +935,7 @@ mod tests {
                     vec!["get", store, "1"],
                     vec!["delete", store, "1"],
                     vec!["scan", store, "0", "9"],
+                    vec!["nearest", store, "0", "9"],
                     vec!["stats", store],
                     vec!["check", store],
                 ] {
@@ -906,6 +956,163 @@ mod tests {
             assert_eq!(contents(folder.path()), before);
             assert_eq!(done(&["get", store, key]), "value\n");
         }
+    }
+
+    /// A store of the key type `name` in a new folder under `folder`, with
+    /// these keys, each with the value `v` and the key as it was written.
+    fn store_of(folder: &Path, name: &str, keys: &[&str]) -> std::path::PathBuf {
+        let new = folder.join(name);
+        for key in keys {
+            let value = format!("v{key}");
+            done(&["put", "--key-type", name, path(&new), "--", key, &value]);
+        }
+        new
+    }
+
+    #[test]
+    fn nearest_prints_the_nearest_keys_first_each_with_a_tab_and_the_value() {
+        let folder = folder();
+        let new = store_of(folder.path(), "u64", &["10", "20", "30", "40", "50"]);
+        let store = path(&new);
+        // A key that is in the store is the nearest to itself.
+        assert_eq!(
+            done(&["nearest", store, "30", "3"]),
+            "30\tv30\n20\tv20\n40\tv40\n"
+        );
+        // A key that is not: 20 is nearer to 24 than 30 is.
+        assert_eq!(done(&["nearest", store, "24", "2"]), "20\tv20\n30\tv30\n");
+        // Of two keys at the same distance, the lower one is first.
+        assert_eq!(done(&["nearest", store, "25", "1"]), "20\tv20\n");
+        assert_eq!(done(&["nearest", store, "0", "1"]), "10\tv10\n");
+        // A deleted key is not among them.
+        done(&["delete", store, "30"]);
+        assert_eq!(done(&["nearest", store, "30", "2"]), "20\tv20\n40\tv40\n");
+    }
+
+    #[test]
+    fn nearest_works_on_a_store_of_each_of_the_three_number_key_types() {
+        let folder = folder();
+        let highest = "18446744073709551615";
+        let new = store_of(folder.path(), "u64", &["0", "7", highest]);
+        assert_eq!(
+            done(&["nearest", path(&new), highest, "2"]),
+            format!("{highest}\tv{highest}\n7\tv7\n")
+        );
+        let new = store_of(folder.path(), "i64", &["-10", "-3", "4", "9"]);
+        assert_eq!(
+            done(&["nearest", path(&new), "-1", "3"]),
+            "-3\tv-3\n4\tv4\n-10\tv-10\n"
+        );
+        assert_eq!(done(&["nearest", path(&new), "+0", "1"]), "-3\tv-3\n");
+        let new = store_of(folder.path(), "float", &["-2.5", "0.25", "1.5", "1e3"]);
+        assert_eq!(
+            done(&["nearest", path(&new), "1", "3"]),
+            "1.5\tv1.5\n0.25\tv0.25\n-2.5\tv-2.5\n"
+        );
+        assert_eq!(done(&["nearest", path(&new), "9e2", "1"]), "1000\tv1e3\n");
+    }
+
+    #[test]
+    fn nearest_on_a_store_of_text_keys_is_an_error_that_names_the_key_type() {
+        let folder = folder();
+        let new = store_of(folder.path(), "text", &["alice", "bob"]);
+        let before = contents(&new);
+        for arguments in [
+            vec!["nearest", path(&new), "alice", "1"],
+            vec!["nearest", "--hex", path(&new), "7", "0"],
+            vec!["nearest", "--key-type", "text", path(&new), "bob", "2"],
+        ] {
+            let message = error(&arguments);
+            assert!(
+                message.contains("the nearest search needs a store of number keys"),
+                "{message}"
+            );
+            assert!(message.contains("keys of the type text"), "{message}");
+            assert!(message.contains(path(&new)), "{message}");
+        }
+        assert_eq!(contents(&new), before);
+    }
+
+    #[test]
+    fn nearest_reads_its_key_as_a_key_of_the_key_type_of_the_store() {
+        for (name, key, _, not_a_key) in KEYS {
+            let Some(not_a_key) = not_a_key else { continue };
+            let folder = folder();
+            let new = store_of(folder.path(), name, &[key]);
+            let before = contents(&new);
+            let message = error(&["nearest", path(&new), "--", not_a_key, "1"]);
+            assert!(message.contains(&format!("{not_a_key:?}")), "{message}");
+            assert!(
+                message.contains(&format!("not a key of the type {name}")),
+                "{message}"
+            );
+            assert_eq!(contents(&new), before);
+        }
+    }
+
+    #[test]
+    fn nearest_with_a_count_that_is_not_a_number_is_an_error_that_names_it() {
+        let folder = folder();
+        let new = store_of(folder.path(), "u64", &["1"]);
+        let before = contents(&new);
+        for count in ["three", "-1", "1.5"] {
+            let message = error(&["nearest", path(&new), "1", count]);
+            assert!(
+                message.contains(&format!("the count {count:?} is not a whole number")),
+                "{message}"
+            );
+        }
+        assert_eq!(contents(&new), before);
+    }
+
+    #[test]
+    fn nearest_with_hex_prints_values_as_hexadecimal_digits_and_refuses_bytes_without() {
+        let folder = folder();
+        let new = store_of(folder.path(), "i64", &["-1"]);
+        let store = path(&new);
+        done(&["put", "--hex", store, "2", "ff00"]);
+        assert_eq!(
+            done(&["nearest", "--hex", store, "0", "2"]),
+            "-1\t762d31\n2\tff00\n"
+        );
+        // Without it no line is printed, not even the one of the key before.
+        let message = error(&["nearest", store, "0", "2"]);
+        assert!(message.contains("--hex"), "{message}");
+        assert!(message.contains("the key 2"), "{message}");
+        assert_eq!(done(&["nearest", store, "0", "1"]), "-1\tv-1\n");
+    }
+
+    #[test]
+    fn nearest_with_a_count_above_the_keys_prints_all_and_a_count_of_0_nothing() {
+        let folder = folder();
+        let new = store_of(folder.path(), "u64", &["10", "20", "30"]);
+        let store = path(&new);
+        assert_eq!(
+            done(&["nearest", store, "21", "4"]),
+            "20\tv20\n30\tv30\n10\tv10\n"
+        );
+        assert_eq!(
+            done(&["nearest", store, "21", "99999999999999999999999999"]),
+            "20\tv20\n30\tv30\n10\tv10\n"
+        );
+        assert_eq!(done(&["nearest", store, "21", "0"]), "");
+        // A store with no key at all.
+        for key in ["10", "20", "30"] {
+            done(&["delete", store, key]);
+        }
+        assert_eq!(done(&["nearest", store, "21", "4"]), "");
+    }
+
+    #[test]
+    fn nearest_with_an_argument_missing_or_one_too_many_is_an_error() {
+        let folder = folder();
+        let new = store_of(folder.path(), "u64", &["1"]);
+        let store = path(&new);
+        let message = error(&["nearest", store, "1"]);
+        assert!(message.contains("<count> is missing"), "{message}");
+        let message = error(&["nearest", store, "1", "1", "more"]);
+        assert!(message.contains("\"more\" is one too many"), "{message}");
+        assert_eq!(done(&["nearest", store, "1", "1"]), "1\tv1\n");
     }
 
     #[test]

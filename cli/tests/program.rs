@@ -78,7 +78,9 @@ fn help_prints_the_usage_text_and_version_the_version() {
     assert_eq!(help.status.code(), Some(0));
     let usage = text(&help.stdout);
     assert!(usage.starts_with("Usage: pli "), "{usage}");
-    for command in ["put", "get", "delete", "scan", "stats", "check", "--hex"] {
+    for command in [
+        "put", "get", "delete", "scan", "nearest", "stats", "check", "--hex",
+    ] {
         assert!(usage.contains(command), "{command}");
     }
     assert_eq!(text(&help.stderr), "");
