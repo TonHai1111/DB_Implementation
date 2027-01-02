@@ -50,7 +50,13 @@ for pattern in $patterns; do
 done
 '
 
-{ "$run" sh -c "$script" sh "$patterns" "$@"; echo $? > "$kept/code"; } | tee "$kept/output"
+# "|| status=$?" keeps "set -e" from ending this group before the code of a
+# failed run is written down.
+{
+  status=0
+  "$run" sh -c "$script" sh "$patterns" "$@" || status=$?
+  echo "$status" > "$kept/code"
+} | tee "$kept/output"
 code=$(cat "$kept/code")
 if [ "$code" != 0 ]; then
   echo "bench.sh: FAILED with exit code $code" >&2
@@ -60,10 +66,14 @@ fi
 echo "=== summary: exact counts first, then timings of this one run"
 awk '
 function show() {
-  if (seen) printf "%-10s  files %s  per lookup %s  per scan %s  |  puts/s %s  lookups/s %s  scan %s us\n",
-    pattern, files, lookup, scan, puts, lookups, average
+  if (!seen) return
+  printf "%-10s  files %s  per lookup %s  per scan %s", pattern, files, lookup, scan
+  if (searches > 0) printf "  per nearest %s", nearest
+  printf "  |  puts/s %s  lookups/s %s  scan %s us", puts, lookups, average
+  if (searches > 0) printf "  nearest %s us", nearest_average
+  printf "\n"
 }
-/^===/ { show(); seen = 0 }
+/^===/ { show(); seen = 0; searches = 0 }
 $1 == "setting" && $2 == "pattern" { pattern = $NF; seen = 1 }
 /bucket files/ { files = $NF }
 /files per lookup/ { lookup = $NF }
@@ -71,5 +81,8 @@ $1 == "setting" && $2 == "pattern" { pattern = $NF; seen = 1 }
 /puts per second/ { puts = $NF }
 /lookups per second/ { lookups = $NF }
 /average scan/ { average = $NF }
+/nearest searches/ { searches = $NF }
+/files per nearest/ { nearest = $NF }
+/average nearest/ { nearest_average = $NF }
 END { show() }
 ' "$kept/output"
