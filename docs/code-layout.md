@@ -53,7 +53,7 @@ floating-point keys,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
-`--sync-writes`, `--deletes`, `--writers` and `--readers`, and the `cli` crate with the command-line program `pli`,
+`--sync-writes`, `--deletes`, `--writers`, `--readers` and `--key-type`, and the `cli` crate with the command-line program `pli`,
 and the `compare` crate with the comparison program `pli-compare`, which
 runs one workload against this project's store, a plain map in memory and
 redb, the first store from outside, and against RocksDB when it is built
@@ -557,16 +557,29 @@ bench/
     lib.rs         declares the modules and the public API
     main.rs        the program pli-bench: reads the configuration from the
                    command line, the options --sync-writes, --deletes,
-                   --writers and --readers too, refuses a wrong value,
-                   calls run and prints the report
+                   --writers, --readers and --key-type too, refuses a
+                   wrong value, a missing or unknown key type with a line
+                   that lists the four names, calls run and prints the
+                   report
     config.rs      Config, the configuration of one run, with check, which
-                   refuses more deletes than keys, no writer thread and
-                   more than MAX_THREADS threads, and Pattern, the three
-                   load patterns: sequential, random, drifting
+                   refuses more deletes than keys, no writer thread,
+                   more than MAX_THREADS threads, and the key type float
+                   when the run can make a key of 2^53 or more, and
+                   Pattern, the three load patterns: sequential, random,
+                   drifting
     keys.rs        keys, public: the keys of each pattern for a seed, each
-                   key once; pli-compare loads the same keys with it
+                   key once, as u64 numbers; pli-compare loads the same
+                   keys with it; and the highest key a pattern can give
+                   for a number of keys
+    key_type.rs    the one place where a key is made of a number of a
+                   pattern: a rule for each of the four key types, u64,
+                   i64, float and text, each with a comment that says
+                   why it keeps the order of the numbers, and the limit
+                   of the float rule, 2^53
     rng.rs         the generator of the random numbers (SplitMix64)
-    workload.rs    run: open a store on a folder, put the keys, from one
+    workload.rs    run: open a store of the key type of the Config on a
+                   folder, every number of the pattern turned into a key
+                   by the rule of the type, put the keys, from one
                    thread or from several, delete the keys chosen from
                    the seed, close, reopen, run the lookups, from several
                    threads beside one thread that puts new keys above
@@ -580,8 +593,9 @@ bench/
                    log before the last close and the entries the reopen
                    recovered
     report.rs      Report: the exact counts and the timings of a run, and
-                   the table it is printed as, where a count that depends
-                   on timing with several writers has the kind "by timing"
+                   the table it is printed as, with the key type among
+                   the settings, where a count that depends on timing
+                   with several writers has the kind "by timing"
     error.rs       Error, the error type of run: a wrong configuration,
                    a folder that is not empty, the folder, the store
   tests/
@@ -903,7 +917,14 @@ e2e/
                        the test; a run with four --writers; a run with
                        four --readers, with the model closing the store
                        between the two lists of keys; a run with
-                       writers, deletes and --sync-writes together; no
+                       writers, deletes and --sync-writes together; a run
+                       for each of the four key types in each pattern,
+                       without and with readers, where every count row
+                       but the bytes on disk and the log bytes at close
+                       equals the row of the u64 run, those two rows are
+                       equal for i64 and float and, the log bytes with
+                       readers, larger for text,
+                       and the table has the row of the key type; no
                        timing is checked
     store_routing.rs   the portable store with several open buckets:
                        100,000 evenly spread random keys, scans of a
