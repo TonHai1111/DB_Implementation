@@ -9,8 +9,13 @@
 //! and the table's list, and opening reads the list. Every row is added
 //! to the log of the table before its insert is confirmed, so a table
 //! that is dropped without a close, or whose program crashed, opens with
-//! every confirmed row, each in every projection.
+//! every confirmed row, each in every projection. Rows are deleted by
+//! their row numbers or by a [`Query`]: a delete puts the row number onto
+//! the table's list of deleted rows, which every query skips, and changes
+//! no column file. A delete is in the log before it is confirmed too, and
+//! a save point writes the list as the file `deleted-rows`.
 
+mod deleted_rows;
 mod description;
 mod description_file;
 mod error;
@@ -22,6 +27,7 @@ mod table;
 mod table_list;
 mod value;
 
+pub use deleted_rows::DeletedRowsError;
 pub use description::{Description, DescriptionError, Projection, TableColumn, MAX_NAME_LEN};
 pub use description_file::DescriptionFileError;
 pub use error::{Error, QueryError, RangeEnd, RowError};

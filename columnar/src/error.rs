@@ -5,7 +5,7 @@ use std::io;
 
 use pli_engine::{ColumnFileError, ColumnType, LogError};
 
-use crate::{DescriptionFileError, LogRecordError, TableListError};
+use crate::{DeletedRowsError, DescriptionFileError, LogRecordError, TableListError};
 
 /// The error of every `Table` function.
 #[derive(Debug)]
@@ -35,6 +35,11 @@ pub enum Error {
     /// [`Table::open`](crate::Table::open) returns this. Nothing in the
     /// folder was changed.
     TableList(TableListError),
+    /// The file of the deleted rows of the table, the file
+    /// `deleted-rows`, cannot be used. Only
+    /// [`Table::open`](crate::Table::open) returns this. Nothing in the
+    /// folder was changed.
+    DeletedRows(DeletedRowsError),
     /// The table's list names the column file with this name, and the
     /// folder has no such file. Only [`Table::open`](crate::Table::open)
     /// returns this. Nothing in the folder was changed.
@@ -54,7 +59,7 @@ pub enum Error {
     /// [`Table::open`](crate::Table::open) returns this. Nothing in the
     /// folder was changed.
     Log(LogError),
-    /// A record of the table's log is not a row of the table's
+    /// A put record of the table's log is not a row of the table's
     /// description. Only [`Table::open`](crate::Table::open) returns
     /// this. Nothing in the folder was changed.
     LogRecord {
@@ -63,11 +68,11 @@ pub enum Error {
         /// Why the record is not a row of the table.
         error: LogRecordError,
     },
-    /// An earlier insert could not force the log to disk, with
+    /// An earlier insert or delete could not force the log to disk, with
     /// [`Options::sync_writes`](crate::Options::sync_writes), so the log
-    /// on disk may have a hole and the table takes no more rows. Nothing
-    /// was written and the table is unchanged. Open the table again to
-    /// insert again.
+    /// on disk may have a hole and the table takes no more rows and no
+    /// more deletes. Nothing was written and the table is unchanged. Open
+    /// the table again to insert or delete again.
     LogNotForced,
     /// The row given to [`Table::insert`](crate::Table::insert) is
     /// refused. The table is unchanged.
@@ -85,8 +90,9 @@ pub enum Error {
     UnknownProjection(String),
     /// A column file of the table cannot be read.
     ColumnFile(ColumnFileError),
-    /// The query given to [`Table::select`](crate::Table::select) is
-    /// refused. No file was read.
+    /// The query given to [`Table::select`](crate::Table::select) or to
+    /// [`Table::delete`](crate::Table::delete) is refused. No file was
+    /// read, and no row was deleted.
     Query(QueryError),
 }
 
@@ -288,6 +294,9 @@ impl fmt::Display for Error {
                 write!(f, "the description file of the table: {error}")
             }
             Error::TableList(error) => write!(f, "the table's list: {error}"),
+            Error::DeletedRows(error) => {
+                write!(f, "the file of the deleted rows: {error}")
+            }
             Error::MissingColumnFile(name) => write!(
                 f,
                 "the table's list names the column file {name}, which is not in the folder"
@@ -309,8 +318,8 @@ impl fmt::Display for Error {
             ),
             Error::LogNotForced => write!(
                 f,
-                "an earlier insert could not force the log to disk: \
-                 open the table again before the next insert"
+                "an earlier insert or delete could not force the log to disk: \
+                 open the table again before the next insert or delete"
             ),
             Error::Row(error) => write!(f, "the row is refused: {error}"),
             Error::RowOfList { row, error } => {
@@ -331,6 +340,7 @@ impl std::error::Error for Error {
             Error::Io(error) => Some(error),
             Error::DescriptionFile(error) => Some(error),
             Error::TableList(error) => Some(error),
+            Error::DeletedRows(error) => Some(error),
             Error::Log(error) => Some(error),
             Error::LogRecord { error, .. } => Some(error),
             Error::Row(error) | Error::RowOfList { error, .. } => Some(error),
@@ -356,6 +366,12 @@ impl From<DescriptionFileError> for Error {
 impl From<TableListError> for Error {
     fn from(error: TableListError) -> Error {
         Error::TableList(error)
+    }
+}
+
+impl From<DeletedRowsError> for Error {
+    fn from(error: DeletedRowsError) -> Error {
+        Error::DeletedRows(error)
     }
 }
 
@@ -415,6 +431,11 @@ mod tests {
             Error::TableList(TableListError::StartsNotAscending {
                 projection: "by_id".to_string(),
             }),
+            Error::DeletedRows(DeletedRowsError::BadMarker),
+            Error::DeletedRows(DeletedRowsError::UnknownVersion(7)),
+            Error::DeletedRows(DeletedRowsError::ChecksumMismatch),
+            Error::DeletedRows(DeletedRowsError::Truncated),
+            Error::DeletedRows(DeletedRowsError::NotAscending { row: 4 }),
             Error::MissingColumnFile("columns-000003".to_string()),
             Error::ZeroBucketRows,
             Error::ZeroMaxOpenBuckets,
@@ -561,8 +582,13 @@ mod tests {
         );
         assert_eq!(
             Error::LogNotForced.to_string(),
-            "an earlier insert could not force the log to disk: \
-             open the table again before the next insert"
+            "an earlier insert or delete could not force the log to disk: \
+             open the table again before the next insert or delete"
+        );
+        assert_eq!(
+            Error::DeletedRows(DeletedRowsError::NotAscending { row: 4 }).to_string(),
+            "the file of the deleted rows: the row numbers of the file are not in \
+             ascending order: 4 is not above the number before it"
         );
     }
 

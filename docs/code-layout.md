@@ -45,7 +45,11 @@ missing, and has a log, the file `log`, the log of the engine, to which
 every row is added whole before its insert is confirmed, so that a table
 that was dropped without a close gets its rows back when it is opened,
 makes save points, at a close and when the log has grown large, and, with
-an option, forces the log to disk before an insert returns, and
+an option, forces the log to disk before an insert returns, and deletes
+rows, by their row numbers or by a `Query`: a delete puts the row number
+onto a list of deleted rows, which every query skips, changes no column
+file, is added to the log before it is confirmed, and is written into the
+folder as the file `deleted-rows` at a save point, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
 a test of the store writing full buckets to disk, a test of keys that are
@@ -81,6 +85,7 @@ and a test of rows inserted into a table,
 and a test of range queries on a table,
 and a test of a table closed and opened again,
 and a test of a table dropped without a close and opened again,
+and a test of rows deleted from a table,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -149,7 +154,9 @@ columnar/      crate pli-columnar: the portable columnar database, so
                list and has the table as it was closed; every row
                goes into the log of the table first, and a table
                whose program crashed is opened again with every row
-               it had confirmed
+               it had confirmed; rows are deleted, by their row
+               numbers or by a query, onto a list of deleted rows
+               that every query skips, and no column file changes
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
@@ -703,8 +710,8 @@ columnar/
                    of a projection, 16 by default, max_log_bytes, the
                    size of the log past which the table makes a save
                    point by itself, 64 MiB by default, and sync_writes,
-                   whether an insert forces the log to disk before it
-                   returns, off by default
+                   whether an insert or a delete forces the log to
+                   disk before it returns, off by default
     row_bytes.rs   a row as bytes, the value of a record of the table's
                    log, used inside the crate only: the values of all
                    columns of the table in their order, each one byte,
@@ -716,11 +723,28 @@ columnar/
                    bytes with the description; row_record, the record
                    of a row, a put with the row number as its key and
                    the sequence number 0, row_number_of and
-                   row_of_record; LogRecordError, public, why a record
-                   is not a row of the table: Delete, Truncated,
+                   row_of_record, which gives no row for a delete;
+                   delete_record, the record of the delete of a row,
+                   a delete with the row number as its key and the
+                   sequence number 0; LogRecordError, public, why a
+                   put record is not a row of the table: Truncated,
                    TooLong, WrongType and NotUtf8 with the name of the
                    column, and Row with a RowError for a row the table
                    does not take
+    deleted_rows.rs  the file deleted-rows, the row numbers of the
+                   deleted rows of a table, used inside the crate
+                   only: the marker PLIDELET, the format version 1,
+                   the number of rows, the row numbers in ascending
+                   order, and a CRC-32 of every byte before it, with
+                   every number little-endian; the format is described
+                   at the top of the file; write_deleted_rows writes
+                   it under the temporary name deleted-rows.tmp,
+                   forces it to disk and renames it, and
+                   read_deleted_rows reads it, with no rows for a
+                   folder without the file; DeletedRowsError, public,
+                   with BadMarker, UnknownVersion, ChecksumMismatch,
+                   Truncated, and NotAscending for row numbers that
+                   are not in ascending order
     projection_rows.rs  ProjectionRows, the rows of one projection, used
                    inside the crate only: an OpenBuckets and an
                    IntervalIndex of the engine, of the key type of the
@@ -763,7 +787,12 @@ columnar/
                    first, and the row numbers and the wanted columns
                    only when a row of the file is in the range; the
                    rows of the open buckets in the range are added,
-                   and all are sorted the same way; SelectCounts, the
+                   and all are sorted the same way; rows and select
+                   take the row numbers of the deleted rows of the
+                   table and leave a row with such a number out, from
+                   a column file and from an open bucket, and of a
+                   file whose rows in the range are all deleted no
+                   wanted column is read; SelectCounts, the
                    files select opened and the bytes it read
     query.rs       Query, a query on one projection: new takes the name
                    of the indexed column and asks for every row with
@@ -820,18 +849,21 @@ columnar/
                    with a message of one line for each kind: Io, InUse,
                    NoTable, TableExists, FolderNotEmpty,
                    DescriptionFile, TableList for a list that cannot
-                   be used, MissingColumnFile with the name of a
+                   be used, DeletedRows with a DeletedRowsError for a
+                   file of deleted rows that cannot be used,
+                   MissingColumnFile with the name of a
                    column file the list names and the folder does not
                    have, ZeroBucketRows, ZeroMaxOpenBuckets,
                    ZeroMaxLogBytes, Log with the LogError of the engine
-                   for a log that cannot be used, LogRecord for a
+                   for a log that cannot be used, LogRecord for a put
                    record of the log that is not a row, with its row
                    number and a LogRecordError, LogNotForced for an
-                   insert after a forcing of the log that failed,
+                   insert or a delete after a forcing of the log that
+                   failed,
                    Row for a refused row, RowOfList for a refused row
                    of a list, with its place in the list, 1 for the
                    first, UnknownProjection, ColumnFile and Query for
-                   a refused query; RowError,
+                   a query that select or delete refuses; RowError,
                    what is wrong with a refused row: WrongCount,
                    WrongType, MissingIndexed and NotANumber, the last
                    three with the name of the column; QueryError, what
@@ -866,12 +898,30 @@ columnar/
                    on disk, files_read_by_select, the column files
                    select opened since the table was opened, and
                    column_bytes_read_by_select, the bytes it read from
-                   them, and rows_from_log, the rows open put back
-                   from the log; every
+                   them, rows_from_log, the rows open put back
+                   from the log, and deleted_rows, the rows that are
+                   deleted; delete_rows takes a list of row numbers,
+                   puts those that are the number of a row, from 1 to
+                   below the next row number, and are not deleted yet
+                   onto the list of deleted rows, and returns how
+                   many that were; delete takes a Query, checks it as
+                   select does, finds the row numbers of its range
+                   with no column but the indexed one, which the
+                   counts of select leave out, and deletes them the
+                   same way; rows_of and select leave the deleted
+                   rows out; a delete adds one delete record for each
+                   deleted row, as row_bytes.rs makes it, to the log
+                   before it returns, all records of a call with one
+                   write, forces the log to disk with sync_writes,
+                   and makes a save point when the write took the log
+                   past max_log_bytes; a call that deletes nothing
+                   writes nothing; a delete changes no column file;
+                   every
                    function takes &self, and the state, the next row
                    number, the number of the next column file, the
-                   ProjectionRows of every projection and the counts
-                   of select, is behind one
+                   ProjectionRows of every projection, the counts
+                   of select and the row numbers of the deleted rows,
+                   is behind one
                    Mutex; the log of the table, the file log, a
                    LogWriter of the engine with u64 keys, is behind a
                    second Mutex, which is taken only while the first
@@ -881,15 +931,19 @@ columnar/
                    records of all its rows with one write; with
                    sync_writes the log is then forced to disk, and
                    after a forcing that failed the row is in the
-                   table and every later insert fails with
+                   table and every later insert and delete fails with
                    Error::LogNotForced, until the table is opened
                    again; a save point writes every
                    open bucket that holds rows as a column file,
                    forces the column files written since the last
-                   save point to disk, writes the table's list,
+                   save point to disk, writes the row numbers of the
+                   deleted rows as the file deleted-rows, as
+                   deleted_rows.rs has it, then writes the table's
+                   list,
                    forces it and the folder to disk, and starts the
-                   log again, empty; close makes one, and insert and
-                   insert_rows make one after the write that takes
+                   log again, empty; close makes one, and insert,
+                   insert_rows, delete_rows and delete make one after
+                   the write that takes
                    the log past max_log_bytes; open reads the
                    list with the description and has the table as it
                    was at its last save point, every row in every
@@ -898,19 +952,26 @@ columnar/
                    row number and file number; a folder with no list
                    is an empty table; open fails and changes nothing
                    on a list that cannot be used, on a column file
-                   the list names that is not in the folder, on a log
+                   the list names that is not in the folder, on a
+                   file deleted-rows that cannot be used, on a log
                    with a wrong marker, an unknown version or another
-                   key type than u64, and on a record of the log that
-                   is not a row of the description; then it
+                   key type than u64, and on a put record of the log
+                   that is not a row of the description; then it
                    removes what a crash left: a regular file with
-                   exactly the name table-list.tmp or
+                   exactly the name table-list.tmp, deleted-rows.tmp
+                   or
                    table-description.tmp or the name of a column file
                    with .tmp, and a column file the list does not
                    name; then it puts every row of the log into every
                    projection, with the row number of its record, as
                    an insert does, a record below the next row number
                    of the list left out, and the next row number is
-                   one above the highest there is; a damaged or
+                   one above the highest there is; the deleted rows
+                   are those of the file deleted-rows, none for a
+                   folder without it, and those of the delete records
+                   of the log, and the next row number is above
+                   every one of them, so no row number is given
+                   twice; a damaged or
                    half-written end of the log is left out and cut
                    off; with sync_writes open forces the folder to
                    disk, and when the log held records it makes a
@@ -950,7 +1011,12 @@ columnar/
                    log limit, without and with sync_writes, is dropped
                    without a close and opened with every row; a log
                    limit of 0, a log with a wrong marker and a log
-                   with a record that is not a row are refused
+                   with a record that is not a row are refused; rows
+                   are deleted by their row numbers and by a query,
+                   from every projection, stay deleted after a drop
+                   without a close and after a close, a row that
+                   equals a deleted one gets a new row number, and a
+                   changed file of deleted rows is refused
 ```
 
 The `bench` crate is a library and a program. The library has the public
@@ -1566,8 +1632,8 @@ e2e/
                        column_file.rs of the engine are among the files
                        it checks, and column_file.rs among those that
                        must write and read numbers, as are
-                       description_file.rs and table_list.rs of
-                       pli-columnar
+                       description_file.rs, table_list.rs and
+                       deleted_rows.rs of pli-columnar
     column_file.rs     the column file as a table will use it: a file of
                        29 columns, int, float and text in turn, and 4000
                        rows from a fixed seed, with missing values, is
@@ -1649,6 +1715,30 @@ e2e/
                        last record before the open, where every row
                        but the last is there, in every projection, and
                        the last is in none; and with sync_writes
+    table_delete.rs    rows deleted from a table: a projection indexed
+                       on an int, one on a float and one on a text
+                       column, buckets of 16 rows, up to 5 open buckets
+                       and a max_log_bytes of 4000 bytes, so the table
+                       makes save points by itself; steps from a fixed
+                       seed, each an insert of up to 20 rows, a delete
+                       by row numbers, with numbers that no row has,
+                       that are given twice and that were deleted
+                       before, a delete by a range on one of the three
+                       indexed columns, or an insert of rows that equal
+                       deleted ones; the test keeps a list of the rows
+                       that are there, checks what every delete
+                       returns against it, and after every 4 steps
+                       checks every projection against it, through
+                       rows_of and through select with no range and
+                       with 12 ranges from the seed; the same after a
+                       drop without a close and an open, and after a
+                       close and an open; in a round of deletes alone
+                       the bytes of every column file from before it
+                       are unchanged, also after a drop and an open;
+                       rows that equal deleted ones are there under
+                       new row numbers, and the deleted ones are not;
+                       and a query with no range deletes every row,
+                       after which the table takes rows again
     key_types.rs       the four key types, through the public interface
                        of pli-engine only: 5000 keys of each type from a
                        fixed seed are written one after the other into
