@@ -59,6 +59,7 @@ and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
 `--sync-writes`, `--deletes`, `--writers`, `--readers` and `--key-type`, and the `cli` crate with the command-line program `pli`,
+which has the command `nearest` for the nearest search on a store of number keys,
 and the `compare` crate with the comparison program `pli-compare`, which
 runs one workload against this project's store, a plain map in memory and
 redb, the first store from outside, and against RocksDB when it is built
@@ -115,7 +116,8 @@ bench/         crate pli-bench: the performance program, a library
 cli/           crate pli-cli: the command-line program pli, a library
                with one function that runs a command and a program
                that calls it: put, get, delete, scan, stats, check,
-               on a store of any of the four key types
+               on a store of any of the four key types, and nearest
+               on a store of number keys
 compare/       crate pli-compare: the comparison program, a library and
                a program that runs one workload against several
                key-value stores and prints one table; so far this
@@ -659,7 +661,8 @@ cli/
   src/
     lib.rs         run, the one public function, and the usage text that
                    --help prints, with the option --key-type, the four
-                   key types and how a key of each is written;
+                   key types and how a key of each is written, and the
+                   command nearest with the three key types it is for;
                    --version; an argument that is not valid UTF-8 text
                    is an error
     main.rs        the program pli: calls run with the command line, the
@@ -668,14 +671,16 @@ cli/
     args.rs        Command, what the command line asks for, with Work,
                    the work of a command on a store, and parse, which
                    reads it by hand: the command, the folder, the keys,
-                   the value, the options --key-type with the name of a
+                   the value, the count of nearest, a whole number from
+                   0 up, the options --key-type with the name of a
                    key type, --hex, --help and --version, and `--`,
                    after which nothing is an option; a key is kept as
                    the text of the command line, and an argument with
                    one `-` at its start, such as -5, is a key; an error
-                   is a message of one line, and the one of --key-type
+                   is a message of one line, the one of --key-type
                    without a name or with an unknown name lists the
-                   four names
+                   four names, and the one of a count that is not a
+                   whole number names the text
     command.rs     execute: finds the key type of the store in the
                    folder with pli_local::key_type, refuses a --key-type
                    that names another one before anything is touched,
@@ -688,6 +693,13 @@ cli/
                    which never does; scan prints a key as Key::to_text
                    gives it, with a tab, a line feed, a carriage return
                    and a backslash of a text key as \t, \n, \r and \\;
+                   nearest reads its key the same way, opens the store
+                   with Store::open_existing, calls Store::nearest with
+                   the count and prints the keys in the order it gives
+                   them, each on a line as scan prints it, on a store of
+                   u64, i64 or float keys; on a store of text keys it is
+                   an error that names the key type, and the store is
+                   not opened;
                    stats prints the key type as its first line; check
                    calls the check of pli-local and prints its problems
                    and a last line that says whether the store is sound
@@ -697,7 +709,8 @@ cli/
                    two separate runs, a missing key and its exit code,
                    errors and their exit code, --help and --version, on
                    Unix an argument that is not valid UTF-8, and a store
-                   made with --key-type i64, where -5 is a key
+                   made with --key-type i64, where -5 is a key; --help
+                   names the command nearest
 ```
 
 The `compare` crate is a library and a program as well. The library has one
@@ -1086,7 +1099,16 @@ e2e/
                        a --key-type that differs from the store's and a
                        key that is not of the type, which end with exit
                        code 2, one line on the error output and no file
-                       of the folder changed
+                       of the folder changed; the session of signed whole
+                       numbers runs nearest for a key that is in the
+                       store, for one that is not, with two keys at the
+                       same distance, after a delete of the nearest key,
+                       with a count above the number of keys, with a
+                       count of 0 and with --hex, and checks every line;
+                       the one of floating-point keys runs nearest too;
+                       the one of text keys checks that nearest ends with
+                       exit code 2, its line on the error output, and no
+                       file of the folder changed
     compare.rs         the comparison program at a small size, through the
                        library function of pli-compare, with every store
                        in the one process (--in-process): one run of each

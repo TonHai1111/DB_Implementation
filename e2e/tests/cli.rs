@@ -3,7 +3,9 @@
 //! command in its own run, as a person at a terminal would type them. Then
 //! one byte of a bucket file is damaged, and `check` reports it. Three more
 //! sessions work on a store of text keys, on one of signed whole numbers
-//! and on one of floating-point keys, each made with `--key-type`.
+//! and on one of floating-point keys, each made with `--key-type`. The two
+//! of number keys search for the nearest keys with `nearest`, which the one
+//! of text keys refuses.
 
 use std::fs;
 use std::path::Path;
@@ -330,6 +332,24 @@ fn a_session_on_a_store_of_text_keys() {
         );
         assert_eq!(contents(&folder), before);
     }
+    // The nearest search is for number keys: two texts have no distance.
+    // `refused` checks the exit code 2, the one line on the error output
+    // and that no file of the folder has changed.
+    for arguments in [
+        vec!["nearest", store, "apple", "3"],
+        vec!["nearest", "--hex", store, "7", "0"],
+        vec!["nearest", "--key-type", "text", store, "apple", "3"],
+    ] {
+        let line = refused(&folder, &arguments);
+        assert_eq!(
+            line,
+            format!(
+                "pli: {store}: the nearest search needs a store of number keys, \
+                 of the type u64, i64 or float: the store has keys of the type text\n"
+            ),
+            "{arguments:?}"
+        );
+    }
     // And a range of text keys with its low end above its high end.
     let line = refused(&folder, &["scan", store, "b", "a"]);
     assert!(line.contains("low key b"), "{line}");
@@ -406,6 +426,86 @@ fn a_session_on_a_store_of_signed_whole_numbers() {
     );
     assert_eq!(done(&["scan", store, "-4", "-1"]), "");
 
+    // The nearest keys, nearest first. A key that is in the store is the
+    // nearest to itself, and the keys around it follow by their distance:
+    // -10 and 0 are both 5 away from -5, and -11 is 6 away.
+    assert_eq!(
+        done(&["nearest", store, "-5", "4"]),
+        "-5\tminus five\n\
+         -10\tminus ten\n\
+         0\tzero\n\
+         -11\tminus eleven\n"
+    );
+    // A key that is not in the store, with keys below and above zero
+    // around it: 0 is 2 away, -5 is 3 away, -10 is 8 away, and -11 and 7
+    // are both 9 away.
+    assert_eq!(
+        done(&["nearest", store, "-2", "5"]),
+        "0\tzero\n\
+         -5\tminus five\n\
+         -10\tminus ten\n\
+         -11\tminus eleven\n\
+         7\tseven\n"
+    );
+    // Two keys at the same distance: -10 and 10 are both 10 away from 0,
+    // and the lower one is first. Each is alone when the count ends there.
+    assert_eq!(
+        done(&["nearest", store, "0", "5"]),
+        "0\tzero\n\
+         -5\tminus five\n\
+         7\tseven\n\
+         -10\tminus ten\n\
+         10\tten\n"
+    );
+    assert_eq!(
+        done(&["nearest", store, "0", "4"]),
+        "0\tzero\n\
+         -5\tminus five\n\
+         7\tseven\n\
+         -10\tminus ten\n"
+    );
+    // After a delete of the nearest key, the next ones move up.
+    assert_eq!(done(&["delete", store, "0"]), "");
+    assert_eq!(
+        done(&["nearest", store, "0", "3"]),
+        "-5\tminus five\n\
+         7\tseven\n\
+         -10\tminus ten\n"
+    );
+    assert_eq!(
+        done(&["nearest", store, "-2", "2"]),
+        "-5\tminus five\n\
+         -10\tminus ten\n"
+    );
+    assert_eq!(pli(&["get", store, "0"]), (1, String::new(), String::new()));
+    // A count above the number of keys prints all eight of them, and the
+    // two ends of the key type are the furthest. A count of 0 prints none.
+    assert_eq!(
+        done(&["nearest", store, "1", "100"]),
+        "-5\tminus five\n\
+         7\tseven\n\
+         10\tten\n\
+         11\televen\n\
+         -10\tminus ten\n\
+         -11\tminus eleven\n\
+         9223372036854775807\tthe highest key\n\
+         -9223372036854775808\tthe lowest key\n"
+    );
+    assert_eq!(done(&["nearest", store, "1", "0"]), "");
+    // With --hex the values are hexadecimal digits.
+    assert_eq!(
+        done(&["nearest", "--hex", store, "8", "2"]),
+        "7\t736576656e\n\
+         10\t74656e\n"
+    );
+    // A count that is not a whole number from 0 up, and a key that is not
+    // of the type.
+    let line = refused(&folder, &["nearest", store, "0", "-3"]);
+    assert!(line.contains("the count \"-3\""), "{line}");
+    let line = refused(&folder, &["nearest", store, "1.5", "3"]);
+    assert!(line.contains("\"1.5\""), "{line}");
+    assert!(line.contains("not a key of the type i64"), "{line}");
+
     // Another key type than the store has.
     let line = refused(&folder, &["put", "--key-type", "u64", store, "5", "five"]);
     assert!(line.contains("keys of the type i64"), "{line}");
@@ -427,7 +527,7 @@ fn a_session_on_a_store_of_signed_whole_numbers() {
 
     let stats = done(&["stats", store]);
     assert!(stats.lines().any(|line| line == "key type: i64"), "{stats}");
-    assert_eq!(stat(&stats, "next sequence number"), 12);
+    assert_eq!(stat(&stats, "next sequence number"), 13);
     sound(&folder, store);
 }
 
@@ -483,6 +583,32 @@ fn a_session_on_a_store_of_floating_point_keys() {
         "-0.001\ta small one below zero\n\
          0\tzero\n\
          1.5\tone and a half\n"
+    );
+
+    // The nearest keys, by the distance of the numbers: 1.5 is 0.5 away
+    // from 2, 3 is 1 away, 0 is 2 away and -0.001 a little more.
+    assert_eq!(
+        done(&["nearest", store, "2", "4"]),
+        "1.5\tone and a half\n\
+         3\tthree\n\
+         0\tzero\n\
+         -0.001\ta small one below zero\n"
+    );
+    // Two keys at the same distance, the lower one first.
+    assert_eq!(
+        done(&["nearest", store, "2.25", "2"]),
+        "1.5\tone and a half\n\
+         3\tthree\n"
+    );
+    // The highest key is the nearest to itself.
+    assert_eq!(
+        done(&["nearest", store, "inf", "1"]),
+        "inf\tthe highest key\n"
+    );
+    assert_eq!(
+        done(&["nearest", store, "-1e-3", "2"]),
+        "-0.001\ta small one below zero\n\
+         0\tzero\n"
     );
 
     // Another key type than the store has.
