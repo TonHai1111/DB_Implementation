@@ -575,14 +575,10 @@ bench/
                    pattern: a rule for each of the four key types, u64,
                    i64, float and text, each with a comment that says
                    why it keeps the order of the numbers, and the limit
-                   of the float rule, 2^53; the bytes of a key of each
-                   type, and log_limit: the log limit of a store of a key
-                   type with which its save points fall after the same
-                   puts as those of a store of u64 keys
+                   of the float rule, 2^53
     rng.rs         the generator of the random numbers (SplitMix64)
     workload.rs    run: open a store of the key type of the Config on a
-                   folder, with the log limit of the type, every number
-                   of the pattern turned into a key
+                   folder, every number of the pattern turned into a key
                    by the rule of the type, put the keys, from one
                    thread or from several, delete the keys chosen from
                    the seed, close, reopen, run the lookups, from several
@@ -923,9 +919,11 @@ e2e/
                        between the two lists of keys; a run with
                        writers, deletes and --sync-writes together; a run
                        for each of the four key types in each pattern,
-                       where every count row but the bytes on disk
-                       equals the row of the u64 run, the bytes on disk
-                       are equal for i64 and float and larger for text,
+                       without and with readers, where every count row
+                       but the bytes on disk and the log bytes at close
+                       equals the row of the u64 run, those two rows are
+                       equal for i64 and float and, the log bytes with
+                       readers, larger for text,
                        and the table has the row of the key type; no
                        timing is checked
     store_routing.rs   the portable store with several open buckets:

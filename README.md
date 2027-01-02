@@ -350,36 +350,28 @@ that keeps the order: of two numbers, the lower one gives the lower key.
 The rules are in `bench/src/key_type.rs`, and nowhere else. Because the
 order is kept, a store of any key type sees the same load: every key goes to
 the same open bucket, and every lookup and scan reads the same files. So with
-the same other options every `count` row but `bytes on disk` is the same for
-all four key types, but for the two cases below, and the difference in the
-timings is what the key type costs. `bytes on disk` is the same for `u64`,
-`i64` and `float`, whose keys are 8 bytes each, and larger for `text`, whose
-keys are 24 bytes each: 4 for the length and 20 digits. The key is made from
-its number at each call of the store, inside the time that is measured.
+the same other options every `count` row but `bytes on disk` and `log bytes
+at close` is the same for all four key types, in a run whose log stays below
+the limit of the store, and the difference in the timings is what the key
+type costs. The key is made from its number at each call of the store,
+inside the time that is measured.
 
-The store makes a save point by itself when its log has grown past a limit
-in bytes, 64 MiB, and a save point writes the open buckets as they are, full
-or not. A log record of a put is 33 bytes with a key of 8 bytes and 49 bytes
-with a `text` key, so with one limit a `text` store would make its save
-points after fewer puts, and its bucket files would differ. The program
-gives a `text` store a larger limit instead, worked out in puts: the
-2,033,601 puts that fit below 64 MiB with keys of 8 bytes, at 49 bytes each.
-So a store of any key type makes a save point with every 2,033,602nd put.
-The limit of the other three key types is the 64 MiB of the store.
+The two rows that count bytes, `bytes on disk` and `log bytes at close`, are
+the same for `u64`, `i64` and `float`, whose keys are 8 bytes each, and
+larger for `text`, whose keys are 24 bytes each: 4 for the length and 20
+digits. `log bytes at close` holds keys only with `--readers`; without them
+it is the 13 bytes of the header for every key type.
 
-The two cases in which a `count` row of a `text` run differs from the row of
-the other three key types:
-
-- With `--readers`, `log bytes at close` is larger: it holds the bytes of
-  the keys that were put beside the lookups.
-- With `--deletes`, when the log passes its limit while keys are deleted,
-  `bucket files`, `files per lookup` and `files per scan` can differ. The
-  record of a delete is 8 bytes smaller than that of a put, 25 and 41 bytes,
-  and one limit in bytes cannot stand for the same number of both, so the
-  save point can fall at another delete. This does not happen while the puts
-  since the last save point, which are `keys` less the highest multiple of
-  2,033,602 that is not above it, and `deletes` are together 2,033,601 or
-  fewer: the log then stays below its limit for every key type.
+The program opens the store with the same settings for every key type. The
+store makes a save point by itself when its log has grown past a limit in
+bytes, `Options::max_log_bytes`, which is 64 MiB, and a save point writes
+the open buckets as they are, full or not. A log record of a put is 33 bytes
+with a key of 8 bytes and 49 bytes with a `text` key, and that of a delete
+25 and 41. So in a run large enough for the log to pass its limit, from
+about 1.37 million keys on, a store of `text` keys makes its save points at
+other moments than a store of the other key types, and its other counts,
+such as `bucket files`, `files per lookup` and `files per scan`, can differ
+from those of the `u64` run.
 
 `--key-type float` is refused with a configuration that can make a key of
 2^53, 9007199254740992, or more, since such numbers are not all exact as an
@@ -471,7 +463,8 @@ How to read it:
     the bucket files, the store list, the log, which is empty after the
     close and has the 13 bytes of its header, and the lock file, which has
     no bytes. A deleted key takes more room, not less: its put stays in its
-    bucket file, and the delete is 17 more bytes. The room comes back when
+    bucket file, and the delete is 17 more bytes with a key of 8 bytes and
+    33 with a `text` key. The room comes back when
     buckets are merged, which the store does not do yet.
   - `files per lookup`: the bucket files one lookup read, on average: the
     files all lookups read, as the store counts them, divided by `lookups`.
@@ -499,7 +492,8 @@ How to read it:
   - `log bytes at close`: the size of the log file just before the last
     close. Without reader threads nothing is written after the reopen and
     it is the 13 bytes of the header. With them it also holds one record of
-    33 bytes for each key that was put beside the lookups, unless the log
+    33 bytes, or of 49 bytes with `text` keys, for each key that was put
+    beside the lookups, unless the log
     grew past 64 MiB and the store started it again at a save point. The
     close then empties it.
   - `entries recovered`: the puts and deletes the reopen put back from the

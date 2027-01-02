@@ -34,7 +34,9 @@
 //! The key type of a run is checked too: one run for each of the four key
 //! types in each pattern. The keys of a pattern are numbers, and a rule
 //! that keeps their order makes a key of each, so every `count` row of the
-//! table but `bytes on disk` must equal the row of the run of `u64` keys.
+//! table but `bytes on disk` and `log bytes at close`, the two that count
+//! the bytes of keys, must equal the row of the run of `u64` keys. These
+//! runs are small: their log stays far below the limit of the store.
 
 use std::collections::HashSet;
 use std::fs;
@@ -890,11 +892,15 @@ fn a_small_run_counts_the_same_for_each_key_type_in_each_pattern() {
             let setting = ("setting".to_string(), name.to_string());
             assert_eq!(row(&table, "key type"), setting, "{pattern}");
 
-            // Every count but the bytes on disk is that of the u64 run.
+            // Every count but the two that count bytes is that of the u64
+            // run.
             let rows = count_rows(&table);
             assert_eq!(rows.len(), u64_rows.len(), "{pattern} {name}");
+            let counts_bytes =
+                |row: &str| row.contains("bytes on disk") || row.contains("log bytes at close");
+            assert_eq!(rows.iter().filter(|row| counts_bytes(row)).count(), 2);
             for (of_type, of_u64) in rows.iter().zip(&u64_rows) {
-                if !of_type.contains("bytes on disk") {
+                if !counts_bytes(of_type) {
                     assert_eq!(of_type, of_u64, "{pattern} {name}");
                 }
             }
@@ -925,6 +931,42 @@ fn a_small_run_counts_the_same_for_each_key_type_in_each_pattern() {
                 .map(|entry| entry.expect("an entry").metadata().expect("metadata").len())
                 .sum();
             assert_eq!(bytes, on_disk, "{pattern} {name}");
+
+            // The log before the last close holds keys only when a thread
+            // put keys beside the lookups, so that row is compared in a
+            // run with reader threads: 1,000 records behind the header of
+            // 13 bytes, each of 33 bytes with a number key and of 16 more
+            // with a text key.
+            let with_readers = |key_type| {
+                let folder = tempfile::tempdir().expect("a temporary folder");
+                let config = Config {
+                    readers: 2,
+                    key_type,
+                    ..self::config(pattern)
+                };
+                run(&config, folder.path()).expect("run").to_string()
+            };
+            let u64_table = with_readers(KeyType::U64);
+            let u64_rows = count_rows(&u64_table);
+            let u64_log_bytes = 13 + KEYS * 33;
+            assert_eq!(row(&u64_table, "log bytes at close"), count(u64_log_bytes));
+            let table = with_readers(key_type);
+            let rows = count_rows(&table);
+            assert_eq!(rows.len(), u64_rows.len(), "{pattern} {name}");
+            for (of_type, of_u64) in rows.iter().zip(&u64_rows) {
+                if !counts_bytes(of_type) {
+                    assert_eq!(of_type, of_u64, "{pattern} {name}");
+                }
+            }
+            let (kind, log_bytes) = row(&table, "log bytes at close");
+            assert_eq!(kind, "count", "{pattern} {name}");
+            let log_bytes: u64 = log_bytes.parse().expect("a number");
+            if key_type == KeyType::Text {
+                assert!(log_bytes > u64_log_bytes, "{pattern}");
+                assert_eq!(log_bytes, u64_log_bytes + 16 * KEYS, "{pattern}");
+            } else {
+                assert_eq!(log_bytes, u64_log_bytes, "{pattern} {name}");
+            }
         }
     }
 }
