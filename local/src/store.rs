@@ -14,7 +14,11 @@
 //! buckets take the halves. So the open buckets get narrow ranges, and the
 //! bucket files with them. A lookup reads the open bucket that owns the key
 //! and the bucket files the index names for the key, and a scan reads the
-//! open buckets and the bucket files the index names for the range.
+//! open buckets and the bucket files the index names for the range. A
+//! search for the nearest keys, in a store whose keys are numbers, reads
+//! the open buckets around the key and the bucket files in the order the
+//! index gives them nearest first, and stops as soon as no file it has not
+//! read can hold a nearer key.
 //!
 //! # Several threads
 //!
@@ -103,18 +107,18 @@
 //! a file under a temporary name. [`Store::open`] removes the files with
 //! these temporary names, and no other file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use pli_engine::{
     read_bucket_file, read_bucket_file_key_type, read_log, write_bucket_file, Bucket,
-    BucketFileError, BucketId, Interval, IntervalIndex, Key, KeyType, LogError, LogRecord,
-    LogWriter, OpenBuckets, BUCKET_FILE_TEMPORARY_SUFFIX,
+    BucketFileError, BucketId, Entry, Interval, IntervalIndex, Key, KeyType, LogError, LogRecord,
+    LogWriter, NumberKey, OpenBuckets, BUCKET_FILE_TEMPORARY_SUFFIX,
 };
 
 use crate::store_list::{self, read_store_list, write_store_list, StoreList};
@@ -138,6 +142,9 @@ pub struct Counts {
     /// The bucket files read by [`Store::scan`] since the store was opened.
     /// A file counts once for every time it is read.
     pub files_read_by_scan: u64,
+    /// The bucket files read by [`Store::nearest`] since the store was
+    /// opened. A file counts once for every time it is read.
+    pub files_read_by_nearest: u64,
     /// The bucket files of the store on disk now.
     pub bucket_files: u64,
     /// The records of the log that [`Store::open`] applied: the puts and
@@ -255,14 +262,16 @@ pub struct Stats {
 ///
 /// One store can be used by several threads at the same time. `Store` is
 /// `Send` and `Sync`, and [`Store::put`], [`Store::delete`], [`Store::get`],
-/// [`Store::scan`], [`Store::counts`] and [`Store::stats`] all take
+/// [`Store::scan`], [`Store::nearest`], [`Store::counts`] and
+/// [`Store::stats`] all take
 /// `&self`: share the store by reference, with `std::thread::scope`, or put
 /// it into an `Arc`. Only the standard library is used for this.
 /// [`Store::close`] takes the store itself, so it can only be called when
 /// no other thread uses the store any more.
 ///
 /// **Reads while another thread writes.** Any number of threads may call
-/// `get`, `scan` and `counts` while others call `put` and `delete`.
+/// `get`, `scan`, `nearest` and `counts` while others call `put` and
+/// `delete`.
 ///
 /// **Any number of threads may write.** Any number of threads may call
 /// `put` and `delete` at the same time. The store lines the writes up and
@@ -301,9 +310,9 @@ pub struct Stats {
 /// written. When the forcing of a group fails, no write of the group is
 /// confirmed, and each of them returns the error.
 ///
-/// **A read sees one moment.** A `get` or a `scan` returns what the store
-/// held at one moment between the start of the call and its return. It
-/// never sees half of a write. A scan never mixes two moments: with the
+/// **A read sees one moment.** A `get`, a `scan` or a `nearest` returns
+/// what the store held at one moment between the start of the call and its
+/// return. It never sees half of a write. A scan never mixes two moments: with the
 /// writes `1, 2, 3, ...` in the order they were applied, a scan returns
 /// exactly what the first `m` writes give, for some `m`, in its range. A
 /// write that had returned before the read started is always in it. A
@@ -312,8 +321,9 @@ pub struct Stats {
 /// **A reader does not hold up the writer while it reads bucket files.**
 /// A read keeps the store's lock only for as long as it takes to copy what
 /// it needs from memory: the entries of its key or its range in the open
-/// buckets, and the names of the bucket files the index gives for it. Then
-/// it lets the lock go and reads those files. That is safe, because a
+/// buckets, and the names of the bucket files the index gives for it, or,
+/// for a `nearest`, the index as it is at that moment. Then it lets the
+/// lock go and reads those files. That is safe, because a
 /// bucket file is complete before the index names it and is never changed
 /// or removed while the store is open. Readers do not hold up each other
 /// either.
@@ -374,6 +384,8 @@ pub struct Store<K: Key = u64> {
     files_read_by_get: AtomicU64,
     /// The bucket files `scan` has read since the store was opened.
     files_read_by_scan: AtomicU64,
+    /// The bucket files read by `nearest` since the store was opened.
+    files_read_by_nearest: AtomicU64,
     /// The lock this store holds on its folder. It is released when the
     /// store is dropped. It is the last field, so it is dropped last.
     _lock: FolderLock,
@@ -473,8 +485,13 @@ struct State<K: Key> {
     open: OpenBuckets<K>,
     /// The id the next bucket file gets. The first is 1.
     next_bucket_id: u64,
-    /// The key ranges of the bucket files.
-    index: IntervalIndex<K>,
+    /// The key ranges of the bucket files. It is shared with the searches
+    /// for the nearest keys that are reading bucket files at the moment:
+    /// each of them keeps the index as it was when the search took its
+    /// view, and works through it without the lock. While such a search
+    /// holds the index, a new bucket file goes into a copy of it, which
+    /// takes the place of this one.
+    index: Arc<IntervalIndex<K>>,
     /// Every bucket file with its key range, in ascending order of id. This
     /// is what the store list is written from.
     buckets: Vec<(BucketId, Interval<K>)>,
@@ -494,6 +511,19 @@ struct Snapshot<K: Key> {
     newest: Newest<K>,
     /// The bucket files the index named for the range.
     files: Vec<BucketId>,
+}
+
+/// What a `nearest` copied from the store's memory at one moment: all it
+/// needs to give its answer for that moment without the lock.
+struct NearestSnapshot<K: Key> {
+    /// The newest entry of every key in the open buckets that can matter
+    /// for the answer, as in a [`Snapshot`]: when the open buckets hold
+    /// `k` keys or more whose newest entry is a put, every entry that is
+    /// not further from the key than the `k`-th nearest of those, and
+    /// otherwise every entry.
+    newest: Newest<K>,
+    /// The index of the bucket files, as it was at that moment.
+    index: Arc<IntervalIndex<K>>,
 }
 
 /// For a key, the value of its newest entry so far, `None` for a delete,
@@ -722,7 +752,7 @@ impl<K: Key> Store<K> {
             )
             .expect("the starts of a list are in ascending order"),
             next_bucket_id: list.next_bucket_id,
-            index,
+            index: Arc::new(index),
             buckets: list.buckets,
             last_sequence: first_sequence - 1,
             log_records_applied: 0,
@@ -745,6 +775,7 @@ impl<K: Key> Store<K> {
             log_forced_to_disk: AtomicU64::new(0),
             files_read_by_get: AtomicU64::new(0),
             files_read_by_scan: AtomicU64::new(0),
+            files_read_by_nearest: AtomicU64::new(0),
             _lock: lock,
         };
         for record in logged.unwrap_or_default() {
@@ -1265,6 +1296,7 @@ impl<K: Key> Store<K> {
         Counts {
             files_read_by_get: self.files_read_by_get.load(Ordering::Relaxed),
             files_read_by_scan: self.files_read_by_scan.load(Ordering::Relaxed),
+            files_read_by_nearest: self.files_read_by_nearest.load(Ordering::Relaxed),
             bucket_files,
             log_records_applied,
             log_written_to: self.log_written_to.load(Ordering::Relaxed),
@@ -1365,7 +1397,7 @@ impl<K: Key> Store<K> {
             (id, interval)
         };
         let mut state = self.state_mut();
-        state.index.insert(interval.clone(), id);
+        Arc::make_mut(&mut state.index).insert(interval.clone(), id);
         state.buckets.push((id, interval));
         if split {
             state.open.take_and_split(at);
@@ -1379,6 +1411,216 @@ impl<K: Key> Store<K> {
     /// The path of the file of the bucket `id`.
     fn bucket_path(&self, id: BucketId) -> PathBuf {
         self.folder.join(bucket_file_name(id))
+    }
+}
+
+impl<K: NumberKey> Store<K> {
+    /// Returns the `k` keys of the store nearest to `key`, each with its
+    /// value, as pairs of key and value. The nearest key comes first; of
+    /// two keys at the same distance, the lower key comes first. So `key`
+    /// itself, when it is in the store, is the first. A key that was put
+    /// several times is there once, with its newest value, and a key whose
+    /// newest entry is a delete is never in the answer. A store with fewer
+    /// than `k` keys gives all of them, and a `k` of 0 gives an empty
+    /// list.
+    ///
+    /// The distance of two keys is [`NumberKey::distance`]: for `u64` and
+    /// `i64` the exact difference, and for [`FloatKey`](pli_engine::FloatKey)
+    /// the difference as an `f64` gives it. An infinity is infinitely far
+    /// from every other key, so a search for an infinity that is not in
+    /// the store gives the lowest keys of the store.
+    ///
+    /// # Only for keys that are numbers
+    ///
+    /// `nearest` is there for a store whose key type is a [`NumberKey`]:
+    /// `u64`, `i64` and [`FloatKey`](pli_engine::FloatKey). A store of
+    /// `String` keys has no `nearest`, and a call does not compile,
+    /// because two texts have no natural distance: there is no one number
+    /// that says how far `"apple"` is from `"apricot"`. For text, ask for
+    /// a range of keys with [`Store::scan`].
+    ///
+    /// This compiles:
+    ///
+    /// ```no_run
+    /// use pli_local::Store;
+    ///
+    /// let store = Store::<u64>::open("folder")?;
+    /// let three_nearest = store.nearest(&40, 3)?;
+    /// # Ok::<(), pli_local::Error>(())
+    /// ```
+    ///
+    /// And this does not:
+    ///
+    /// ```compile_fail,E0599
+    /// use pli_local::Store;
+    ///
+    /// let store = Store::<String>::open("folder")?;
+    /// let three_nearest = store.nearest(&String::from("forty"), 3)?;
+    /// # Ok::<(), pli_local::Error>(())
+    /// ```
+    ///
+    /// # What it reads
+    ///
+    /// It looks into the open buckets around the key, and then reads the
+    /// bucket files in the order [`IntervalIndex::nearest_first`] gives
+    /// them: the file whose key range is nearest to the key first. It
+    /// stops as soon as it has `k` keys and the next file is further from
+    /// the key than the last of them, so a search for a few keys reads a
+    /// few files: when the answer has `k` keys, no file was read whose
+    /// range is further from the key than the last key of the answer.
+    /// [`Counts::files_read_by_nearest`] counts the files.
+    ///
+    /// Stopping there is right. Every bucket file that holds an entry of a
+    /// key has a range that is not further from the searched key than that
+    /// key is. So once every file up to the distance of the `k`-th key is
+    /// read, the newest entry of every key that near is known, a delete
+    /// too, and no key that was not seen is nearer.
+    ///
+    /// The answer is what the store held at one moment between the start
+    /// of the call and its return, as the answer of a scan is. The lock of
+    /// the store is held only while the entries of the open buckets are
+    /// copied and the index of the bucket files is taken as it is at that
+    /// moment, and not while the files are read. An error reading a bucket
+    /// file is returned as [`Store::scan`] returns it.
+    pub fn nearest(&self, key: &K, k: usize) -> Result<Vec<(K, Vec<u8>)>, Error> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let snapshot = self.nearest_snapshot(key, k);
+        self.read_nearest(snapshot, key, k)
+    }
+
+    /// Copies from memory, under the lock of the state, what a search for
+    /// the `k` keys nearest to `key` needs: the entries of the open
+    /// buckets that can matter, and the index of the bucket files. The
+    /// lock is free again when this returns.
+    ///
+    /// It does not copy every open bucket. It starts at the open bucket
+    /// that owns the key and goes outwards, to the nearer of the next
+    /// bucket below and the next above. An entry in an open bucket is
+    /// newer than every entry of the same key in a bucket file, so a key
+    /// whose newest entry in the open buckets is a put is in the store.
+    /// Once `k` such keys are found, the answer reaches no further than
+    /// the `k`-th nearest of them, and an open bucket whose whole range is
+    /// further away is not looked into.
+    fn nearest_snapshot(&self, key: &K, k: usize) -> NearestSnapshot<K> {
+        let state = self.state();
+        let starts = state.open.starts();
+        // The newest entry of every key in the buckets looked into. All
+        // the entries of a key are in the one bucket that owns it.
+        let mut entries: Vec<&Entry<K>> = Vec::new();
+        // The distances of the keys among them whose newest entry is a
+        // put, the `k` lowest only, with the highest of those on top.
+        let mut nearest_puts: BinaryHeap<K::Distance> = BinaryHeap::new();
+        // The buckets from `lowest` to `highest` are looked into.
+        let owner = state.open.owner(key);
+        let (mut lowest, mut highest) = (owner, owner);
+        let mut at = owner;
+        let limit = loop {
+            let mut newest: BTreeMap<&K, &Entry<K>> = BTreeMap::new();
+            for entry in state.open.bucket(at).entries() {
+                let held = newest.entry(entry.key()).or_insert(entry);
+                if entry.sequence() > held.sequence() {
+                    *held = entry;
+                }
+            }
+            for entry in newest.into_values() {
+                entries.push(entry);
+                if entry.is_delete() {
+                    continue;
+                }
+                let distance = key.distance(entry.key());
+                if nearest_puts.len() < k {
+                    nearest_puts.push(distance);
+                } else if nearest_puts
+                    .peek()
+                    .is_some_and(|furthest| &distance < furthest)
+                {
+                    nearest_puts.pop();
+                    nearest_puts.push(distance);
+                }
+            }
+            // The distance beyond which no entry of an open bucket
+            // matters, once there are `k` puts.
+            let limit = (nearest_puts.len() >= k)
+                .then(|| nearest_puts.peek().cloned())
+                .flatten();
+            let within =
+                |distance: &K::Distance| limit.as_ref().is_none_or(|limit| distance <= limit);
+            // No key of the next bucket below is nearer than the start of
+            // the bucket above it, and no key of the next bucket above is
+            // nearer than its own start.
+            let below = (lowest > 0)
+                .then(|| key.distance(&starts[lowest - 1]))
+                .filter(within);
+            let above = (highest < starts.len())
+                .then(|| key.distance(&starts[highest]))
+                .filter(within);
+            let go_below = match (&below, &above) {
+                (None, None) => break limit,
+                (Some(below), Some(above)) => below <= above,
+                (below, _) => below.is_some(),
+            };
+            if go_below {
+                lowest -= 1;
+                at = lowest;
+            } else {
+                highest += 1;
+                at = highest;
+            }
+        };
+        let mut newest = Newest::new();
+        for entry in entries {
+            if limit
+                .as_ref()
+                .is_none_or(|limit| &key.distance(entry.key()) <= limit)
+            {
+                keep_newer(&mut newest, entry);
+            }
+        }
+        NearestSnapshot {
+            newest,
+            index: Arc::clone(&state.index),
+        }
+    }
+
+    /// Reads bucket files for a search for the `k` keys nearest to `key`,
+    /// without any lock, nearest first, and gives the answer. Every file
+    /// read is counted.
+    ///
+    /// A file is read only while there are fewer than `k` keys with a put
+    /// as their newest entry so far, or the file is not further from the
+    /// key than the `k`-th nearest of them. A file holds no key nearer
+    /// than its own distance, so reading it never brings that `k`-th
+    /// distance below the distance of the file: no file that was read is
+    /// further away than the last key of the answer.
+    fn read_nearest(
+        &self,
+        snapshot: NearestSnapshot<K>,
+        key: &K,
+        k: usize,
+    ) -> Result<Vec<(K, Vec<u8>)>, Error> {
+        let mut newest = snapshot.newest;
+        for (id, distance) in snapshot.index.nearest_first(key) {
+            if kth_distance(&newest, key, k).is_some_and(|last| distance > last) {
+                break;
+            }
+            self.files_read_by_nearest.fetch_add(1, Ordering::Relaxed);
+            let bucket = read_bucket_file(self.bucket_path(id))?;
+            for entry in bucket.entries() {
+                keep_newer(&mut newest, entry);
+            }
+        }
+        let mut found: Vec<(K::Distance, K, Vec<u8>)> = newest
+            .into_iter()
+            .filter_map(|(held, (value, _))| Some((key.distance(&held), held, value?)))
+            .collect();
+        found.sort_by(|one, other| (&one.0, &one.1).cmp(&(&other.0, &other.1)));
+        found.truncate(k);
+        Ok(found
+            .into_iter()
+            .map(|(_, held, value)| (held, value))
+            .collect())
     }
 }
 
@@ -1599,22 +1841,43 @@ fn folder_above(path: &Path) -> &Path {
 /// key only when its sequence number is higher.
 fn collect_newest<K: Key>(newest: &mut Newest<K>, bucket: &Bucket<K>, range: &Interval<K>) {
     for entry in bucket.entries() {
-        if !range.contains(entry.key()) {
-            continue;
-        }
-        let held = newest.get(entry.key());
-        if held.is_none_or(|&(_, sequence)| entry.sequence() > sequence) {
-            let value = entry.value().map(<[u8]>::to_vec);
-            newest.insert(entry.key().clone(), (value, entry.sequence()));
+        if range.contains(entry.key()) {
+            keep_newer(newest, entry);
         }
     }
+}
+
+/// Adds `entry` to `newest`, a delete with `None` as its value. It replaces
+/// the entry held for its key only when its sequence number is higher.
+fn keep_newer<K: Key>(newest: &mut Newest<K>, entry: &Entry<K>) {
+    let held = newest.get(entry.key());
+    if held.is_none_or(|&(_, sequence)| entry.sequence() > sequence) {
+        let value = entry.value().map(<[u8]>::to_vec);
+        newest.insert(entry.key().clone(), (value, entry.sequence()));
+    }
+}
+
+/// The distance to `key` of the `k`-th nearest of the keys in `newest`
+/// whose entry is a put, or `None` when fewer than `k` keys have one, or
+/// `k` is 0.
+fn kth_distance<K: NumberKey>(newest: &Newest<K>, key: &K, k: usize) -> Option<K::Distance> {
+    let mut distances: Vec<K::Distance> = newest
+        .iter()
+        .filter(|(_, (value, _))| value.is_some())
+        .map(|(held, _)| key.distance(held))
+        .collect();
+    let last = k.checked_sub(1)?;
+    if last >= distances.len() {
+        return None;
+    }
+    Some(distances.select_nth_unstable(last).1.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store_list;
-    use pli_engine::FloatKey;
+    use pli_engine::{FloatKey, NumberKey};
     use std::thread;
 
     fn open(folder: &tempfile::TempDir) -> Store {
@@ -5102,5 +5365,638 @@ mod tests {
             }))
         ));
         assert_eq!(contents(&texts), before);
+    }
+
+    /// Keys of one number type for the tests of `nearest`: the key for a
+    /// small whole number, in the order of the numbers and with distances
+    /// in proportion to theirs, and the lowest and the highest key of the
+    /// type.
+    struct NumberKeys<K> {
+        at: fn(i64) -> K,
+        lowest: K,
+        highest: K,
+    }
+
+    fn u64_numbers() -> NumberKeys<u64> {
+        NumberKeys {
+            at: |number| (1_000 + number) as u64,
+            lowest: 0,
+            highest: u64::MAX,
+        }
+    }
+
+    fn i64_numbers() -> NumberKeys<i64> {
+        NumberKeys {
+            at: |number| number,
+            lowest: i64::MIN,
+            highest: i64::MAX,
+        }
+    }
+
+    fn float_numbers() -> NumberKeys<FloatKey> {
+        NumberKeys {
+            at: |number| FloatKey::new(number as f64 * 0.5).expect("a number"),
+            lowest: FloatKey::new(f64::NEG_INFINITY).expect("a number"),
+            highest: FloatKey::new(f64::INFINITY).expect("a number"),
+        }
+    }
+
+    /// A store of any key type with one open bucket, which is never split.
+    fn open_keys<K: Key>(folder: &tempfile::TempDir, bucket_capacity: usize) -> Store<K> {
+        let options = Options {
+            bucket_capacity,
+            max_open_buckets: 1,
+            ..Options::default()
+        };
+        Store::open_with(folder.path(), options).expect("open the store")
+    }
+
+    /// Puts the key of each number with the text as its value, and deletes
+    /// the key of a number that comes with no text, in this order.
+    fn write_numbers<K: NumberKey>(
+        store: &Store<K>,
+        keys: &NumberKeys<K>,
+        writes: &[(i64, Option<&str>)],
+    ) {
+        for &(number, value) in writes {
+            match value {
+                Some(value) => store.put((keys.at)(number), value.as_bytes()).expect("put"),
+                None => store.delete((keys.at)(number)).expect("delete"),
+            }
+        }
+    }
+
+    /// The answer of `nearest` with the keys of these numbers and these
+    /// values, in this order.
+    fn answer<K: NumberKey>(keys: &NumberKeys<K>, pairs: &[(i64, &str)]) -> Vec<(K, Vec<u8>)> {
+        pairs
+            .iter()
+            .map(|&(number, value)| ((keys.at)(number), value.as_bytes().to_vec()))
+            .collect()
+    }
+
+    /// The `k` keys of `held` nearest to `key`, worked out directly: every
+    /// key with its distance, sorted by the distance and then by the key.
+    fn nearest_of<K: NumberKey>(
+        held: &BTreeMap<K, Vec<u8>>,
+        key: &K,
+        k: usize,
+    ) -> Vec<(K, Vec<u8>)> {
+        let mut all: Vec<(K::Distance, &K, &Vec<u8>)> = held
+            .iter()
+            .map(|(held, value)| (key.distance(held), held, value))
+            .collect();
+        all.sort_by(|one, other| (&one.0, one.1).cmp(&(&other.0, other.1)));
+        all.into_iter()
+            .take(k)
+            .map(|(_, key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
+    fn nearest_in_an_empty_store_is_empty<K: NumberKey>(keys: NumberKeys<K>) {
+        let folder = folder();
+        let store = open_keys::<K>(&folder, 2);
+        for key in [(keys.at)(0), keys.lowest, keys.highest] {
+            assert_eq!(store.nearest(&key, 3).expect("nearest"), []);
+        }
+        assert_eq!(store.counts().files_read_by_nearest, 0);
+    }
+
+    #[test]
+    fn nearest_in_an_empty_store_gives_an_empty_answer() {
+        nearest_in_an_empty_store_is_empty(u64_numbers());
+        nearest_in_an_empty_store_is_empty(i64_numbers());
+        nearest_in_an_empty_store_is_empty(float_numbers());
+    }
+
+    fn nearest_with_k_of_0_is_empty<K: NumberKey>(keys: NumberKeys<K>) {
+        let folder = folder();
+        let store = open_keys::<K>(&folder, 2);
+        // The keys of -1 and 0 are in a bucket file, the key of 1 is in
+        // the open bucket.
+        write_numbers(
+            &store,
+            &keys,
+            &[(-1, Some("a")), (0, Some("b")), (1, Some("c"))],
+        );
+        assert_eq!(store.counts().bucket_files, 1);
+        assert_eq!(store.nearest(&(keys.at)(0), 0).expect("nearest"), []);
+        // Nothing is read for it.
+        assert_eq!(store.counts().files_read_by_nearest, 0);
+    }
+
+    #[test]
+    fn nearest_with_k_of_0_gives_an_empty_answer_and_reads_no_file() {
+        nearest_with_k_of_0_is_empty(u64_numbers());
+        nearest_with_k_of_0_is_empty(i64_numbers());
+        nearest_with_k_of_0_is_empty(float_numbers());
+    }
+
+    fn nearest_with_fewer_keys_than_k_gives_all<K: NumberKey>(keys: NumberKeys<K>) {
+        let folder = folder();
+        let store = open_keys::<K>(&folder, 2);
+        write_numbers(
+            &store,
+            &keys,
+            &[(-3, Some("a")), (7, Some("b")), (1, Some("c"))],
+        );
+        assert_eq!(
+            store.nearest(&(keys.at)(0), 10).expect("nearest"),
+            answer(&keys, &[(1, "c"), (-3, "a"), (7, "b")])
+        );
+        assert_eq!(
+            store.nearest(&(keys.at)(0), 3).expect("nearest"),
+            answer(&keys, &[(1, "c"), (-3, "a"), (7, "b")])
+        );
+        assert_eq!(
+            store.nearest(&(keys.at)(0), usize::MAX).expect("nearest"),
+            answer(&keys, &[(1, "c"), (-3, "a"), (7, "b")])
+        );
+    }
+
+    #[test]
+    fn nearest_in_a_store_with_fewer_keys_than_k_gives_all_of_them() {
+        nearest_with_fewer_keys_than_k_gives_all(u64_numbers());
+        nearest_with_fewer_keys_than_k_gives_all(i64_numbers());
+        nearest_with_fewer_keys_than_k_gives_all(float_numbers());
+    }
+
+    fn nearest_gives_the_key_itself_first<K: NumberKey>(keys: NumberKeys<K>) {
+        for capacity in [2, 100] {
+            let folder = folder();
+            let store = open_keys::<K>(&folder, capacity);
+            write_numbers(
+                &store,
+                &keys,
+                &[
+                    (5, Some("a")),
+                    (-2, Some("b")),
+                    (0, Some("c")),
+                    (3, Some("d")),
+                ],
+            );
+            assert_eq!(
+                store.nearest(&(keys.at)(0), 1).expect("nearest"),
+                answer(&keys, &[(0, "c")])
+            );
+            assert_eq!(
+                store.nearest(&(keys.at)(0), 3).expect("nearest"),
+                answer(&keys, &[(0, "c"), (-2, "b"), (3, "d")])
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_gives_the_key_itself_first_when_it_is_in_the_store() {
+        nearest_gives_the_key_itself_first(u64_numbers());
+        nearest_gives_the_key_itself_first(i64_numbers());
+        nearest_gives_the_key_itself_first(float_numbers());
+    }
+
+    fn nearest_gives_the_lower_of_two_keys_first<K: NumberKey>(keys: NumberKeys<K>) {
+        // With a capacity of 2 the keys are in two bucket files, with 3 in
+        // a file and in the open bucket, with 100 in the open bucket.
+        for capacity in [2, 3, 100] {
+            let folder = folder();
+            let store = open_keys::<K>(&folder, capacity);
+            // The higher key of each pair is put first.
+            write_numbers(
+                &store,
+                &keys,
+                &[
+                    (2, Some("a")),
+                    (-4, Some("b")),
+                    (4, Some("c")),
+                    (-2, Some("d")),
+                ],
+            );
+            assert_eq!(
+                store.nearest(&(keys.at)(0), 1).expect("nearest"),
+                answer(&keys, &[(-2, "d")]),
+                "capacity {capacity}"
+            );
+            assert_eq!(
+                store.nearest(&(keys.at)(0), 2).expect("nearest"),
+                answer(&keys, &[(-2, "d"), (2, "a")])
+            );
+            assert_eq!(
+                store.nearest(&(keys.at)(0), 3).expect("nearest"),
+                answer(&keys, &[(-2, "d"), (2, "a"), (-4, "b")])
+            );
+            assert_eq!(
+                store.nearest(&(keys.at)(0), 4).expect("nearest"),
+                answer(&keys, &[(-2, "d"), (2, "a"), (-4, "b"), (4, "c")])
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_gives_the_lower_key_first_of_two_at_the_same_distance() {
+        nearest_gives_the_lower_of_two_keys_first(u64_numbers());
+        nearest_gives_the_lower_of_two_keys_first(i64_numbers());
+        nearest_gives_the_lower_of_two_keys_first(float_numbers());
+    }
+
+    fn nearest_finds_keys_wherever_they_are<K: NumberKey>(keys: NumberKeys<K>) {
+        // Four keys, and then two of them again. With a capacity of 100
+        // all six entries are in the open bucket; with 2 they are in three
+        // bucket files; with 4 the first four are in a bucket file and the
+        // two newer ones in the open bucket.
+        for (capacity, bucket_files, entries_in_memory) in [(100, 0, 6), (2, 3, 0), (4, 1, 2)] {
+            let folder = folder();
+            let store = open_keys::<K>(&folder, capacity);
+            write_numbers(
+                &store,
+                &keys,
+                &[
+                    (-4, Some("a")),
+                    (-1, Some("b")),
+                    (3, Some("c")),
+                    (6, Some("d")),
+                    (-1, Some("b again")),
+                    (6, Some("d again")),
+                ],
+            );
+            let stats = store.stats().expect("stats");
+            assert_eq!(stats.bucket_files, bucket_files);
+            assert_eq!(stats.entries_in_memory, entries_in_memory);
+            assert_eq!(
+                store.nearest(&(keys.at)(0), 1).expect("nearest"),
+                answer(&keys, &[(-1, "b again")]),
+                "capacity {capacity}"
+            );
+            assert_eq!(
+                store.nearest(&(keys.at)(0), 3).expect("nearest"),
+                answer(&keys, &[(-1, "b again"), (3, "c"), (-4, "a")]),
+                "capacity {capacity}"
+            );
+            assert_eq!(
+                store.nearest(&(keys.at)(0), 4).expect("nearest"),
+                answer(
+                    &keys,
+                    &[(-1, "b again"), (3, "c"), (-4, "a"), (6, "d again")]
+                ),
+                "capacity {capacity}"
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_finds_keys_in_the_open_buckets_in_bucket_files_and_in_both() {
+        nearest_finds_keys_wherever_they_are(u64_numbers());
+        nearest_finds_keys_wherever_they_are(i64_numbers());
+        nearest_finds_keys_wherever_they_are(float_numbers());
+    }
+
+    fn nearest_leaves_out_a_deleted_key<K: NumberKey>(keys: NumberKeys<K>) {
+        // The put of the key of 1 is in the first bucket file, which holds
+        // the keys of -5 and 1, so the key of 0 is inside its range: its
+        // distance is the lowest there is. The delete is further away:
+        // first in the open bucket, and after one more put in the second
+        // bucket file, which holds the keys of 1 and 9.
+        let folder = folder();
+        let store = open_keys::<K>(&folder, 2);
+        write_numbers(&store, &keys, &[(-5, Some("a")), (1, Some("b")), (1, None)]);
+        assert_eq!(store.stats().expect("stats").entries_in_memory, 1);
+        assert_eq!(
+            store.nearest(&(keys.at)(0), 1).expect("nearest"),
+            answer(&keys, &[(-5, "a")])
+        );
+        assert_eq!(
+            store.nearest(&(keys.at)(0), 2).expect("nearest"),
+            answer(&keys, &[(-5, "a")])
+        );
+
+        write_numbers(&store, &keys, &[(9, Some("c"))]);
+        let stats = store.stats().expect("stats");
+        assert_eq!((stats.bucket_files, stats.entries_in_memory), (2, 0));
+        assert_eq!(
+            store.nearest(&(keys.at)(0), 1).expect("nearest"),
+            answer(&keys, &[(-5, "a")])
+        );
+        assert_eq!(
+            store.nearest(&(keys.at)(0), 2).expect("nearest"),
+            answer(&keys, &[(-5, "a"), (9, "c")])
+        );
+        // The deleted key itself is searched.
+        assert_eq!(
+            store.nearest(&(keys.at)(1), 1).expect("nearest"),
+            answer(&keys, &[(-5, "a")])
+        );
+    }
+
+    #[test]
+    fn nearest_never_gives_a_deleted_key_whose_put_is_in_a_nearer_bucket_file() {
+        nearest_leaves_out_a_deleted_key(u64_numbers());
+        nearest_leaves_out_a_deleted_key(i64_numbers());
+        nearest_leaves_out_a_deleted_key(float_numbers());
+    }
+
+    fn nearest_gives_a_key_put_again_after_a_delete<K: NumberKey>(keys: NumberKeys<K>) {
+        let folder = folder();
+        let store = open_keys::<K>(&folder, 2);
+        // The first put is in the first bucket file, the delete in the
+        // second, and the put after it in the open bucket.
+        write_numbers(
+            &store,
+            &keys,
+            &[
+                (1, Some("old")),
+                (4, Some("a")),
+                (1, None),
+                (8, Some("b")),
+                (1, Some("new")),
+            ],
+        );
+        let stats = store.stats().expect("stats");
+        assert_eq!((stats.bucket_files, stats.entries_in_memory), (2, 1));
+        assert_eq!(
+            store.nearest(&(keys.at)(0), 2).expect("nearest"),
+            answer(&keys, &[(1, "new"), (4, "a")])
+        );
+        // One more put, and the three entries of the key are in three
+        // bucket files.
+        write_numbers(&store, &keys, &[(20, Some("c"))]);
+        let stats = store.stats().expect("stats");
+        assert_eq!((stats.bucket_files, stats.entries_in_memory), (3, 0));
+        assert_eq!(
+            store.nearest(&(keys.at)(0), 2).expect("nearest"),
+            answer(&keys, &[(1, "new"), (4, "a")])
+        );
+        assert_eq!(
+            store.nearest(&(keys.at)(0), 9).expect("nearest"),
+            answer(&keys, &[(1, "new"), (4, "a"), (8, "b"), (20, "c")])
+        );
+    }
+
+    #[test]
+    fn nearest_gives_a_key_that_was_put_again_after_a_delete_with_its_newest_value() {
+        nearest_gives_a_key_put_again_after_a_delete(u64_numbers());
+        nearest_gives_a_key_put_again_after_a_delete(i64_numbers());
+        nearest_gives_a_key_put_again_after_a_delete(float_numbers());
+    }
+
+    fn nearest_takes_the_ends_of_the_key_type<K: NumberKey>(keys: NumberKeys<K>) {
+        let folder = folder();
+        let store = open_keys::<K>(&folder, 2);
+        let mut held = BTreeMap::new();
+        let check = |held: &BTreeMap<K, Vec<u8>>| {
+            for key in [&keys.lowest, &keys.highest, &(keys.at)(0)] {
+                for k in [1, 2, 4, 10] {
+                    assert_eq!(
+                        store.nearest(key, k).expect("nearest"),
+                        nearest_of(held, key, k),
+                        "{key:?} {k}"
+                    );
+                }
+            }
+        };
+        // Two bucket files and one key in the open bucket.
+        for number in [-6, -2, 1, 3, 9] {
+            let value = format!("v{number}").into_bytes();
+            store.put((keys.at)(number), &value).expect("put");
+            held.insert((keys.at)(number), value);
+        }
+        check(&held);
+        assert_eq!(
+            store.nearest(&keys.lowest, 1).expect("nearest"),
+            answer(&keys, &[(-6, "v-6")])
+        );
+
+        // And with the two ends themselves in the store.
+        for (key, value) in [(&keys.highest, b"highest"), (&keys.lowest, b"lowest!")] {
+            store.put(key.clone(), value).expect("put");
+            held.insert(key.clone(), value.to_vec());
+        }
+        check(&held);
+        assert_eq!(
+            store.nearest(&keys.lowest, 1).expect("nearest"),
+            [(keys.lowest.clone(), b"lowest!".to_vec())]
+        );
+        assert_eq!(
+            store.nearest(&keys.highest, 1).expect("nearest"),
+            [(keys.highest.clone(), b"highest".to_vec())]
+        );
+    }
+
+    #[test]
+    fn nearest_takes_the_lowest_and_the_highest_key_of_the_type() {
+        nearest_takes_the_ends_of_the_key_type(u64_numbers());
+        nearest_takes_the_ends_of_the_key_type(i64_numbers());
+        nearest_takes_the_ends_of_the_key_type(float_numbers());
+    }
+
+    /// For a float key the highest key is infinity, which is as far from
+    /// every other key as from any: the lower keys come first.
+    #[test]
+    fn nearest_to_an_infinity_gives_the_lowest_keys_first() {
+        let keys = float_numbers();
+        let folder = folder();
+        let store = open_keys::<FloatKey>(&folder, 2);
+        write_numbers(
+            &store,
+            &keys,
+            &[(3, Some("a")), (-2, Some("b")), (7, Some("c"))],
+        );
+        for end in [&keys.lowest, &keys.highest] {
+            assert_eq!(
+                store.nearest(end, 2).expect("nearest"),
+                answer(&keys, &[(-2, "b"), (3, "a")])
+            );
+        }
+    }
+
+    fn nearest_reads_the_files_around_the_key<K: NumberKey>(keys: NumberKeys<K>) {
+        let folder = folder();
+        let store = open_keys::<K>(&folder, 10);
+        for number in 0..1_000 {
+            let value = format!("v{number}");
+            store.put((keys.at)(number), value.as_bytes()).expect("put");
+        }
+        // A hundred bucket files: the first holds the keys of 0 to 9, the
+        // next those of 10 to 19, and so on.
+        let before = store.counts();
+        assert_eq!(before.bucket_files, 100);
+        assert_eq!(before.files_read_by_nearest, 0);
+
+        // The ten nearest keys are those of 495 to 504, in two files. The
+        // file of 500 to 509 holds the key, and the one of 490 to 499 is
+        // at the distance of 1. The next, of 510 to 519, is further away
+        // than the key of 495, the last of the answer, and is not read.
+        let found = store.nearest(&(keys.at)(500), 10).expect("nearest");
+        let numbers = [500, 499, 501, 498, 502, 497, 503, 496, 504, 495];
+        let expected: Vec<(K, Vec<u8>)> = numbers
+            .iter()
+            .map(|number| ((keys.at)(*number), format!("v{number}").into_bytes()))
+            .collect();
+        assert_eq!(found, expected);
+        let after = store.counts();
+        assert_eq!(after.files_read_by_nearest, 2);
+        assert_eq!(after.files_read_by_get, 0);
+        assert_eq!(after.files_read_by_scan, 0);
+
+        // One key: the file that holds it, and no other.
+        let found = store.nearest(&(keys.at)(205), 1).expect("nearest");
+        assert_eq!(found, answer(&keys, &[(205, "v205")]));
+        assert_eq!(store.counts().files_read_by_nearest, 3);
+
+        // The key of 209 and the key of 210 are in two files, each at the
+        // distance of the other key.
+        let found = store.nearest(&(keys.at)(209), 2).expect("nearest");
+        assert_eq!(found, answer(&keys, &[(209, "v209"), (208, "v208")]));
+        assert_eq!(store.counts().files_read_by_nearest, 5);
+
+        // The count starts again when the store is opened.
+        store.close().expect("close");
+        let store = open_keys::<K>(&folder, 10);
+        assert_eq!(store.counts().files_read_by_nearest, 0);
+        assert_eq!(
+            store.nearest(&(keys.at)(500), 10).expect("nearest"),
+            expected
+        );
+        assert_eq!(store.counts().files_read_by_nearest, 2);
+    }
+
+    #[test]
+    fn nearest_reads_only_the_bucket_files_around_the_key_and_counts_them() {
+        nearest_reads_the_files_around_the_key(u64_numbers());
+        nearest_reads_the_files_around_the_key(i64_numbers());
+        nearest_reads_the_files_around_the_key(float_numbers());
+    }
+
+    /// The open buckets are looked into from the one that owns the key
+    /// outwards, and the answer is right whichever of them hold the keys.
+    #[test]
+    fn nearest_finds_the_keys_of_several_open_buckets() {
+        let folder = folder();
+        let store = open_with_buckets(&folder, 4, 8);
+        let mut held = BTreeMap::new();
+        // 61 is not a multiple of the capacity, so entries stay in memory.
+        for step in 0..61u64 {
+            let key = (step * 37) % 101;
+            let value = format!("v{step}").into_bytes();
+            store.put(key, &value).expect("put");
+            held.insert(key, value);
+        }
+        for key in [5u64, 40, 77] {
+            store.delete(key).expect("delete");
+            held.remove(&key);
+        }
+        let stats = store.stats().expect("stats");
+        assert_eq!(stats.open_buckets, 8);
+        assert!(stats.entries_in_memory > 0);
+        for key in (0..=110).chain([u64::MAX]) {
+            for k in [1, 2, 5, 30, 100] {
+                assert_eq!(
+                    store.nearest(&key, k).expect("nearest"),
+                    nearest_of(&held, &key, k),
+                    "{key} {k}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nearest_returns_the_error_of_a_bucket_file_it_cannot_read() {
+        let folder = folder();
+        let store = open_with_capacity(&folder, 2);
+        for key in [10u64, 20, 30, 40, 25] {
+            store.put(key, format!("v{key}").as_bytes()).expect("put");
+        }
+        // bucket-000001 holds 10 to 20, bucket-000002 holds 30 to 40, and 25
+        // is in the open bucket.
+        std::fs::remove_file(folder.path().join("bucket-000002")).expect("remove the file");
+        // A search that stops before the missing file still works.
+        assert_eq!(
+            store.nearest(&12, 2).expect("nearest"),
+            pairs(&[(10, "v10"), (20, "v20")])
+        );
+        // One that needs it returns the error, as a scan does.
+        assert!(matches!(store.nearest(&38, 1), Err(Error::BucketFile(_))));
+        assert!(matches!(
+            store.scan(range(38, 38)),
+            Err(Error::BucketFile(_))
+        ));
+    }
+
+    #[test]
+    fn nearest_gives_the_store_of_the_moment_it_took_its_view() {
+        let folder = folder();
+        let store = open_with_buckets(&folder, 2, 4);
+        for key in [10u64, 20, 30] {
+            store.put(key, b"first").expect("put");
+        }
+        // The keys 10 and 20 are in a bucket file, the key 30 is in memory.
+        assert_eq!(store.counts().bucket_files, 1);
+        let view = store.nearest_snapshot(&22, 3);
+
+        // Flushes, splits of ranges and a nearer key: every key is put
+        // again or deleted.
+        store.delete(20).expect("delete");
+        for key in [10u64, 30, 22, 21, 23, 24, 25, 26] {
+            store.put(key, b"later").expect("put");
+        }
+        assert!(store.state().open.count() > 1);
+        assert!(store.counts().bucket_files > 3);
+
+        // The second step reads the files of the first, and gives the
+        // store as it was then.
+        assert_eq!(
+            store.read_nearest(view, &22, 3).expect("read the files"),
+            pairs(&[(20, "first"), (30, "first"), (10, "first")])
+        );
+        assert_eq!(store.counts().files_read_by_nearest, 1);
+        // A search that starts now gives the store of now.
+        assert_eq!(
+            store.nearest(&22, 3).expect("nearest"),
+            pairs(&[(22, "later"), (21, "later"), (23, "later")])
+        );
+    }
+
+    #[test]
+    fn nearest_runs_while_other_threads_write_and_read() {
+        let folder = folder();
+        let store = open_with_buckets(&folder, 4, 4);
+        // The keys below 1,000 are there before the threads start and are
+        // never written again. The writer puts keys from 2,000 up.
+        for key in 0..200u64 {
+            store.put(key, &key.to_le_bytes()).expect("put");
+        }
+        let expected: Vec<(u64, Vec<u8>)> = [100u64, 99, 101, 98, 102]
+            .iter()
+            .map(|key| (*key, key.to_le_bytes().to_vec()))
+            .collect();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for key in 2_000..2_400u64 {
+                    store.put(key, &key.to_le_bytes()).expect("put");
+                    if key % 7 == 0 {
+                        store.delete(key - 3).expect("delete");
+                    }
+                }
+            });
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        assert_eq!(store.nearest(&100, 5).expect("nearest"), expected);
+                        // Near the keys that are written: every answer is
+                        // in the order of the distance, with the value of
+                        // its key.
+                        let found = store.nearest(&2_200, 8).expect("nearest");
+                        let distances: Vec<u64> =
+                            found.iter().map(|(key, _)| key.abs_diff(2_200)).collect();
+                        assert!(distances.is_sorted(), "{found:?}");
+                        for (key, value) in &found {
+                            assert_eq!(value, &key.to_le_bytes());
+                        }
+                        assert_eq!(
+                            store.get(&50).expect("get"),
+                            Some(50u64.to_le_bytes().to_vec())
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(store.nearest(&100, 5).expect("nearest"), expected);
     }
 }

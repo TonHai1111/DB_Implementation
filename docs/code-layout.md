@@ -9,9 +9,10 @@ modules, `interval`, `bucket`, `bucket_file`, `interval_index`, `log`,
 keeps its open buckets in, and
 `key`, the key types of milestone 4, which the other six use, with the
 distance between two number keys and the buckets of the range index nearest
-first, which nothing uses yet, the `local`
+first, which the store's search for the nearest keys uses, the `local`
 crate with a `Store` that takes a key type, has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
+gives the k keys nearest to a key when its keys are numbers,
 counts the bucket files it reads, keeps its data across a clean close, writes
 every bucket file and list under a temporary name first and removes leftover
 temporary files when it is opened, adds every put and delete to a log before
@@ -52,6 +53,8 @@ and a test of the check of a folder with a store of text keys and one of
 floating-point keys,
 and a test of the open buckets of the engine with text keys and with
 floating-point keys,
+and a test of the k nearest keys of a store, for the three key types that
+are numbers,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -356,14 +359,33 @@ local/
   Cargo.toml
   src/
     lib.rs         declares the modules and the public API; exports
-                   Interval, Key, KeyType and FloatKey from pli-engine,
-                   so a user of the store needs only this crate
+                   Interval, Key, KeyType, FloatKey and NumberKey from
+                   pli-engine, so a user of the store needs only this
+                   crate
     store.rs       Store<K>, a store of keys of any type K that is a
                    Key; Store alone is Store<u64>: open, open_with,
                    open_existing, open_existing_with, put, delete, get,
-                   scan, counts, stats, close; put and delete take a
+                   scan, counts, stats, close, and nearest for a K that
+                   is a NumberKey; put and delete take a
                    key, get takes a reference to one, and scan takes an
-                   Interval<K> and returns the keys as K; a new store
+                   Interval<K> and returns the keys as K; nearest takes
+                   a reference to a key and a number k and returns the
+                   k keys of the store nearest to the key, each with
+                   its value, nearest first and of two at the same
+                   distance the lower key first, never a deleted key,
+                   and a key put again with its newest value; under
+                   the lock of the state it copies the entries of the
+                   open buckets that can matter, from the open bucket
+                   that owns the key outwards, and takes the index as
+                   it is, which the state keeps in an Arc for this;
+                   then, without a lock, it reads the bucket files in
+                   the order of IntervalIndex::nearest_first and stops
+                   when it has k keys and the next file is further
+                   away than the last of them; a store of String keys
+                   has no nearest, a call does not compile, and the
+                   documentation of nearest says so, and why, with an
+                   example that must not compile, which `cargo test`
+                   checks; a new store
                    gets the key type of the Store that made it, and its
                    log, its store list and its bucket files are written
                    with that key type; open fails with
@@ -385,7 +407,8 @@ local/
                    an entry like a put, and get and scan leave out a key
                    whose newest entry is a delete; scan returns
                    the entries of a key range, sorted by key, one per key;
-                   Counts: the bucket files read by get and by scan, the
+                   Counts: the bucket files read by get, by scan and by
+                   nearest, the
                    bucket files on disk, the log records that open
                    applied, and the times the log was written to and
                    forced to disk for a write; a put or a delete adds its record to the log,
@@ -434,7 +457,7 @@ local/
                    thread its own result; a group holds no more writes
                    for one open bucket than the bucket has room for, and
                    when its write to the log fails, each of its records
-                   is added again alone; a get or a scan copies what it needs from memory
+                   is added again alone; a get, a scan or a nearest copies what it needs from memory
                    under the lock of the state and reads the bucket files
                    without a lock, so it gives the store of one moment;
                    the section on threads in the documentation of Store
@@ -977,6 +1000,18 @@ e2e/
                        reopen; then the folder is opened as a store of u64
                        keys, which fails with Error::WrongKeyType, and no
                        file of the folder has changed
+    store_nearest.rs   the portable store asked for the k nearest keys,
+                       with u64 keys, with i64 keys and with FloatKey
+                       keys: a small bucket capacity and four open
+                       buckets, thousands of puts, deletes and puts again
+                       from a fixed seed, and the whole answer of
+                       nearest, keys, values and order, checked against
+                       a sorted map for many keys and several values of
+                       k from the seed, again after a close and a
+                       reopen; a second test puts keys in ascending
+                       order and checks that one search for 10 keys adds
+                       fewer to files_read_by_nearest than a tenth of
+                       the bucket files of the store
     log.rs             the log of the engine as a store will use it, with
                        u64 keys, with text keys and with floating-point
                        keys: add records in several writes, read them
