@@ -31,8 +31,10 @@ buckets as column files, under the names in the list of a table folder below.
 
 The columnar database, `pli-columnar`, keeps a table in one folder: its
 description, its rows as column files, and the table's list, which says
-which column files belong to which projection, and its log. The four files
-so far are `table-description`, version 1, `table-list`, version 1, the
+which column files belong to which projection, the row numbers of its
+deleted rows, and its log. The five files
+so far are `table-description`, version 1, `table-list`, version 1,
+`deleted-rows`, version 1, the
 column files, version 1, and `log`, a log of the engine of version 2. A
 full bucket is written as a column file when it fills. The rows of the open
 buckets are in memory until a save point writes them as column files too,
@@ -44,15 +46,26 @@ as it was at its last save point, and then puts every row of the log into
 every projection. So a table that is dropped without a close, or whose
 program crashed, opens with every row whose insert was confirmed.
 
+A delete changes no column file: it puts the row number of the row onto
+the table's list of deleted rows, which is in memory and which every query
+skips. Every delete is added to the log before it is confirmed, as one
+delete record for each deleted row. A save point writes the whole list of
+deleted rows as the file `deleted-rows`, before it writes the table's
+list. `Table::open` reads that file and then the deletes of the log, so it
+has every delete that was confirmed. A folder without the file has no
+deleted rows.
+
 | File | What it holds | Format version | Described in |
 | ---- | ------------- | -------------- | ------------ |
 | `table-description` | The description the table was made with: after the marker `PLITABLE` and the format version, the columns in their order, each with its name and the number of its type, and the projections, each with its name, the names of its columns and the name of its indexed column. A name is its length, a `u32`, and its bytes in UTF-8. A CRC-32 of every byte before it is at the end. It is written once, by `Table::create`, and never changed. | 1 is written and read. | `columnar/src/description_file.rs` (`pli_columnar::description_file`) |
 | `table-list` | The table's list, the state of the table at its last save point: after the marker `PLITLIST` and the format version, the next row number, the number of the next column file, and for every projection, in the order of the description, its column files, each with its number and its lowest and highest indexed value, and the starts of its open buckets, the lowest value of every open bucket but the first. Every number is little-endian, and an indexed value is the bytes `Key::write_to` of the engine writes: 8 bytes for an `int` or a `float`, and the length, a `u32`, and the bytes of a `text`. A CRC-32 of every byte before it is at the end. A save point writes it, in place of the list of the save point before: `Table::close` makes one, and the table makes one by itself when its log has grown large. A table that never made a save point has none: its rows are in its log. | 1 is written and read. | `columnar/src/table_list.rs` (`pli_columnar::table_list`) |
-| `log` | The log of the table: one record for every row that was inserted since the last save point, added to its end before the insert is confirmed. It is a log of the engine with `u64` keys. A record is a put: its key is the row number, its sequence number is not used and is 0, and its value is the values of all columns of the row, in the order of the columns of the description. One value is one byte, 0 for a missing value or the number of its column type, 1 for `int`, 2 for `float` and 3 for `text`, and then the value: 8 bytes for an `int`, the `i64`; 8 bytes for a `float`, its bits as a `u64`; and for a `text` its length in bytes, a `u64`, and its bytes in UTF-8. Every number is little-endian. A row is one record, so a row that a crash cut short is left out whole. A list of rows given to `Table::insert_rows` is added with one write. A save point starts the log again, empty, so a table that was closed has a log with no record. `Table::create` makes the file, and so does a `Table::open` that finds none. | 2 is written, with the key type `u64`. The log of a table was never written in version 1. | `engine/src/log.rs` for the file and its records, and `columnar/src/row_bytes.rs` (`pli_columnar::row_bytes`) for the row in a record |
+| `deleted-rows` | The row numbers of the deleted rows of the table at its last save point: after the marker `PLIDELET` and the format version, the number of rows, a `u64`, and the row numbers, each a `u64`, in ascending order, no number twice. Every number is little-endian. A CRC-32 of every byte before it is at the end. A save point writes it, in place of the file of the save point before, and before it writes the table's list. A table that never made a save point has none, and a folder without the file has no deleted rows. | 1 is written and read. | `columnar/src/deleted_rows.rs` (`pli_columnar::deleted_rows`) |
+| `log` | The log of the table: one record for every row that was inserted and one for every row that was deleted since the last save point, added to its end before the insert or the delete is confirmed. It is a log of the engine with `u64` keys. The record of a deleted row is a delete record of the engine's log: its key is the row number of the deleted row, its sequence number is not used and is 0, and it holds nothing else. The records of all rows that one call of `Table::delete_rows` or `Table::delete` deletes are added with one write, and a call that deletes nothing writes nothing. The record of an inserted row is a put: its key is the row number, its sequence number is not used and is 0, and its value is the values of all columns of the row, in the order of the columns of the description. One value is one byte, 0 for a missing value or the number of its column type, 1 for `int`, 2 for `float` and 3 for `text`, and then the value: 8 bytes for an `int`, the `i64`; 8 bytes for a `float`, its bits as a `u64`; and for a `text` its length in bytes, a `u64`, and its bytes in UTF-8. Every number is little-endian. A row is one record, so a row that a crash cut short is left out whole. A list of rows given to `Table::insert_rows` is added with one write. A save point starts the log again, empty, so a table that was closed has a log with no record. `Table::create` makes the file, and so does a `Table::open` that finds none. | 2 is written, with the key type `u64`. The log of a table was never written in version 1. | `engine/src/log.rs` for the file and its records, and `columnar/src/row_bytes.rs` (`pli_columnar::row_bytes`) for the row in a put record and for what a delete record holds |
 | `lock` | Nothing. The file is empty: the table holds a lock of the operating system on it while it is open, so that one program at a time uses the folder. | None: it has no bytes. | `columnar/src/table.rs` (`pli_columnar::table`) |
 | `columns-000001`, `columns-000002`, ... | A column file of the engine, as above: the rows of one bucket of one projection, a full one or one that held rows at a save point, with the row numbers and every column of the projection in its order, the rows in the order of their indexed value and then of their row numbers. The number has six digits and goes up by one for every file of the table, whichever projection it belongs to. The table's list says which projection that is. A column file that the list does not name was written after the last save point: it is removed when the table is opened, and is never read. Its rows are in the log, which holds every row since that save point, and come back from there. | 1 is written and read. | `engine/src/column_file.rs`, and `columnar/src/projection_rows.rs` for what a table puts into it |
 | `columns-000001.tmp`, ... | A column file that is being written. It gets its real name when it is complete. One that a crash left is removed when the table is opened, and is never read. | That of the file it becomes. | `engine/src/column_file.rs` |
 | `table-list.tmp` | A table's list that is being written. It gets its real name when it is complete. One that a crash left is removed when the table is opened, and is never read. | That of the file it becomes. | `columnar/src/table_list.rs` |
+| `deleted-rows.tmp` | A file of deleted rows that is being written. It gets its real name when it is complete. One that a crash left is removed when the table is opened, and is never read. | That of the file it becomes. | `columnar/src/deleted_rows.rs` |
 | `table-description.tmp` | A description that is being written. It gets its real name when it is complete. One that is next to a description is removed when the table is opened. | That of the file it becomes. | `columnar/src/description_file.rs` |
 
 `columnar/src/table.rs` describes the folder as a whole: which file is
@@ -61,9 +74,12 @@ and changes nothing in the folder, on a list it cannot use, with a
 `TableListError` for a wrong marker, an unknown version, a wrong checksum, a
 cut end, or a content that does not fit the description, on a column
 file that the list names and that is not in the folder, with an error that
-names the file, on a log it cannot use, with the `LogError` of the engine
+names the file, on a file `deleted-rows` it cannot use, with a
+`DeletedRowsError` for a wrong marker, an unknown version, a wrong
+checksum, a cut end, or row numbers that are not in ascending order, on a
+log it cannot use, with the `LogError` of the engine
 for a wrong marker, an unknown version or another key type than `u64`, and
-on a record of the log that is not a row of the table's description, with
+on a put record of the log that is not a row of the table's description, with
 an error that names the row number. A damaged or half-written end of the
 log is no error: it is left out and cut off, as the log of a store is.
 
@@ -79,8 +95,8 @@ a store file uses the byte order of the machine (`to_ne_bytes`,
 `from_ne_bytes`) or a number whose size is that of the machine (a `usize`
 written as it is): a length is written as a `u64`, or as a `u32` in the log.
 `e2e/tests/portable_bytes.rs` checks the source of `pli-engine`,
-`pli-local` and `pli-columnar`, the column file, the description file and
-the list of a table included, for this: a number that is read is a `u32`, a `u64` or an `i64`,
+`pli-local` and `pli-columnar`, the column file, the description file, the
+list of a table and the file of its deleted rows included, for this: a number that is read is a `u32`, a `u64` or an `i64`,
 and nothing else, an `f64` read from bytes as it is included, is accepted.
 
 ## The rule for a change of a format

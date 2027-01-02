@@ -3,11 +3,13 @@
 //! table at a time. Rows are inserted into it and read back from every
 //! projection, a range query gives the rows of a range, and a table that
 //! was closed is opened with its rows. A table that is dropped without a
-//! close is opened with its rows too: they come back from its log.
+//! close is opened with its rows too: they come back from its log. Rows
+//! are deleted, by their row numbers and by a query, and stay deleted.
 
 use pli_columnar::{
-    ColumnType, Counts, Description, DescriptionError, End, Error, LogError, Options, Projection,
-    Query, QueryError, Row, RowError, Table, TableColumn, TableListError, Value,
+    ColumnType, Counts, DeletedRowsError, Description, DescriptionError, End, Error, LogError,
+    Options, Projection, Query, QueryError, Row, RowError, Table, TableColumn, TableListError,
+    Value,
 };
 
 fn description() -> Description {
@@ -200,6 +202,7 @@ fn a_table_that_is_closed_is_opened_with_its_rows() {
             files_read_by_select: 0,
             column_bytes_read_by_select: 0,
             rows_from_log: 0,
+            deleted_rows: 0,
         }
     );
     assert!(folder.path().join("columns-000004").exists());
@@ -220,6 +223,7 @@ fn a_table_that_is_closed_is_opened_with_its_rows() {
             files_read_by_select: 0,
             column_bytes_read_by_select: 0,
             rows_from_log: 0,
+            deleted_rows: 0,
         }
     );
     assert_eq!(table.rows_of("by_id").expect("rows"), by_id);
@@ -441,4 +445,89 @@ fn a_log_that_cannot_be_used_and_a_limit_of_0_are_refused() {
     std::fs::write(&log, &sound).expect("write");
     let table = Table::open(folder.path()).expect("open");
     assert_eq!(table.counts().rows_from_log, 1);
+}
+
+#[test]
+fn rows_are_deleted_by_their_numbers_and_by_a_query_and_stay_deleted() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let options = Options {
+        bucket_rows: 2,
+        max_open_buckets: 2,
+        ..Options::default()
+    };
+    let table = Table::create_with(folder.path(), description(), options).expect("create");
+    for (id, price, name) in [
+        (7, 1.5, "pen"),
+        (3, 0.25, "cup"),
+        (7, 9.0, "ink"),
+        (5, 2.0, "pad"),
+        (4, 4.0, "cap"),
+    ] {
+        table
+            .insert(&[Value::Int(id), Value::Float(price), text(name)])
+            .expect("insert");
+    }
+    let numbers = |table: &Table, projection: &str| -> Vec<u64> {
+        let rows = table.rows_of(projection).expect("rows");
+        rows.iter().map(|row| row.number).collect()
+    };
+
+    // By row numbers: a number no row has, and one that is given twice
+    // or was deleted before, is not counted.
+    assert_eq!(table.delete_rows(&[2, 9, 2]).expect("delete"), 1);
+    assert_eq!(table.delete_rows(&[2, 0]).expect("delete"), 0);
+    assert_eq!(numbers(&table, "by_id"), [5, 4, 1, 3]);
+    assert_eq!(numbers(&table, "by_price"), [1, 4, 5, 3]);
+    // By a query: the rows with a price from 2 to 4, in every projection.
+    let query = Query::new("price")
+        .low(End::Included(Value::Float(2.0)))
+        .high(End::Included(Value::Float(4.0)));
+    assert_eq!(table.delete(&query).expect("delete"), 2);
+    assert_eq!(numbers(&table, "by_id"), [1, 3]);
+    assert_eq!(table.select(&query).expect("select"), []);
+    assert_eq!(table.counts().deleted_rows, 3);
+    // A query that `select` refuses is refused, and deletes nothing.
+    let error = table.delete(&Query::new("name")).expect_err("not indexed");
+    assert!(
+        matches!(error, Error::Query(QueryError::NotIndexed { .. })),
+        "{error:?}"
+    );
+    assert_eq!(numbers(&table, "by_price"), [1, 3]);
+
+    // Dropped without a close, the deletes come back from the log. A row
+    // that equals a deleted one is a new row.
+    drop(table);
+    let table = Table::open_with(folder.path(), options).expect("open");
+    assert_eq!(numbers(&table, "by_id"), [1, 3]);
+    let again = table
+        .insert(&[Value::Int(3), Value::Float(0.25), text("cup")])
+        .expect("insert");
+    assert_eq!(again, 6);
+    assert_eq!(numbers(&table, "by_id"), [6, 1, 3]);
+    // Closed, they are in the file `deleted-rows`.
+    table.close().expect("close");
+    assert!(folder.path().join("deleted-rows").exists());
+    let table = Table::open_with(folder.path(), options).expect("open");
+    assert_eq!(table.counts().deleted_rows, 3);
+    assert_eq!(numbers(&table, "by_id"), [6, 1, 3]);
+    assert_eq!(numbers(&table, "by_price"), [6, 1, 3]);
+
+    // A file of deleted rows that was changed is refused.
+    drop(table);
+    let file = folder.path().join("deleted-rows");
+    let mut bytes = std::fs::read(&file).expect("read");
+    bytes[20] ^= 0x01;
+    std::fs::write(&file, &bytes).expect("write");
+    let error = Table::open_with(folder.path(), options).expect_err("a changed file");
+    assert!(
+        matches!(
+            error,
+            Error::DeletedRows(DeletedRowsError::ChecksumMismatch)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "the file of the deleted rows: the checksum of the file does not fit its bytes"
+    );
 }

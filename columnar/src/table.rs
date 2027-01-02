@@ -6,7 +6,8 @@
 //! [`Table::insert_rows`] insert rows, [`Table::rows_of`] reads a
 //! projection back whole, and [`Table::select`] answers a [`Query`]: the
 //! rows of one projection whose indexed value is in a range, with the
-//! columns the query names.
+//! columns the query names. [`Table::delete_rows`] deletes rows by their
+//! row numbers, and [`Table::delete`] the rows a [`Query`] selects.
 //!
 //! # The folder
 //!
@@ -27,10 +28,15 @@
 //!   save point. The module `table_list` has its format. A save point
 //!   writes it, under the temporary name `table-list.tmp` first. A table
 //!   that never made a save point has none.
-//! - `log`: the log of the table, with every row that was inserted since
-//!   the last save point. It is a log of the engine with `u64` keys, and
-//!   the module `row_bytes` says what a record holds. `create` makes it,
-//!   and so does an `open` that finds none.
+//! - `deleted-rows`: the row numbers of the deleted rows of the table at
+//!   its last save point. The module `deleted_rows` has its format. A
+//!   save point writes it, under the temporary name `deleted-rows.tmp`
+//!   first, before it writes the table's list. A table that never made a
+//!   save point has none.
+//! - `log`: the log of the table, with every row that was inserted and
+//!   every delete of a row since the last save point. It is a log of the
+//!   engine with `u64` keys, and the module `row_bytes` says what a record
+//!   holds. `create` makes it, and so does an `open` that finds none.
 //!
 //! `create` makes a table only in a folder that is empty or not there yet:
 //! a folder with a table, or with any other file or folder in it, is
@@ -48,6 +54,18 @@
 //! value, and writes a bucket that is full into the folder as one column
 //! file. The module `projection_rows` has the details.
 //!
+//! # Deleted rows
+//!
+//! A delete puts the row number of the row onto the table's list of
+//! deleted rows, and changes nothing else: no column file, no open bucket
+//! and no entry of an index. The table keeps the list in memory, whole,
+//! and [`Table::select`] and [`Table::rows_of`] leave the rows on it out,
+//! in every projection, whether a row is in a column file or in an open
+//! bucket. The list only grows. A row number is never given a second
+//! time: a row that is inserted after a delete gets a new one, also when
+//! its values equal those of a deleted row. [`Counts::deleted_rows`] says
+//! how many rows are deleted.
+//!
 //! # The log
 //!
 //! The rows of the open buckets are in memory only, so every row is also
@@ -58,9 +76,16 @@
 //! with one write. With [`Options::sync_writes`] the log is forced to
 //! disk before the insert returns.
 //!
+//! The list of deleted rows is in memory too, so every delete is also
+//! written to the log before it is confirmed: one delete record for each
+//! deleted row, with the row number as its key. [`Table::delete_rows`]
+//! and [`Table::delete`] add the records of all rows of one call with
+//! one write, and with [`Options::sync_writes`] the log is forced to disk
+//! before the call returns. A call that deletes nothing writes nothing.
+//!
 //! So a table that is dropped without a close, or whose program crashes,
-//! loses no row whose insert returned: the next open puts the rows of the
-//! log back. A row is one record, and a record that is cut short or
+//! loses no row whose insert returned and no delete that returned: the
+//! next open puts the rows and the deletes of the log back. A row is one record, and a record that is cut short or
 //! damaged is left out whole, so after a crash a row is in every
 //! projection or in none.
 //!
@@ -68,16 +93,21 @@
 //!
 //! Nothing in a column file says which projection it belongs to. A save
 //! point writes every open bucket that holds rows as a column file,
-//! forces the column files written since the last save point to disk, and
-//! then writes the table's list: the next row number, the number of the
+//! forces the column files written since the last save point to disk,
+//! writes the row numbers of the deleted rows as the file `deleted-rows`,
+//! and then writes the table's list: the next row number, the number of the
 //! next column file, and for every projection its column files with their
 //! ranges of indexed values and the starts of its open buckets. The list
 //! is forced to disk, and the folder after it. Every row is in a column
-//! file of every projection then, so the log is started again, empty.
+//! file of every projection then, and every delete in the file
+//! `deleted-rows`, so the log is started again, empty. The file of the
+//! deleted rows is written before the list: a crash between the two
+//! leaves the log as it was, and the deletes of the log are put onto the
+//! rows of the file again, which changes nothing.
 //!
 //! [`Table::close`] makes a save point. The table makes one by itself
-//! when the log has grown large: an insert whose write takes the log past
-//! [`Options::max_log_bytes`] makes one before it returns. And
+//! when the log has grown large: an insert or a delete whose write takes
+//! the log past [`Options::max_log_bytes`] makes one before it returns. And
 //! [`Table::open_with`] makes one with [`Options::sync_writes`] when the
 //! log held records, which may never have reached the disk.
 //!
@@ -85,20 +115,25 @@
 //! save point: every row, in every projection, with its row number; empty
 //! open buckets with the same starts; and the next row number and file
 //! number where they were. It reads no column file for that. A folder
-//! with a description and no list is an empty table. Then it puts every
+//! with a description and no list is an empty table. It reads the file
+//! `deleted-rows` for the deleted rows of that save point; a folder
+//! without the file has none. Then it puts every delete of the log onto
+//! the list of deleted rows, and every
 //! row of the log into every projection, with the row number of its
 //! record, as an insert does, and the next row gets a number one above the
 //! highest there is. A damaged or half-written end of the log is left out
 //! and cut off, as the log of the engine does it. A record with a row
 //! number below the next row number of the list is left out too: a crash
 //! between the writing of the list and the emptying of the log leaves
-//! such records, and their rows are in the column files of the list.
+//! such records, and their rows are in the column files of the list. The
+//! next row number is also above every deleted row number, so that no
+//! row ever gets the number of a deleted row.
 //!
 //! Every file but the log is written under a temporary name first and
 //! renamed, so a crash never leaves a half-written file under a real
 //! name. What a crash can leave, `open` removes, after it has found the
 //! folder sound: a file with a temporary name, `table-list.tmp`,
-//! `table-description.tmp` or the name of a column file with `.tmp` at
+//! `deleted-rows.tmp`, `table-description.tmp` or the name of a column file with `.tmp` at
 //! the end; and a column file that the list does not name, which was
 //! written after the last save point: its rows are in the log, which
 //! holds every row since that save point, and come back from there. Only
@@ -108,9 +143,12 @@
 //! `open` fails, and changes nothing in the folder, when the list cannot
 //! be used, with [`Error::TableList`], when the list names a column file
 //! that is not in the folder, with [`Error::MissingColumnFile`], which
-//! names the file, when the log cannot be used, with a wrong marker, an
+//! names the file, when the file of the deleted rows cannot be used, with
+//! a wrong marker, an unknown version, a wrong checksum, a cut end or row
+//! numbers that are not in ascending order, with [`Error::DeletedRows`],
+//! when the log cannot be used, with a wrong marker, an
 //! unknown version or another key type than `u64`, with [`Error::Log`],
-//! and when a record of the log is not a row of the table's description,
+//! and when a put record of the log is not a row of the table's description,
 //! with [`Error::LogRecord`], which names the row number.
 //!
 //! # Several threads
@@ -140,6 +178,7 @@
 //! removed it could take it away from under a table that had just locked
 //! it.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -147,11 +186,12 @@ use std::sync::{Mutex, MutexGuard};
 
 use pli_engine::{read_log, LogError, LogRecord, LogWriter};
 
+use crate::deleted_rows::{self, read_deleted_rows, write_deleted_rows};
 use crate::description_file::{self, read_description, write_description};
 use crate::projection_rows::{
     column_file_name, column_file_number, is_column_file_name, ProjectionRows, SelectCounts,
 };
-use crate::row_bytes::{row_number_of, row_of_record, row_record};
+use crate::row_bytes::{delete_record, row_number_of, row_of_record, row_record};
 use crate::table_list::{self, read_table_list, write_table_list, TableList};
 use crate::{
     Description, End, Error, LogRecordError, Options, Projection, Query, QueryError, RangeEnd, Row,
@@ -185,6 +225,9 @@ pub struct Counts {
     /// of the table before. It is 0 for a table that was closed, and for
     /// one that was just made.
     pub rows_from_log: u64,
+    /// The rows of the table that are deleted: the row numbers on its
+    /// list of deleted rows.
+    pub deleted_rows: u64,
 }
 
 /// A table that is open on a folder. See the top of this module.
@@ -200,9 +243,11 @@ pub struct Table {
     /// The log of the table. Its lock is taken only while the lock of the
     /// state is held.
     log: Mutex<Log>,
-    /// The size of the log past which an insert makes a save point.
+    /// The size of the log past which an insert or a delete makes a save
+    /// point.
     max_log_bytes: u64,
-    /// Whether an insert forces the log to disk before it returns.
+    /// Whether an insert or a delete forces the log to disk before it
+    /// returns.
     sync_writes: bool,
     /// The rows that `open` put back from the log.
     rows_from_log: u64,
@@ -216,17 +261,18 @@ pub struct Table {
 struct Log {
     /// The writer of the file `log`.
     writer: LogWriter<u64>,
-    /// Whether a forcing of the log to disk failed. No row is taken after
-    /// that: the log on disk may have a hole where the record of that
-    /// insert is, and a record behind a hole would be lost with it.
+    /// Whether a forcing of the log to disk failed. No row and no delete
+    /// is taken after that: the log on disk may have a hole where the
+    /// record of that write is, and a record behind a hole would be lost
+    /// with it.
     not_forced: bool,
     /// Makes the next forcing of the log to disk fail.
     #[cfg(test)]
     fail_next_sync: bool,
-    /// The times the log was written to for an insert.
+    /// The times the log was written to for an insert or a delete.
     #[cfg(test)]
     writes: u64,
-    /// The times the log was forced to disk for an insert.
+    /// The times the log was forced to disk for an insert or a delete.
     #[cfg(test)]
     forcings: u64,
 }
@@ -284,6 +330,8 @@ struct State {
     next_file_at_save_point: u64,
     /// What `select` has read since the table was opened.
     select_counts: SelectCounts,
+    /// The row numbers of the deleted rows. It only grows.
+    deleted: BTreeSet<u64>,
 }
 
 impl State {
@@ -317,10 +365,13 @@ impl State {
             let path = folder.join(column_file_name(number));
             OpenOptions::new().write(true).open(path)?.sync_all()?;
         }
+        // Before the list: see the top of this module.
+        write_deleted_rows(folder, &self.deleted)?;
         write_table_list(folder, &self.list())?;
         sync_folder(folder)?;
         self.next_file_at_save_point = self.next_file;
-        // Every row of the log is in a column file of the list now.
+        // Every row of the log is in a column file of the list now, and
+        // every delete in the file of the deleted rows.
         log.clear()?;
         Ok(())
     }
@@ -418,8 +469,9 @@ impl Table {
     /// Opens the table in `folder`, with the default [`Options`].
     ///
     /// The table has every row whose insert returned, in every
-    /// projection, with its row number, whether the table before was
-    /// closed, dropped, or its program crashed.
+    /// projection, with its row number, and every delete that returned,
+    /// whether the table before was closed, dropped, or its program
+    /// crashed.
     ///
     /// First the table is made as it was at its last save point: its open
     /// buckets have the starts they had, and the next row and the next
@@ -429,8 +481,8 @@ impl Table {
     /// row gets the row number 1.
     ///
     /// What a crash can leave in the folder is removed: a file with a
-    /// temporary name, which is `table-list.tmp`, `table-description.tmp`
-    /// or the name of a column file with `.tmp` at the end, and a column
+    /// temporary name, which is `table-list.tmp`, `deleted-rows.tmp`,
+    /// `table-description.tmp` or the name of a column file with `.tmp` at the end, and a column
     /// file that the list does not name. A file with any other name
     /// stays, and so does every folder.
     ///
@@ -441,7 +493,13 @@ impl Table {
     /// half-written end of the log is left out and cut off, and a record
     /// with a row number below the next row number of the list is left
     /// out: its row is in the column files of the list.
-    /// [`Counts::rows_from_log`] says how many rows were put back. The log
+    /// [`Counts::rows_from_log`] says how many rows were put back.
+    ///
+    /// The deleted rows are those of the file `deleted-rows`, which the
+    /// last save point wrote, and those of the delete records of the log.
+    /// A folder without the file has no deleted rows at its save point.
+    /// The next row number is above every deleted row number.
+    /// The log
     /// is not emptied: the next save point does that. Only with
     /// [`Options::sync_writes`] and a log that holds records does the open
     /// make that save point itself: see [`Table::open_with`].
@@ -453,11 +511,15 @@ impl Table {
     /// [`Error::TableList`] when the table's list cannot be used or does
     /// not fit the description, and with [`Error::MissingColumnFile`],
     /// which names the file, when the list names a column file that is not
-    /// in the folder. Fails with [`Error::Log`] when the log cannot be
+    /// in the folder. Fails with [`Error::DeletedRows`] when the file
+    /// `deleted-rows` cannot be used: its marker is wrong, its version is
+    /// unknown, its checksum does not fit, its end is cut off, or its row
+    /// numbers are not in ascending order. Fails with [`Error::Log`] when
+    /// the log cannot be
     /// used: its marker is wrong, its version is unknown, or it holds keys
     /// of another key type than `u64`. Fails with [`Error::LogRecord`],
-    /// which names the row number, when a record of the log is not a row
-    /// of the table's description. Nothing in the folder is changed then.
+    /// which names the row number, when a put record of the log is not a
+    /// row of the table's description. Nothing in the folder is changed then.
     pub fn open(folder: impl AsRef<Path>) -> Result<Table, Error> {
         Table::open_with(folder, Options::default())
     }
@@ -471,8 +533,8 @@ impl Table {
     ///
     /// With [`Options::sync_writes`] the folder is forced to disk, which
     /// makes the name of the log file last. And when the log held
-    /// records, the open makes a save point after it put their rows back
-    /// and before the table takes a row: the records of the table before
+    /// records, the open makes a save point after it put their rows and
+    /// deletes back and before the table takes a row or a delete: the records of the table before
     /// may never have reached the disk, a forcing of the log now does not
     /// say that they have, and a new record behind them would be lost
     /// with them. After the save point the rows are in column files that
@@ -520,6 +582,9 @@ impl Table {
                 return Err(Error::MissingColumnFile(name));
             }
         }
+        // The deleted rows of the last save point. The deletes of the log
+        // are added to them below.
+        let mut deleted = read_deleted_rows(folder)?;
         // The rows of the log, each with its row number, in the order of
         // the log. A folder with no log has none.
         let log_path = folder.join(LOG_FILE_NAME);
@@ -534,11 +599,20 @@ impl Table {
             let row = row_number_of(record);
             let values = row_of_record(&description, record)
                 .and_then(|values| {
-                    check_row(&description, &indexed, &values).map_err(LogRecordError::Row)?;
+                    if let Some(values) = &values {
+                        check_row(&description, &indexed, values).map_err(LogRecordError::Row)?;
+                    }
                     Ok(values)
                 })
                 .map_err(|error| Error::LogRecord { row, error })?;
-            logged.push((row, values));
+            match values {
+                Some(values) => logged.push((row, values)),
+                // A delete. One that is in the file already changes
+                // nothing.
+                None => {
+                    deleted.insert(row);
+                }
+            }
         }
         // The folder is sound. Only now is anything in it changed.
         remove_leftover_files(folder, &named)?;
@@ -561,6 +635,14 @@ impl Table {
             state.put(folder, *row, values)?;
             table.rows_from_log += 1;
         }
+        // No row gets the number of a deleted row. Without this a power
+        // cut could give one: the file of the deleted rows is forced to
+        // disk, and without `sync_writes` the rows of the log before it
+        // are not, so the file can name rows that are lost.
+        if let Some(&highest) = deleted.last() {
+            state.next_row = state.next_row.max(highest.saturating_add(1));
+        }
+        state.deleted = deleted;
         if options.sync_writes && !records.is_empty() {
             // The records of the table before may not be on disk, and
             // forcing the log now does not say that they are. After the
@@ -575,7 +657,8 @@ impl Table {
     /// says it was at its last save point, and empty with no list. The
     /// list was read with `description`. The kind of every projection is
     /// chosen here, from the description. `log` is the open log of the
-    /// table: its rows are not put into the table here.
+    /// table: its rows are not put into the table here, and the table
+    /// has no deleted rows yet.
     fn new(
         folder: &Path,
         description: Description,
@@ -612,6 +695,7 @@ impl Table {
                 projections,
                 next_file_at_save_point: next_file,
                 select_counts: SelectCounts::default(),
+                deleted: BTreeSet::new(),
             }),
             log: Mutex::new(Log::new(log)),
             max_log_bytes: options.max_log_bytes,
@@ -680,10 +764,10 @@ impl Table {
         Ok(row_number)
     }
 
-    /// Forces the log to disk for the rows that were just added to it,
+    /// Forces the log to disk for the records that were just added to it,
     /// when the table was opened with [`Options::sync_writes`]. Does
     /// nothing without it. After a forcing that failed the table takes no
-    /// more rows.
+    /// more rows and no more deletes.
     fn force_log(&self, log: &mut Log) -> io::Result<()> {
         if !self.sync_writes {
             return Ok(());
@@ -786,7 +870,10 @@ impl Table {
         rows: &[Vec<Value>],
         records: &[LogRecord<u64>],
     ) -> Result<Vec<u64>, Error> {
+        // The deleted rows play no part, and are not copied.
+        let deleted = std::mem::take(&mut state.deleted);
         let mut with_the_list = state.clone();
+        with_the_list.deleted = deleted;
         let inserted: Result<Vec<u64>, Error> = rows
             .iter()
             .map(|values| with_the_list.insert(&self.folder, values))
@@ -814,6 +901,7 @@ impl Table {
                     // later file gets it. `open` removes the file.
                     state.next_file = with_the_list.next_file;
                 }
+                state.deleted = with_the_list.deleted;
                 Err(error)
             }
         }
@@ -823,7 +911,7 @@ impl Table {
     /// column files and from its open buckets: the row number and the
     /// values of all columns of the projection, in their order. The rows
     /// are sorted by the indexed value, and rows with equal values by
-    /// their row numbers.
+    /// their row numbers. A row that was deleted is left out.
     ///
     /// Fails with [`Error::UnknownProjection`] when the table has no
     /// projection with this name, and with [`Error::ColumnFile`] when a
@@ -835,7 +923,8 @@ impl Table {
             .iter()
             .position(|one| one.name() == projection)
             .ok_or_else(|| Error::UnknownProjection(projection.to_string()))?;
-        self.state().projections[at].rows(&self.folder)
+        let state = self.state();
+        state.projections[at].rows(&self.folder, &state.deleted)
     }
 
     /// Counts of the table.
@@ -851,6 +940,7 @@ impl Table {
             files_read_by_select: state.select_counts.files,
             column_bytes_read_by_select: state.select_counts.bytes,
             rows_from_log: self.rows_from_log,
+            deleted_rows: state.deleted.len() as u64,
         }
     }
 
@@ -861,7 +951,8 @@ impl Table {
     /// the projection in their order. The rows are in the order of the
     /// indexed value, lowest first, and rows with equal values in the
     /// order of their row numbers. Rows in column files and rows in open
-    /// buckets are in the answer alike.
+    /// buckets are in the answer alike. A row that was deleted is in no
+    /// answer.
     ///
     /// The index of the projection gives the column files whose range of
     /// indexed values overlaps the range of the query, and no other file
@@ -884,14 +975,113 @@ impl Table {
         let State {
             projections,
             select_counts,
+            deleted,
             ..
         } = &mut *state;
         projections[projection].select(
             &self.folder,
             (&query.low, &query.high),
             &wanted,
+            deleted,
             select_counts,
         )
+    }
+
+    /// Deletes the rows with the row numbers `row_numbers`. Returns how
+    /// many rows it deleted. A number that no row of the table has, and
+    /// the number of a row that is already deleted, are not counted and
+    /// are no error, and a number that is given twice counts once.
+    ///
+    /// A deleted row is in no answer of [`Table::select`] and
+    /// [`Table::rows_of`] after this, in any projection. The delete puts
+    /// the row number onto the table's list of deleted rows and changes
+    /// no column file. The row number is not given again: a row that is
+    /// inserted later gets a new one, also when its values equal those of
+    /// a deleted row.
+    ///
+    /// The delete is added to the log of the table before this returns:
+    /// one delete record for each deleted row, whose key is the row
+    /// number, in ascending order, and the records of all rows with one
+    /// write. With [`Options::sync_writes`] the log is forced to disk too.
+    /// So a table that is dropped or whose program crashes after this
+    /// returned has the rows deleted when it is opened again. A call that
+    /// deletes no row writes nothing. When the write took the log past
+    /// [`Options::max_log_bytes`], a save point is made before this
+    /// returns.
+    ///
+    /// Fails with [`Error::Io`] when the records cannot be added to the
+    /// log: no row is deleted then. Fails with [`Error::Io`] when the
+    /// save point cannot be made, and, with [`Options::sync_writes`],
+    /// when the log cannot be forced to disk: the rows are deleted then,
+    /// in the table and in the log. After a forcing that failed, by an
+    /// insert or by a delete, the table takes no more deletes and no more
+    /// rows: this fails with [`Error::LogNotForced`] and changes nothing,
+    /// until the table is opened again.
+    pub fn delete_rows(&self, row_numbers: &[u64]) -> Result<u64, Error> {
+        let mut state = self.state();
+        self.delete_numbers(&mut state, row_numbers)
+    }
+
+    /// Deletes every row that `query` selects: the rows of one projection
+    /// whose indexed value is in the range of the query, as
+    /// [`Table::select`] finds them. A query with no range deletes every
+    /// row of the table. The rows are deleted as [`Table::delete_rows`]
+    /// deletes them, from every projection, with one write to the log.
+    /// Returns how many rows it deleted.
+    ///
+    /// The columns the query names play no part. Of the column files
+    /// whose range overlaps the range of the query, the indexed column is
+    /// read, and the row numbers when a row is in the range; what is read
+    /// is not counted in [`Counts::files_read_by_select`] and
+    /// [`Counts::column_bytes_read_by_select`].
+    ///
+    /// A query that [`Table::select`] refuses is refused here with the
+    /// same [`Error::Query`], one with a named column that is refused
+    /// too, and no row is deleted. Fails with [`Error::ColumnFile`] when
+    /// a column file cannot be read, and no row is deleted. Fails as
+    /// [`Table::delete_rows`] does.
+    pub fn delete(&self, query: &Query) -> Result<u64, Error> {
+        let (projection, _) = self.check_query(query).map_err(Error::Query)?;
+        let mut state = self.state();
+        let selected = state.projections[projection].select(
+            &self.folder,
+            (&query.low, &query.high),
+            &[],
+            &state.deleted,
+            &mut SelectCounts::default(),
+        )?;
+        let row_numbers: Vec<u64> = selected.iter().map(|row| row.number).collect();
+        self.delete_numbers(&mut state, &row_numbers)
+    }
+
+    /// Deletes the rows with the row numbers `row_numbers` from the state
+    /// of the table, whose lock the caller holds: see
+    /// [`Table::delete_rows`].
+    fn delete_numbers(&self, state: &mut State, row_numbers: &[u64]) -> Result<u64, Error> {
+        let mut log = self.log();
+        if log.not_forced {
+            return Err(Error::LogNotForced);
+        }
+        // Every number from 1 to below the next row number is the number
+        // of a row, and no other number is.
+        let rows: BTreeSet<u64> = row_numbers
+            .iter()
+            .copied()
+            .filter(|number| (1..state.next_row).contains(number))
+            .filter(|number| !state.deleted.contains(number))
+            .collect();
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let records: Vec<LogRecord<u64>> = rows.iter().map(|&row| delete_record(row)).collect();
+        log.append(&records)?;
+        // The records are in the log, so the rows are deleted in the
+        // table too, whether the log can be forced to disk or not.
+        let count = rows.len() as u64;
+        state.deleted.extend(rows);
+        self.force_log(&mut log)?;
+        self.save_point_when_the_log_is_large(state, &mut log)?;
+        Ok(count)
     }
 
     /// Checks a query against the description of the table. Returns the
@@ -991,13 +1181,14 @@ impl Table {
 
     /// Closes the table, and gives up the lock on its folder. It makes a
     /// save point: every open bucket that holds rows is written as a
-    /// column file, then the table's list is written into the folder as
-    /// the file `table-list` and forced to disk, and then the log is
-    /// started again, empty.
+    /// column file, then the row numbers of the deleted rows are written
+    /// as the file `deleted-rows`, then the table's list is written into
+    /// the folder as the file `table-list` and forced to disk, and then
+    /// the log is started again, empty.
     ///
     /// A table that is dropped gives up the lock too, and writes nothing:
-    /// the rows since its last save point are in its log, and
-    /// [`Table::open`] puts them back.
+    /// the rows and the deletes since its last save point are in its log,
+    /// and [`Table::open`] puts them back.
     ///
     /// Fails with [`Error::Io`] when a file cannot be written. The table is
     /// closed then too, and opens with every row it had: the log was not
@@ -1092,7 +1283,9 @@ fn remove_leftover_files(folder: &Path, named: &[u64]) -> io::Result<()> {
             // the list does not name.
             column_file_number(name).is_none_or(|number| named.binary_search(&number).is_err())
         } else {
-            name == table_list::TEMPORARY_FILE_NAME || name == description_file::TEMPORARY_FILE_NAME
+            name == table_list::TEMPORARY_FILE_NAME
+                || name == deleted_rows::TEMPORARY_FILE_NAME
+                || name == description_file::TEMPORARY_FILE_NAME
         };
         if is_leftover && entry.file_type()?.is_file() {
             fs::remove_file(entry.path())?;
@@ -1169,7 +1362,7 @@ fn folder_above(path: &Path) -> &Path {
 mod tests {
     use super::*;
     use crate::table_list::{KeyedList, ProjectionList};
-    use crate::{ColumnType, DescriptionFileError, TableColumn, TableListError};
+    use crate::{ColumnType, DeletedRowsError, DescriptionFileError, TableColumn, TableListError};
     use pli_engine::{open_column_file, ColumnValue};
 
     /// A table of one projection.
@@ -1212,6 +1405,7 @@ mod tests {
             files_read_by_select: 0,
             column_bytes_read_by_select: 0,
             rows_from_log: 0,
+            deleted_rows: 0,
         }
     }
 
@@ -2381,7 +2575,13 @@ mod tests {
         typed_table(folder.path(), 2, 4).close().expect("close");
         assert_eq!(
             names(folder.path()),
-            ["lock", "log", "table-description", "table-list"]
+            [
+                "deleted-rows",
+                "lock",
+                "log",
+                "table-description",
+                "table-list"
+            ]
         );
         let list = list_in(folder.path());
         assert_eq!((list.next_row, list.next_file), (1, 1));
@@ -2418,7 +2618,16 @@ mod tests {
         // in the order of the projections, and no file is left under a
         // temporary name.
         let mut expected: Vec<String> = (1..=9).map(column_file_name).collect();
-        expected.extend(["lock", "log", "table-description", "table-list"].map(String::from));
+        expected.extend(
+            [
+                "deleted-rows",
+                "lock",
+                "log",
+                "table-description",
+                "table-list",
+            ]
+            .map(String::from),
+        );
         assert_eq!(names(folder.path()), expected);
         assert_eq!(
             rows_of_file(&folder.path().join("columns-000004")),
@@ -2479,9 +2688,12 @@ mod tests {
         let before = table.state().list();
         let files = names(folder.path());
         table.close().expect("close");
-        // The close writes no column file, only the list.
+        // The close writes no column file, only the file of the deleted
+        // rows and the list.
         let mut with_the_list = files.clone();
+        with_the_list.push("deleted-rows".to_string());
         with_the_list.push("table-list".to_string());
+        with_the_list.sort();
         assert_eq!(names(folder.path()), with_the_list);
         assert_eq!(list_in(folder.path()), before);
 
@@ -2681,7 +2893,12 @@ mod tests {
         }
         table.close().expect("close");
         assert_eq!(column_files(folder).len(), 6);
-        for name in ["columns-000007", "columns-000008.tmp", "table-list.tmp"] {
+        for name in [
+            "columns-000007",
+            "columns-000008.tmp",
+            "table-list.tmp",
+            "deleted-rows.tmp",
+        ] {
             fs::write(folder.join(name), b"left").expect("write");
         }
     }
@@ -2926,6 +3143,7 @@ mod tests {
                 "columns-000004",
                 "columns-000005",
                 "columns-000006",
+                "deleted-rows",
                 "lock",
                 "log",
                 "notes.txt",
@@ -2988,7 +3206,13 @@ mod tests {
         let mut expected: Vec<String> = kept
             .iter()
             .chain(&folders)
-            .chain(&["lock", "log", "table-description", "table-list"])
+            .chain(&[
+                "deleted-rows",
+                "lock",
+                "log",
+                "table-description",
+                "table-list",
+            ])
             .map(|name| name.to_string())
             .collect();
         expected.sort();
@@ -3832,7 +4056,10 @@ mod tests {
                     value: crate::row_bytes::row_to_bytes(values),
                 }
             );
-            assert_eq!(row_of_record(&typed(), &records[at]).as_ref(), Ok(values));
+            assert_eq!(
+                row_of_record(&typed(), &records[at]),
+                Ok(Some(values.clone()))
+            );
         }
         assert_eq!(table.log().writes, 3);
         // A refused row is not in the log.
@@ -3988,7 +4215,16 @@ mod tests {
         // column file, with its four rows, and the table's list.
         assert_eq!(table.counts(), no_select(3));
         let mut expected: Vec<String> = (1..=3).map(column_file_name).collect();
-        expected.extend(["lock", "log", "table-description", "table-list"].map(String::from));
+        expected.extend(
+            [
+                "deleted-rows",
+                "lock",
+                "log",
+                "table-description",
+                "table-list",
+            ]
+            .map(String::from),
+        );
         assert_eq!(names(folder.path()), expected);
         let list = list_in(folder.path());
         assert_eq!((list.next_row, list.next_file), (5, 4));
@@ -4324,13 +4560,6 @@ mod tests {
                     column: "price".to_string(),
                 }),
             ),
-            (
-                LogRecord::Delete {
-                    key: 4,
-                    sequence: 0,
-                },
-                LogRecordError::Delete,
-            ),
         ];
         for (record, expected) in cases {
             let folder = tempfile::tempdir().expect("a temporary folder");
@@ -4644,5 +4873,718 @@ mod tests {
         assert_eq!(folder_above(Path::new("data/table")), Path::new("data"));
         assert_eq!(folder_above(Path::new("/table")), Path::new("/"));
         assert_eq!(folder_above(Path::new("/")), Path::new("."));
+    }
+
+    /// The row numbers of the rows a table `typed` has, in ascending
+    /// order. Every projection has the same rows, through `rows_of` and
+    /// through `select`.
+    fn live(table: &Table) -> Vec<u64> {
+        let mut of_each = typed_rows(table).into_iter().map(|rows| {
+            let mut numbers = numbers_of(&rows);
+            numbers.sort_unstable();
+            numbers
+        });
+        let first = of_each.next().expect("a projection");
+        for other in of_each {
+            assert_eq!(other, first);
+        }
+        first
+    }
+
+    /// The bytes of every column file of a folder, by name.
+    fn column_file_bytes(folder: &Path) -> Vec<(String, Vec<u8>)> {
+        column_files(folder)
+            .into_iter()
+            .map(|name| {
+                let bytes = fs::read(folder.join(&name)).expect("read");
+                (name, bytes)
+            })
+            .collect()
+    }
+
+    /// The bytes of a file `deleted-rows` with these row numbers, in this
+    /// order.
+    fn deleted_rows_file(rows: &[u64]) -> Vec<u8> {
+        let mut bytes = b"PLIDELET".to_vec();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(rows.len() as u64).to_le_bytes());
+        for row in rows {
+            bytes.extend_from_slice(&row.to_le_bytes());
+        }
+        let checksum = pli_engine::crc32(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    fn deleted_in(folder: &Path) -> Vec<u64> {
+        let rows = read_deleted_rows(folder).expect("read the deleted rows");
+        rows.into_iter().collect()
+    }
+
+    fn delete(row: u64) -> LogRecord<u64> {
+        LogRecord::Delete {
+            key: row,
+            sequence: 0,
+        }
+    }
+
+    #[test]
+    fn a_row_is_deleted_from_an_open_bucket_and_from_a_column_file() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        for id in 1..=5 {
+            table
+                .insert(&typed_row(id, "a", id as f64))
+                .expect("insert");
+        }
+        // The rows 1 to 4 are in column files, and row 5 is in an open
+        // bucket of every projection.
+        assert_eq!(table.counts(), no_select(6));
+        let in_files: Vec<u64> = column_files(folder.path())
+            .iter()
+            .flat_map(|name| rows_of_file(&folder.path().join(name)))
+            .map(|row| row.number)
+            .collect();
+        assert!(in_files.contains(&2) && !in_files.contains(&5));
+        let before = column_file_bytes(folder.path());
+        let all = typed_rows(&table);
+
+        assert_eq!(table.delete_rows(&[5]).expect("delete"), 1);
+        assert_eq!(live(&table), [1, 2, 3, 4]);
+        assert_eq!(table.delete_rows(&[2]).expect("delete"), 1);
+        assert_eq!(live(&table), [1, 3, 4]);
+        assert_eq!(table.counts().deleted_rows, 2);
+        assert_eq!(table.counts().column_files, 6);
+        // The other rows are as they were, in every projection.
+        let without: Vec<Vec<Row>> = all
+            .iter()
+            .map(|rows| {
+                let kept = rows.iter().filter(|row| ![2, 5].contains(&row.number));
+                kept.cloned().collect()
+            })
+            .collect();
+        assert_eq!(typed_rows(&table), without);
+        // A range and named columns leave the deleted rows out too.
+        let query = Query::new("id")
+            .low(End::Included(Value::Int(2)))
+            .columns(["note"]);
+        assert_eq!(
+            table.select(&query).expect("select"),
+            [row(3, [text("note 3")]), row(4, [text("note 4")])]
+        );
+        // No column file was changed, and none was written.
+        assert_eq!(column_file_bytes(folder.path()), before);
+        // The rows are still in their files: a delete changes no file.
+        table.close().expect("close");
+        let mut in_files: Vec<u64> = column_files(folder.path())
+            .iter()
+            .flat_map(|name| rows_of_file(&folder.path().join(name)))
+            .map(|row| row.number)
+            .collect();
+        in_files.sort_unstable();
+        in_files.dedup();
+        assert_eq!(in_files, [1, 2, 3, 4, 5]);
+        assert_eq!(column_file_bytes(folder.path())[..6], before[..]);
+    }
+
+    #[test]
+    fn a_number_no_row_has_one_given_twice_and_one_deleted_before_are_not_counted() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        // A table with no row has no row to delete.
+        assert_eq!(table.delete_rows(&[1]).expect("delete"), 0);
+        assert_eq!(table.delete_rows(&[]).expect("delete"), 0);
+        for id in 1..=5 {
+            table
+                .insert(&typed_row(id, "a", id as f64))
+                .expect("insert");
+        }
+        // No row has the number 0, 6 or the highest number there is.
+        assert_eq!(table.delete_rows(&[0, 6, u64::MAX]).expect("delete"), 0);
+        assert_eq!(table.counts().deleted_rows, 0);
+        assert_eq!(live(&table), [1, 2, 3, 4, 5]);
+        // Given twice, it is deleted once.
+        assert_eq!(table.delete_rows(&[3, 3, 7, 3]).expect("delete"), 1);
+        assert_eq!(live(&table), [1, 2, 4, 5]);
+        // Deleted before, it is not counted again.
+        assert_eq!(table.delete_rows(&[3]).expect("delete"), 0);
+        assert_eq!(table.delete_rows(&[4, 3, 1, 0, 4]).expect("delete"), 2);
+        assert_eq!(live(&table), [2, 5]);
+        assert_eq!(table.counts().deleted_rows, 3);
+        // One record for each deleted row, and none for the others.
+        assert_eq!(
+            logged(folder.path())[5..],
+            [delete(3), delete(1), delete(4)]
+        );
+    }
+
+    #[test]
+    fn delete_with_a_range_of_several_rows_of_none_and_with_no_range() {
+        for bucket_rows in [4, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = queried_table(folder.path(), bucket_rows);
+            let before = column_file_bytes(folder.path());
+            // What a delete reads is not counted as read by `select`.
+            let delete = |query: &Query| {
+                let read = table.counts();
+                let deleted = table.delete(query).expect("delete");
+                let after = table.counts();
+                assert_eq!(after.files_read_by_select, read.files_read_by_select);
+                assert_eq!(
+                    after.column_bytes_read_by_select,
+                    read.column_bytes_read_by_select
+                );
+                deleted
+            };
+
+            // A range that holds several rows: the ids 4 to 7, on the
+            // float projection, with one end that is not included.
+            let query = Query::new("price")
+                .low(End::Included(Value::Float(2.0)))
+                .high(End::NotIncluded(Value::Float(4.0)));
+            let selected = numbers_of(&table.select(&query).expect("select"));
+            assert_eq!(selected, numbers_where(|id| (4..8).contains(&id)));
+            assert_eq!(selected.len(), 7);
+            assert_eq!(delete(&query), 7);
+            let mut expected = numbers_where(|id| !(4..8).contains(&id));
+            expected.sort_unstable();
+            assert_eq!(live(&table), expected);
+            assert_eq!(table.select(&query).expect("select"), []);
+            // The same rows are gone from the other projections.
+            let by_id = table.rows_of("by_id").expect("rows");
+            let ids: Vec<&Value> = by_id.iter().map(|row| &row.values[0]).collect();
+            assert_eq!(ids, [1, 2, 3, 8, 9, 10, 11].map(Value::Int).each_ref());
+
+            // A range that holds no row, and the same range again.
+            let none = Query::new("id")
+                .low(End::Included(Value::Int(20)))
+                .high(End::Included(Value::Int(30)));
+            assert_eq!(delete(&none), 0);
+            assert_eq!(delete(&query), 0);
+            let upside_down = Query::new("id")
+                .low(End::Included(Value::Int(9)))
+                .high(End::Included(Value::Int(1)));
+            assert_eq!(delete(&upside_down), 0);
+            assert_eq!(live(&table), expected);
+            assert_eq!(table.counts().deleted_rows, 7);
+
+            // A range on the text projection, and named columns, which
+            // play no part.
+            let query = Query::new("name")
+                .high(End::Included(text("name 02")))
+                .columns(["name"]);
+            assert_eq!(delete(&query), 2);
+            expected.retain(|number| ![2, 5].contains(number));
+            assert_eq!(live(&table), expected);
+
+            // No range: every row that is left.
+            assert_eq!(delete(&Query::new("id")), 5);
+            assert_eq!(live(&table), [] as [u64; 0]);
+            assert_eq!(table.counts().deleted_rows, 14);
+            assert_eq!(delete(&Query::new("price")), 0);
+
+            assert_eq!(column_file_bytes(folder.path()), before);
+        }
+    }
+
+    #[test]
+    fn delete_refuses_a_query_that_select_refuses_and_deletes_nothing() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = queried_table(folder.path(), 4);
+        let queries = [
+            Query::new("nothing"),
+            Query::new("note"),
+            Query::new("id").columns(["price"]),
+            Query::new("id").columns(["nothing"]),
+            Query::new("id").low(End::Included(Value::Float(1.0))),
+            Query::new("id").high(End::NotIncluded(Value::Missing)),
+            Query::new("price").low(End::Included(Value::Float(f64::NAN))),
+        ];
+        let before = everything(&table, folder.path());
+        let log = log_len(folder.path());
+        for query in queries {
+            let by_select = table.select(&query).expect_err("a refused query");
+            let by_delete = table.delete(&query).expect_err("a refused query");
+            assert!(matches!(by_delete, Error::Query(_)), "{by_delete:?}");
+            assert_eq!(by_delete.to_string(), by_select.to_string());
+            match (by_select, by_delete) {
+                (Error::Query(one), Error::Query(other)) => assert_eq!(one, other),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(everything(&table, folder.path()), before);
+        assert_eq!(log_len(folder.path()), log);
+        assert_eq!(table.counts().deleted_rows, 0);
+    }
+
+    #[test]
+    fn a_delete_is_one_record_for_each_row_in_one_write_and_nothing_for_no_row() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_with_log(folder.path(), true, 1000, 1 << 20, false);
+        let rows: Vec<Vec<Value>> = (1..=6).map(|id| typed_row(id, "a", id as f64)).collect();
+        table.insert_rows(&rows).expect("insert");
+        assert_eq!(table.log().writes, 1);
+        let len = log_len(folder.path());
+
+        assert_eq!(table.delete_rows(&[5, 2, 9, 2, 4]).expect("delete"), 3);
+        assert_eq!(table.log().writes, 2);
+        // A delete whose key is the row number, in ascending order.
+        assert_eq!(
+            logged(folder.path())[6..],
+            [delete(2), delete(4), delete(5)]
+        );
+        // The length and the checksum, the kind, the key and the
+        // sequence number: 25 bytes each.
+        assert_eq!(log_len(folder.path()), len + 3 * 25);
+
+        // A call that deletes nothing writes nothing.
+        let len = log_len(folder.path());
+        assert_eq!(table.delete_rows(&[2, 4, 5, 0, 7]).expect("delete"), 0);
+        assert_eq!(table.delete_rows(&[]).expect("delete"), 0);
+        let none = Query::new("id").low(End::Included(Value::Int(50)));
+        assert_eq!(table.delete(&none).expect("delete"), 0);
+        assert_eq!(table.log().writes, 2);
+        assert_eq!(log_len(folder.path()), len);
+
+        // The rows of a query go into the log with one write too.
+        assert_eq!(table.delete(&Query::new("name")).expect("delete"), 3);
+        assert_eq!(table.log().writes, 3);
+        assert_eq!(
+            logged(folder.path())[9..],
+            [delete(1), delete(3), delete(6)]
+        );
+        // Without `sync_writes` the log was never forced to disk.
+        assert_eq!(table.log().forcings, 0);
+    }
+
+    #[test]
+    fn with_sync_writes_a_delete_forces_the_log_once_and_not_for_no_row() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_with_log(folder.path(), true, 1000, 1 << 20, true);
+        let rows: Vec<Vec<Value>> = (1..=6).map(|id| typed_row(id, "a", id as f64)).collect();
+        table.insert_rows(&rows).expect("insert");
+        assert_eq!(table.log().forcings, 1);
+        assert_eq!(table.delete_rows(&[1, 2, 3]).expect("delete"), 3);
+        assert_eq!(table.log().forcings, 2);
+        assert_eq!(table.delete_rows(&[1, 2, 3, 40]).expect("delete"), 0);
+        assert_eq!(table.log().forcings, 2);
+        let query = Query::new("id").high(End::Included(Value::Int(5)));
+        assert_eq!(table.delete(&query).expect("delete"), 2);
+        assert_eq!(table.log().forcings, 3);
+    }
+
+    #[test]
+    fn after_a_forcing_that_failed_the_table_takes_no_delete() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_with_log(folder.path(), true, 1000, 1 << 20, true);
+        for id in 1..=4 {
+            table
+                .insert(&typed_row(id, "a", id as f64))
+                .expect("insert");
+        }
+        table.log().fail_next_sync = true;
+        let error = table.delete_rows(&[2]).expect_err("a forcing that failed");
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+        // The record is in the log, so the row is deleted in the table.
+        assert_eq!(live(&table), [1, 3, 4]);
+        assert_eq!(logged(folder.path())[4..], [delete(2)]);
+        let len = log_len(folder.path());
+        let error = table.delete_rows(&[3]).expect_err("no more deletes");
+        assert!(matches!(error, Error::LogNotForced), "{error:?}");
+        let error = table
+            .delete(&Query::new("id"))
+            .expect_err("no more deletes");
+        assert!(matches!(error, Error::LogNotForced), "{error:?}");
+        let error = table
+            .insert(&typed_row(5, "a", 5.0))
+            .expect_err("no more rows");
+        assert!(matches!(error, Error::LogNotForced), "{error:?}");
+        assert_eq!(live(&table), [1, 3, 4]);
+        assert_eq!(log_len(folder.path()), len);
+        drop(table);
+
+        // The table that is opened again has the delete, and takes more.
+        let table = typed_with_log(folder.path(), false, 1000, 1 << 20, true);
+        assert_eq!(live(&table), [1, 3, 4]);
+        assert_eq!(deleted_in(folder.path()), [2]);
+        assert_eq!(table.delete_rows(&[3]).expect("delete"), 1);
+        assert_eq!(live(&table), [1, 4]);
+    }
+
+    #[test]
+    fn a_delete_that_takes_the_log_past_its_limit_makes_a_save_point() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        // Three rows are 231 bytes of the log, and a delete is 25.
+        let table = typed_with_log(folder.path(), true, 1000, 300, false);
+        for id in 1..=3 {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        assert_eq!(table.delete_rows(&[1, 2]).expect("delete"), 2);
+        assert_eq!(log_len(folder.path()), EMPTY_LOG_LEN + 3 * 77 + 2 * 25);
+        assert!(!folder.path().join("deleted-rows").exists());
+        assert_eq!(table.delete_rows(&[3]).expect("delete"), 1);
+        assert_eq!(log_len(folder.path()), EMPTY_LOG_LEN);
+        assert_eq!(deleted_in(folder.path()), [1, 2, 3]);
+        assert_eq!(list_in(folder.path()).next_row, 4);
+        assert_eq!(live(&table), [] as [u64; 0]);
+        drop(table);
+
+        let table = typed_with_log(folder.path(), false, 1000, 300, false);
+        assert_eq!(
+            table.counts(),
+            Counts {
+                deleted_rows: 3,
+                ..no_select(3)
+            }
+        );
+        assert_eq!(live(&table), [] as [u64; 0]);
+        assert_eq!(table.insert(&typed_row(1, "a", 1.0)).expect("insert"), 4);
+    }
+
+    #[test]
+    fn a_save_point_writes_the_deleted_rows_in_ascending_order() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        for id in 1..=9 {
+            table
+                .insert(&typed_row(id, "a", id as f64))
+                .expect("insert");
+        }
+        table.delete_rows(&[8, 3]).expect("delete");
+        table.delete_rows(&[5]).expect("delete");
+        table.close().expect("close");
+        assert_eq!(
+            fs::read(folder.path().join("deleted-rows")).expect("read"),
+            deleted_rows_file(&[3, 5, 8])
+        );
+        assert!(!folder.path().join("deleted-rows.tmp").exists());
+        assert_eq!(logged(folder.path()), []);
+
+        // A table with no deleted row writes a file with no row.
+        let other = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(other.path(), 2, 4);
+        table.insert(&typed_row(1, "a", 1.0)).expect("insert");
+        table.close().expect("close");
+        assert_eq!(
+            fs::read(other.path().join("deleted-rows")).expect("read"),
+            deleted_rows_file(&[])
+        );
+        let table = typed_reopened(other.path(), 2, 4);
+        assert_eq!(table.counts().deleted_rows, 0);
+        assert_eq!(live(&table), [1]);
+    }
+
+    #[test]
+    fn a_save_point_writes_the_deleted_rows_before_the_list() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        for id in 1..=3 {
+            table
+                .insert(&typed_row(id, "a", id as f64))
+                .expect("insert");
+        }
+        table.delete_rows(&[2]).expect("delete");
+        // The list cannot be written: a folder has its temporary name.
+        let blocker = folder.path().join("table-list.tmp");
+        fs::create_dir(&blocker).expect("make a folder");
+        table.close().expect_err("the list cannot be written");
+        // The file of the deleted rows was written before it, and the
+        // log was not emptied.
+        assert_eq!(deleted_in(folder.path()), [2]);
+        assert!(!folder.path().join("table-list").exists());
+        assert_eq!(logged(folder.path()).len(), 4);
+        fs::remove_dir(&blocker).expect("remove the folder");
+
+        // The delete is in the file and in the log: it is one delete.
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(live(&table), [1, 3]);
+        assert_eq!(table.counts().deleted_rows, 1);
+        assert_eq!(table.counts().rows_from_log, 3);
+        assert_eq!(table.insert(&typed_row(4, "a", 4.0)).expect("insert"), 4);
+    }
+
+    #[test]
+    fn deletes_that_are_only_in_the_log_are_there_after_a_drop_without_a_close() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = queried_table(folder.path(), 4);
+        assert_eq!(table.delete_rows(&[3, 14, 1]).expect("delete"), 3);
+        let query = Query::new("id").low(End::Included(Value::Int(10)));
+        assert_eq!(table.delete(&query).expect("delete"), 1);
+        let rows = typed_rows(&table);
+        let expected = live(&table);
+        assert_eq!(expected, [2, 4, 5, 6, 8, 9, 10, 11, 12, 13]);
+        drop(table);
+        // No save point was made: the deletes are in the log alone.
+        assert!(!folder.path().join("deleted-rows").exists());
+        assert!(!folder.path().join("table-list").exists());
+        assert_eq!(
+            logged(folder.path())[14..],
+            [delete(1), delete(3), delete(14), delete(7)]
+        );
+
+        for _ in 0..2 {
+            let table = typed_reopened(folder.path(), 4, 3);
+            assert_eq!(typed_rows(&table), rows);
+            assert_eq!(table.counts().deleted_rows, 4);
+            assert_eq!(table.counts().rows_from_log, 14);
+            // The open wrote no file of deleted rows.
+            assert!(!folder.path().join("deleted-rows").exists());
+        }
+        let table = typed_reopened(folder.path(), 4, 3);
+        // A row that was deleted before the drop is not deleted again.
+        assert_eq!(table.delete_rows(&[3, 2]).expect("delete"), 1);
+        table.close().expect("close");
+        assert_eq!(deleted_in(folder.path()), [1, 2, 3, 7, 14]);
+        let table = typed_reopened(folder.path(), 4, 3);
+        assert_eq!(table.counts().rows_from_log, 0);
+        assert_eq!(live(&table), [4, 5, 6, 8, 9, 10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn deletes_in_the_file_and_in_the_log_are_there_together() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = queried_table(folder.path(), 4);
+        assert_eq!(table.delete_rows(&[2, 9]).expect("delete"), 2);
+        table.close().expect("close");
+        assert_eq!(deleted_in(folder.path()), [2, 9]);
+        let file = fs::read(folder.path().join("deleted-rows")).expect("read");
+
+        // After the close: a delete of a row in a column file, a new row,
+        // and a delete of that row, all in the log alone.
+        let table = typed_reopened(folder.path(), 4, 3);
+        assert_eq!(table.counts().deleted_rows, 2);
+        assert_eq!(table.delete_rows(&[2, 5]).expect("delete"), 1);
+        assert_eq!(table.insert(&queried_row(20)).expect("insert"), 15);
+        assert_eq!(table.insert(&queried_row(21)).expect("insert"), 16);
+        assert_eq!(table.delete_rows(&[16]).expect("delete"), 1);
+        let rows = typed_rows(&table);
+        drop(table);
+        assert_eq!(
+            fs::read(folder.path().join("deleted-rows")).expect("read"),
+            file
+        );
+        assert_eq!(
+            logged(folder.path()),
+            [
+                delete(5),
+                row_record(15, &queried_row(20)),
+                row_record(16, &queried_row(21)),
+                delete(16),
+            ]
+        );
+
+        let table = typed_reopened(folder.path(), 4, 3);
+        assert_eq!(typed_rows(&table), rows);
+        assert_eq!(live(&table), [1, 3, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(table.counts().deleted_rows, 4);
+        assert_eq!(table.counts().rows_from_log, 2);
+        assert_eq!(table.delete_rows(&[2, 5, 9, 16]).expect("delete"), 0);
+        table.close().expect("close");
+        assert_eq!(deleted_in(folder.path()), [2, 5, 9, 16]);
+        let table = typed_reopened(folder.path(), 4, 3);
+        assert_eq!(typed_rows(&table), rows);
+    }
+
+    #[test]
+    fn the_highest_row_was_deleted_and_the_next_row_gets_a_new_number() {
+        // After a close, after a drop, and after a drop that follows a
+        // close.
+        for (close_before, close_after) in [(false, true), (false, false), (true, false)] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = typed_table(folder.path(), 2, 4);
+            for id in 1..=5 {
+                table
+                    .insert(&typed_row(id, "a", id as f64))
+                    .expect("insert");
+            }
+            let table = if close_before {
+                table.close().expect("close");
+                typed_reopened(folder.path(), 2, 4)
+            } else {
+                table
+            };
+            assert_eq!(table.delete_rows(&[5, 4]).expect("delete"), 2);
+            if close_after {
+                table.close().expect("close");
+            } else {
+                drop(table);
+            }
+
+            let table = typed_reopened(folder.path(), 2, 4);
+            assert_eq!(live(&table), [1, 2, 3]);
+            // A row with the values of the deleted row 5 is a new row.
+            assert_eq!(table.insert(&typed_row(5, "a", 5.0)).expect("insert"), 6);
+            assert_eq!(live(&table), [1, 2, 3, 6]);
+            assert_eq!(
+                table
+                    .select(&Query::new("id").low(End::Included(Value::Int(5))))
+                    .expect("select"),
+                [row(6, [Value::Int(5), text("note 5")])]
+            );
+            drop(table);
+            let table = typed_reopened(folder.path(), 2, 4);
+            assert_eq!(live(&table), [1, 2, 3, 6]);
+            assert_eq!(table.insert(&typed_row(5, "a", 5.0)).expect("insert"), 7);
+        }
+    }
+
+    #[test]
+    fn a_row_inserted_after_a_delete_gets_a_new_row_number() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        assert_eq!(table.insert(&typed_row(1, "a", 1.0)).expect("insert"), 1);
+        assert_eq!(table.delete_rows(&[1]).expect("delete"), 1);
+        assert_eq!(table.insert(&typed_row(1, "a", 1.0)).expect("insert"), 2);
+        assert_eq!(table.delete(&Query::new("id")).expect("delete"), 1);
+        let numbers = table
+            .insert_rows(&[typed_row(1, "a", 1.0), typed_row(1, "a", 1.0)])
+            .expect("insert");
+        assert_eq!(numbers, [3, 4]);
+        assert_eq!(live(&table), [3, 4]);
+        assert_eq!(table.counts().deleted_rows, 2);
+    }
+
+    #[test]
+    fn no_row_gets_a_number_of_the_file_of_deleted_rows() {
+        // The file names rows the table does not have: the rows of a log
+        // that a power cut took.
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        drop(typed_table(folder.path(), 2, 4));
+        fs::write(
+            folder.path().join("deleted-rows"),
+            deleted_rows_file(&[2, 7]),
+        )
+        .expect("write");
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(table.counts().deleted_rows, 2);
+        assert_eq!(table.insert(&typed_row(1, "a", 1.0)).expect("insert"), 8);
+        assert_eq!(live(&table), [8]);
+    }
+
+    #[test]
+    fn a_folder_without_the_file_has_no_deleted_rows() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = queried_table(folder.path(), 4);
+        table.delete_rows(&[1]).expect("delete");
+        let rows = table.rows_of("by_id").expect("rows").len();
+        table.close().expect("close");
+        fs::remove_file(folder.path().join("deleted-rows")).expect("remove");
+        let table = typed_reopened(folder.path(), 4, 3);
+        assert_eq!(table.counts().deleted_rows, 0);
+        assert_eq!(table.rows_of("by_id").expect("rows").len(), rows + 1);
+    }
+
+    /// Opens the folder of a table that was closed with deleted rows and
+    /// has the leftovers of a crash, with `bytes` as its file of deleted
+    /// rows, and checks that the open is refused and changes no file.
+    fn open_with_deleted_rows(bytes: &[u8]) -> DeletedRowsError {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        closed_with_leftovers(folder.path());
+        fs::write(folder.path().join("deleted-rows"), bytes).expect("write");
+        let before = files(folder.path());
+        let error = Table::open(folder.path()).expect_err("a file that cannot be used");
+        assert_eq!(files(folder.path()), before);
+        assert!(error
+            .to_string()
+            .starts_with("the file of the deleted rows: "));
+        match error {
+            Error::DeletedRows(error) => error,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_refuses_a_file_of_deleted_rows_it_cannot_use_and_changes_nothing() {
+        let bytes = deleted_rows_file(&[1, 3, 4]);
+        for len in [0, 1, 7, 8, 11, 12, 19, 20, 27, 44, bytes.len() - 1] {
+            assert_eq!(
+                open_with_deleted_rows(&bytes[..len]),
+                DeletedRowsError::Truncated,
+                "cut to {len} bytes"
+            );
+        }
+        // A byte of the number of rows, of a row number, and the last
+        // byte, of the checksum.
+        for at in [12, 20, 37, bytes.len() - 1] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 0x01;
+            assert_eq!(
+                open_with_deleted_rows(&changed),
+                DeletedRowsError::ChecksumMismatch,
+                "byte {at}"
+            );
+        }
+        let mut wrong_marker = bytes.clone();
+        wrong_marker[0] = b'Q';
+        assert_eq!(
+            open_with_deleted_rows(&wrong_marker),
+            DeletedRowsError::BadMarker
+        );
+        let mut unknown_version = bytes.clone();
+        unknown_version[8] = 2;
+        assert_eq!(
+            open_with_deleted_rows(&unknown_version),
+            DeletedRowsError::UnknownVersion(2)
+        );
+        assert_eq!(
+            open_with_deleted_rows(&deleted_rows_file(&[1, 4, 3])),
+            DeletedRowsError::NotAscending { row: 3 }
+        );
+        assert_eq!(
+            open_with_deleted_rows(&deleted_rows_file(&[3, 3])),
+            DeletedRowsError::NotAscending { row: 3 }
+        );
+
+        // The file as it was written is read.
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        closed_with_leftovers(folder.path());
+        fs::write(folder.path().join("deleted-rows"), &bytes).expect("write");
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(live(&table), [2]);
+    }
+
+    #[test]
+    fn a_delete_of_the_log_needs_no_row_of_the_log() {
+        // A crash between the writing of the list and the emptying of the
+        // log leaves the records of rows that are in the column files.
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        for id in 1..=3 {
+            table
+                .insert(&typed_row(id, "a", id as f64))
+                .expect("insert");
+        }
+        table.delete_rows(&[2]).expect("delete");
+        let log = fs::read(folder.path().join("log")).expect("read");
+        table.close().expect("close");
+        fs::write(folder.path().join("log"), log).expect("write");
+
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(table.counts().rows_from_log, 0);
+        assert_eq!(table.counts().deleted_rows, 1);
+        assert_eq!(live(&table), [1, 3]);
+        assert_eq!(table.insert(&typed_row(4, "a", 4.0)).expect("insert"), 4);
+    }
+
+    #[test]
+    fn insert_rows_that_writes_files_keeps_the_deleted_rows() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        table.insert(&typed_row(1, "a", 1.0)).expect("insert");
+        table.delete_rows(&[1]).expect("delete");
+        // This list fills buckets, and is inserted into a copy first.
+        let rows: Vec<Vec<Value>> = (2..=6).map(|id| typed_row(id, "a", id as f64)).collect();
+        assert_eq!(table.insert_rows(&rows).expect("insert").len(), 5);
+        assert_eq!(live(&table), [2, 3, 4, 5, 6]);
+        assert_eq!(table.counts().deleted_rows, 1);
+
+        // And when no file can be written, and no row is inserted.
+        let blocker = folder
+            .path()
+            .join(column_file_name(table.state().next_file));
+        fs::create_dir(&blocker).expect("make a folder");
+        table.insert_rows(&rows).expect_err("no file is written");
+        assert_eq!(live(&table), [2, 3, 4, 5, 6]);
+        assert_eq!(table.counts().deleted_rows, 1);
     }
 }

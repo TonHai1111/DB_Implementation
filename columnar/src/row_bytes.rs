@@ -8,6 +8,11 @@
 //! below. [`row_record`] makes the record of a row, and [`row_of_record`]
 //! gives the row of a record back.
 //!
+//! A table adds every delete of a row to its log too, before the delete
+//! is confirmed: a delete record of the engine's log, whose key is the row
+//! number of the deleted row and whose sequence number is not used and is
+//! 0. It holds nothing else. [`delete_record`] makes it.
+//!
 //! # The values of a row as bytes
 //!
 //! The values of all columns of the table follow each other, in the order
@@ -45,11 +50,9 @@ use crate::{Description, RowError, Value};
 /// number.
 const MISSING: u8 = 0;
 
-/// Why a record of the table's log is not a row of the table.
+/// Why a put record of the table's log is not a row of the table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogRecordError {
-    /// The record is a delete, and not a put.
-    Delete,
     /// The bytes end before the value of the last column does.
     Truncated,
     /// There are bytes after the value of the last column.
@@ -73,7 +76,6 @@ pub enum LogRecordError {
 impl fmt::Display for LogRecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LogRecordError::Delete => write!(f, "the record is a delete"),
             LogRecordError::Truncated => {
                 write!(f, "the bytes end before the value of the last column")
             }
@@ -193,16 +195,26 @@ pub(crate) fn row_number_of(record: &LogRecord<u64>) -> u64 {
     }
 }
 
+/// The record of the log for the delete of the row with the number
+/// `row_number`: a delete with the row number as its key and the sequence
+/// number 0.
+pub(crate) fn delete_record(row_number: u64) -> LogRecord<u64> {
+    LogRecord::Delete {
+        key: row_number,
+        sequence: 0,
+    }
+}
+
 /// The values of the row a record of the log holds, read with the
-/// description of the table. The sequence number of the record is not
-/// looked at.
+/// description of the table, and `None` for a delete, which holds no
+/// row. The sequence number of the record is not looked at.
 pub(crate) fn row_of_record(
     description: &Description,
     record: &LogRecord<u64>,
-) -> Result<Vec<Value>, LogRecordError> {
+) -> Result<Option<Vec<Value>>, LogRecordError> {
     match record {
-        LogRecord::Put { value, .. } => row_from_bytes(description, value),
-        LogRecord::Delete { .. } => Err(LogRecordError::Delete),
+        LogRecord::Put { value, .. } => row_from_bytes(description, value).map(Some),
+        LogRecord::Delete { .. } => Ok(None),
     }
 }
 
@@ -340,9 +352,31 @@ mod tests {
             sequence: 0,
         };
         assert_eq!(row_number_of(&delete), 12);
+    }
+
+    #[test]
+    fn the_record_of_a_delete_is_a_delete_with_the_row_number_and_holds_no_row() {
+        let delete = delete_record(12);
         assert_eq!(
-            row_of_record(&description(), &delete),
-            Err(LogRecordError::Delete)
+            delete,
+            LogRecord::Delete {
+                key: 12,
+                sequence: 0,
+            }
+        );
+        assert_eq!(row_number_of(&delete), 12);
+        assert_eq!(row_of_record(&description(), &delete), Ok(None));
+        let values = [
+            Value::Int(4),
+            Value::Missing,
+            text("four"),
+            Value::Int(5),
+            Value::Float(0.5),
+            Value::Missing,
+        ];
+        assert_eq!(
+            row_of_record(&description(), &row_record(9, &values)),
+            Ok(Some(values.to_vec()))
         );
     }
 
@@ -415,7 +449,6 @@ mod tests {
     #[test]
     fn every_kind_has_a_message_of_one_line() {
         let errors = [
-            LogRecordError::Delete,
             LogRecordError::Truncated,
             LogRecordError::TooLong,
             LogRecordError::WrongType {

@@ -54,6 +54,14 @@
 //! range are in the answer too. A range whose low end is above its high
 //! end holds no row, and no file is opened for it.
 //!
+//! # Deleted rows
+//!
+//! A delete changes nothing here: no open bucket, no column file and no
+//! entry of the index. The table keeps the row numbers of its deleted
+//! rows and gives them to [`ProjectionRows::rows`] and
+//! [`ProjectionRows::select`], which leave a row with such a number out,
+//! whether it is in a column file or in an open bucket.
+//!
 //! # The other columns as bytes
 //!
 //! They are only in memory, never in a file. For each column of the
@@ -64,7 +72,7 @@
 //! `text` is its length in bytes, a `u64`, and its bytes in UTF-8.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::Path;
 
@@ -449,13 +457,15 @@ impl<K: IndexedKey> Keyed<K> {
     /// The rows whose indexed value is in the range from `low` to `high`,
     /// with the columns at the positions `wanted` of the projection, in
     /// the order of `wanted`: see the top of this module. The rows are
-    /// sorted by the indexed value and then by the row number.
+    /// sorted by the indexed value and then by the row number. A row
+    /// whose number is in `deleted` is left out.
     fn select(
         &self,
         layout: &Layout,
         folder: &Path,
         (low, high): (&End, &End),
         wanted: &[usize],
+        deleted: &BTreeSet<u64>,
         counts: &mut SelectCounts,
     ) -> Result<Vec<Row>, Error> {
         let (low, high) = (Self::bound(low), Self::bound(high));
@@ -466,7 +476,14 @@ impl<K: IndexedKey> Keyed<K> {
         for number in self.files_in(&low, &high) {
             let mut file = open_column_file(folder.join(column_file_name(number)))?;
             counts.files += 1;
-            let read = Self::select_from_file(&mut file, layout, (&low, &high), wanted, &mut found);
+            let read = Self::select_from_file(
+                &mut file,
+                layout,
+                (&low, &high),
+                wanted,
+                deleted,
+                &mut found,
+            );
             counts.bytes += file.bytes_read();
             read?;
         }
@@ -474,6 +491,9 @@ impl<K: IndexedKey> Keyed<K> {
             for entry in bucket.entries() {
                 let key = entry.key();
                 if !(not_below(&low, key) && not_above(&high, key)) {
+                    continue;
+                }
+                if deleted.contains(&entry.sequence()) {
                     continue;
                 }
                 let others = entry.value().expect("a row is a put");
@@ -493,13 +513,15 @@ impl<K: IndexedKey> Keyed<K> {
     }
 
     /// Adds the rows of one column file that are in the range to `found`.
-    /// The indexed column is read first; the row numbers and the wanted
-    /// columns only when a row of the file is in the range.
+    /// The indexed column is read first; the row numbers only when a row
+    /// of the file is in the range, and the wanted columns only when such
+    /// a row is not in `deleted`.
     fn select_from_file(
         file: &mut ColumnFile,
         layout: &Layout,
         (low, high): (&Bound<K>, &Bound<K>),
         wanted: &[usize],
+        deleted: &BTreeSet<u64>,
         found: &mut Vec<(K, Row)>,
     ) -> Result<(), Error> {
         let indexed = file.read_column(layout.indexed)?;
@@ -517,6 +539,10 @@ impl<K: IndexedKey> Keyed<K> {
             return Ok(());
         }
         let row_numbers = file.read_row_numbers()?;
+        in_range.retain(|(at, _)| !deleted.contains(&row_numbers[*at]));
+        if in_range.is_empty() {
+            return Ok(());
+        }
         // Each wanted column is read once, and the indexed one not again.
         let mut columns: Vec<Option<Column>> = layout.types.iter().map(|_| None).collect();
         columns[layout.indexed] = Some(indexed);
@@ -548,9 +574,19 @@ impl<K: IndexedKey> Keyed<K> {
             .expect("a full bucket is written before a row is added");
     }
 
-    /// The rows of the open bucket at `at`, in no order.
-    fn rows_of_bucket(&self, layout: &Layout, at: usize, rows: &mut Vec<Row>) {
+    /// The rows of the open bucket at `at`, in no order. A row whose
+    /// number is in `deleted` is left out.
+    fn rows_of_bucket(
+        &self,
+        layout: &Layout,
+        at: usize,
+        deleted: &BTreeSet<u64>,
+        rows: &mut Vec<Row>,
+    ) {
         for entry in self.open.bucket(at).entries() {
+            if deleted.contains(&entry.sequence()) {
+                continue;
+            }
             let others = entry.value().expect("a row is a put");
             rows.push(Row {
                 number: entry.sequence(),
@@ -568,10 +604,11 @@ impl<K: IndexedKey> Keyed<K> {
             .unwrap_or(0)
     }
 
-    /// The rows of every open bucket, in no order.
-    fn open_rows(&self, layout: &Layout, rows: &mut Vec<Row>) {
+    /// The rows of every open bucket, in no order. A row whose number is
+    /// in `deleted` is left out.
+    fn open_rows(&self, layout: &Layout, deleted: &BTreeSet<u64>, rows: &mut Vec<Row>) {
         for at in 0..self.open.count() {
-            self.rows_of_bucket(layout, at, rows);
+            self.rows_of_bucket(layout, at, deleted, rows);
         }
     }
 
@@ -617,7 +654,8 @@ impl<K: IndexedKey> Keyed<K> {
     /// Writes the rows of the open bucket at `at`, which holds a row, as
     /// the column file with the number `next_file`, takes the file into
     /// the index, adds its number to `files` and counts `next_file` up.
-    /// The bucket stays as it is: the caller takes it out.
+    /// The bucket stays as it is: the caller takes it out. A row that was
+    /// deleted is written as every other row: a delete changes no file.
     fn write_bucket(
         &mut self,
         at: usize,
@@ -627,7 +665,7 @@ impl<K: IndexedKey> Keyed<K> {
         next_file: &mut u64,
     ) -> Result<(), Error> {
         let mut rows = Vec::with_capacity(self.open.bucket(at).len());
-        self.rows_of_bucket(layout, at, &mut rows);
+        self.rows_of_bucket(layout, at, &BTreeSet::new(), &mut rows);
         rows.sort_by(|one, other| layout.compare(one, other));
         let row_numbers: Vec<u64> = rows.iter().map(|row| row.number).collect();
         write_column_file(
@@ -803,8 +841,9 @@ impl ProjectionRows {
 
     /// Every row of the projection, from its column files in `folder` and
     /// from its open buckets, with all its columns in their order, sorted
-    /// by the indexed value and then by the row number.
-    pub(crate) fn rows(&self, folder: &Path) -> Result<Vec<Row>, Error> {
+    /// by the indexed value and then by the row number. A row whose
+    /// number is in `deleted` is left out.
+    pub(crate) fn rows(&self, folder: &Path, deleted: &BTreeSet<u64>) -> Result<Vec<Row>, Error> {
         let mut rows = Vec::new();
         for &number in &self.files {
             let mut file = open_column_file(folder.join(column_file_name(number)))?;
@@ -813,6 +852,9 @@ impl ProjectionRows {
                 .map(|position| file.read_column(position))
                 .collect::<Result<Vec<Column>, _>>()?;
             for (at, &number) in row_numbers.iter().enumerate() {
+                if deleted.contains(&number) {
+                    continue;
+                }
                 let values = columns
                     .iter()
                     .map(|column| value_of(column.value(at)))
@@ -820,7 +862,7 @@ impl ProjectionRows {
                 rows.push(Row { number, values });
             }
         }
-        with_keyed!(&self.kind, keyed => keyed.open_rows(&self.layout, &mut rows));
+        with_keyed!(&self.kind, keyed => keyed.open_rows(&self.layout, deleted, &mut rows));
         rows.sort_by(|one, other| self.layout.compare(one, other));
         Ok(rows)
     }
@@ -829,17 +871,21 @@ impl ProjectionRows {
     /// `low` to `high`, with the columns at the positions `wanted` of the
     /// projection, in that order, sorted by the indexed value and then by
     /// the row number. The values of the two ends were checked: they have
-    /// the type of the indexed column. What is read from the column files
-    /// is added to `counts`. See the top of this module.
+    /// the type of the indexed column. A row whose number is in `deleted`
+    /// is left out. What is read from the column files is added to
+    /// `counts`. See the top of this module.
     pub(crate) fn select(
         &self,
         folder: &Path,
         ends: (&End, &End),
         wanted: &[usize],
+        deleted: &BTreeSet<u64>,
         counts: &mut SelectCounts,
     ) -> Result<Vec<Row>, Error> {
         let layout = &self.layout;
-        with_keyed!(&self.kind, keyed => keyed.select(layout, folder, ends, wanted, counts))
+        with_keyed!(&self.kind, keyed => {
+            keyed.select(layout, folder, ends, wanted, deleted, counts)
+        })
     }
 
     /// The position of the indexed column among the columns of the

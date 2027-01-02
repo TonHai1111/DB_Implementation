@@ -144,11 +144,12 @@ fn no_file_format_code_uses_the_byte_order_or_the_number_sizes_of_the_machine() 
     rust_files(&workspace.join("columnar").join("src"), &mut files);
     files.sort();
 
-    // The six modules that hold a file format are among them, and they
+    // The seven modules that hold a file format are among them, and they
     // do write and read numbers, so the check has something to look at.
     for module in [
         "bucket_file.rs",
         "column_file.rs",
+        "deleted_rows.rs",
         "description_file.rs",
         "log.rs",
         "store_list.rs",

@@ -19,12 +19,13 @@ pub struct Options {
     /// The size of the table's log, the file `log`, in bytes, past which
     /// the table makes a save point by itself: it writes its open buckets
     /// as column files and the table's list, and starts the log again,
-    /// empty. An insert that leaves the log larger than this makes the
-    /// save point before it returns. It must be at least 1. The default
+    /// empty. An insert or a delete that leaves the log larger than this
+    /// makes the save point before it returns. It must be at least 1. The default
     /// is 64 MiB.
     pub max_log_bytes: u64,
     /// Whether an insert forces the log to disk before it returns. The
-    /// default is `false`.
+    /// default is `false`. What is said of an insert and its row here
+    /// holds for a delete and its deleted rows too.
     ///
     /// With `false` an insert is confirmed when its record has been handed
     /// to the operating system: every confirmed row survives a crash of
