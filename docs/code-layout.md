@@ -33,7 +33,11 @@ checked against the rules of the model, written into the folder as the
 file `table-description`, closed and opened again, that holds a lock
 on its folder, takes rows, each into every projection, keeps them in open
 buckets of the engine, writes a full bucket as a column file, gives a
-projection back whole, and does not remember its rows yet when it is opened
+projection back whole, answers a range query, a `Query`, with the rows of
+one projection whose indexed value is in a range and the columns the query
+names, reading only the column files the index of the projection gives and
+of them only the columns that are needed, counts the files and the bytes
+it reads for that, and does not remember its rows yet when it is opened
 again, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
@@ -67,6 +71,7 @@ are numbers,
 and a test of the column file with 29 columns,
 and a test of a table and its description,
 and a test of rows inserted into a table,
+and a test of range queries on a table,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -127,9 +132,11 @@ columnar/      crate pli-columnar: the portable columnar database, so
                made on a folder from a description of its columns and
                its projections, closed, and opened again; it holds a
                lock on its folder; rows are inserted into it, each
-               into every projection, and a projection is read back
-               whole; it does not remember its rows yet when it is
-               opened again
+               into every projection, a projection is read back
+               whole, and a range query gives the rows of one
+               projection whose indexed value is in a range, with the
+               columns it names; it does not remember its rows yet
+               when it is opened again
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
@@ -186,8 +193,8 @@ So far `pli-e2e` uses `pli-engine`, `pli-local`, `pli-columnar`, `pli-bench`,
 `pli-cli` and `pli-compare`, the six crates there are. `pli-local` uses
 `pli-engine` for its buckets, bucket files and range index. `pli-columnar`
 uses `pli-engine` only, for the column types, the function `crc32`, the
-open buckets, the key types, the range index and the column file, and
-not `pli-local`: the two stores are built on the engine side by side. `pli-bench` uses `pli-local`
+open buckets, the key types, the interval, the range index and the column
+file, and not `pli-local`: the two stores are built on the engine side by side. `pli-bench` uses `pli-local`
 only, and so does `pli-cli`. `pli-compare` uses `pli-local` and `pli-bench`.
 Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
 all seven so far. `pli-compare` is the one crate with a dependency from
@@ -696,9 +703,31 @@ columnar/
                    value and then of their row numbers, puts the lowest
                    and the highest indexed value of the file into the
                    range index, and splits the range of the bucket with
-                   OpenBuckets::take_and_split; rows reads every row,
+                   OpenBuckets::take_and_split; it also keeps the
+                   range of every file by the number of the file, and
+                   the lowest and the highest indexed value of all
+                   files; rows reads every row,
                    from the column files and from the open buckets,
-                   sorted the same way
+                   sorted the same way; select gives the rows whose
+                   indexed value is in a range, with the columns at
+                   the wanted positions of the projection: a range
+                   whose low end is above its high end opens no file;
+                   the range index is asked for the files whose range
+                   overlaps the range, with an open end asked as the
+                   lowest or the highest value of all files, and a
+                   file that only touches an end that is not included
+                   is left out; of a file the indexed column is read
+                   first, and the row numbers and the wanted columns
+                   only when a row of the file is in the range; the
+                   rows of the open buckets in the range are added,
+                   and all are sorted the same way; SelectCounts, the
+                   files select opened and the bytes it read
+    query.rs       Query, a query on one projection: new takes the name
+                   of the indexed column and asks for every row with
+                   all columns of the projection; low and high set an
+                   end of the range of the indexed value, each an End:
+                   Open, Included with a value or NotIncluded with a
+                   value; columns names the columns of the answer
     description.rs the description of a table: TableColumn, a name and a
                    ColumnType; Projection, a name, the names of its
                    columns and the name of its indexed column;
@@ -728,10 +757,19 @@ columnar/
                    DescriptionFile, ZeroBucketRows, ZeroMaxOpenBuckets,
                    Row for a refused row, RowOfList for a refused row
                    of a list, with its place in the list, 1 for the
-                   first, UnknownProjection and ColumnFile; RowError,
+                   first, UnknownProjection, ColumnFile and Query for
+                   a refused query; RowError,
                    what is wrong with a refused row: WrongCount,
                    WrongType, MissingIndexed and NotANumber, the last
-                   three with the name of the column
+                   three with the name of the column; QueryError, what
+                   is wrong with a refused query: UnknownColumn,
+                   NotIndexed for a first column that is not the
+                   indexed column of a projection, with the projection
+                   it is in and the indexed column of that,
+                   OtherProjection for a named column of another
+                   projection, with both projections, and WrongEndType,
+                   MissingEnd and NotANumberEnd for an end of the
+                   range, each with RangeEnd, Low or High
     table.rs       Table: create makes a table on a folder that is empty
                    or missing from a Description and writes the
                    description file; open opens the table of a folder
@@ -742,11 +780,23 @@ columnar/
                    projection and then writes the buckets it filled;
                    insert_rows checks every row of a list before it
                    inserts the first; rows_of gives every row of a
-                   projection by its name; counts gives Counts, with
-                   column_files, the column files on disk; every
+                   projection by its name; select takes a Query,
+                   checks it against the description, refuses it with
+                   a QueryError before any file is read, and gives the
+                   rows of the range from the ProjectionRows of the
+                   projection, each with its row number and the values
+                   of the named columns in the order they were named,
+                   or of all columns of the projection, sorted by the
+                   indexed value and then by the row number; counts
+                   gives Counts, with column_files, the column files
+                   on disk, files_read_by_select, the column files
+                   select opened since the table was opened, and
+                   column_bytes_read_by_select, the bytes it read from
+                   them; every
                    function takes &self, and the state, the next row
-                   number, the number of the next column file and the
-                   ProjectionRows of every projection, is behind one
+                   number, the number of the next column file, the
+                   ProjectionRows of every projection and the counts
+                   of select, is behind one
                    Mutex; open gives an empty table and removes the
                    column files it finds, since a table does not
                    remember its rows yet: only a regular file with
@@ -773,7 +823,9 @@ columnar/
                    description that breaks a rule is refused; rows are
                    inserted, one and a list, and read back from every
                    projection; a refused row changes nothing; a table
-                   that is opened again is empty
+                   that is opened again is empty; a range query gives
+                   the rows of a range with the named columns, and a
+                   refused query its message
 ```
 
 The `bench` crate is a library and a program. The library has the public
@@ -1420,6 +1472,22 @@ e2e/
                        and a number; each kind of refused row is
                        refused with its message, alone and in a list,
                        and changes nothing
+    table_query.rs     range queries on a table: a projection of 29
+                       columns indexed on an int, one indexed on a
+                       float and one on a text column, buckets of 100
+                       rows and up to 8 open buckets; 8000 rows from a
+                       fixed seed, in ascending order of the int, many
+                       with equal indexed values and some with missing
+                       values; 150 ranges from the seed on each
+                       projection, with each kind of end, with all
+                       columns or named ones in another order, equal
+                       the same range of a list the test keeps, in row
+                       numbers, values and order; a narrow range on
+                       the int projection opens fewer than a tenth of
+                       the column files of that projection, and a
+                       query for 2 of the 29 columns reads fewer than a
+                       fifth of the bytes of the same range with all
+                       columns
     key_types.rs       the four key types, through the public interface
                        of pli-engine only: 5000 keys of each type from a
                        fixed seed are written one after the other into

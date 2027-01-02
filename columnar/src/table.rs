@@ -2,8 +2,10 @@
 //!
 //! [`Table::create`] makes a table on a folder from a [`Description`], and
 //! [`Table::open`] opens the table of a folder. [`Table::insert`] and
-//! [`Table::insert_rows`] insert rows, and [`Table::rows_of`] reads a
-//! projection back whole.
+//! [`Table::insert_rows`] insert rows, [`Table::rows_of`] reads a
+//! projection back whole, and [`Table::select`] answers a [`Query`]: the
+//! rows of one projection whose indexed value is in a range, with the
+//! columns the query names.
 //!
 //! # The folder
 //!
@@ -75,8 +77,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::description_file::{self, read_description, write_description};
-use crate::projection_rows::{column_file_name, is_column_file_name, ProjectionRows};
-use crate::{Description, Error, Options, Row, RowError, Value};
+use crate::projection_rows::{column_file_name, is_column_file_name, ProjectionRows, SelectCounts};
+use crate::{
+    Description, End, Error, Options, Projection, Query, QueryError, RangeEnd, Row, RowError, Value,
+};
 
 /// The name of the lock file in the table's folder.
 const LOCK_FILE_NAME: &str = "lock";
@@ -90,6 +94,13 @@ const LOCK_POISONED: &str = "a thread panicked while it held the lock of the tab
 pub struct Counts {
     /// The column files of the table on disk now, of all its projections.
     pub column_files: u64,
+    /// The column files [`Table::select`] opened since the table was
+    /// opened. A file counts once for every query that opened it.
+    pub files_read_by_select: u64,
+    /// The bytes [`Table::select`] read from the column files it opened,
+    /// since the table was opened: of each file its header and directory,
+    /// and the parts that were read.
+    pub column_bytes_read_by_select: u64,
 }
 
 /// A table that is open on a folder. See the top of this module.
@@ -116,6 +127,8 @@ struct State {
     next_file: u64,
     /// The rows of every projection, in the order of the description.
     projections: Vec<ProjectionRows>,
+    /// What `select` has read since the table was opened.
+    select_counts: SelectCounts,
 }
 
 impl State {
@@ -272,6 +285,7 @@ impl Table {
                 next_row: 1,
                 next_file: 1,
                 projections,
+                select_counts: SelectCounts::default(),
             }),
             _lock: lock,
         }
@@ -395,7 +409,123 @@ impl Table {
             .sum();
         Counts {
             column_files: column_files as u64,
+            files_read_by_select: state.select_counts.files,
+            column_bytes_read_by_select: state.select_counts.bytes,
         }
+    }
+
+    /// The rows that `query` asks for: the rows of one projection whose
+    /// indexed value is in the range of the query, each with its row
+    /// number and the values of the columns the query names, in the order
+    /// it names them. A query that names no columns gets all columns of
+    /// the projection in their order. The rows are in the order of the
+    /// indexed value, lowest first, and rows with equal values in the
+    /// order of their row numbers. Rows in column files and rows in open
+    /// buckets are in the answer alike.
+    ///
+    /// The index of the projection gives the column files whose range of
+    /// indexed values overlaps the range of the query, and no other file
+    /// is opened. From a file the indexed column is read first; the row
+    /// numbers and the named columns are read only when the file has a row
+    /// in the range, and no other column is read. [`Table::counts`] says
+    /// how many files and bytes that was. A range whose low end is above
+    /// its high end gives an empty answer and reads no file.
+    ///
+    /// A query is refused with [`Error::Query`], and no file is read: when
+    /// the table has no column with the name of the first column, or of a
+    /// named one; when the first column is not the indexed column of a
+    /// projection; when a named column is in another projection; and when
+    /// the value of an end of the range has another type than the indexed
+    /// column, or is [`Value::Missing`] or "not a number". Fails with
+    /// [`Error::ColumnFile`] when a column file cannot be read.
+    pub fn select(&self, query: &Query) -> Result<Vec<Row>, Error> {
+        let (projection, wanted) = self.check_query(query).map_err(Error::Query)?;
+        let mut state = self.state();
+        let State {
+            projections,
+            select_counts,
+            ..
+        } = &mut *state;
+        projections[projection].select(
+            &self.folder,
+            (&query.low, &query.high),
+            &wanted,
+            select_counts,
+        )
+    }
+
+    /// Checks a query against the description of the table. Returns the
+    /// place of the projection the query is on, and the positions in that
+    /// projection of the columns of the answer.
+    fn check_query(&self, query: &Query) -> Result<(usize, Vec<usize>), QueryError> {
+        let projections = self.description.projections();
+        // The place of the projection a column of the table is in.
+        let projection_of = |name: &str| {
+            let with_the_column =
+                |projection: &Projection| projection.columns().iter().any(|column| column == name);
+            projections
+                .iter()
+                .position(with_the_column)
+                .ok_or_else(|| QueryError::UnknownColumn(name.to_string()))
+        };
+        let at = projection_of(&query.indexed)?;
+        let projection = &projections[at];
+        if projection.indexed() != query.indexed {
+            return Err(QueryError::NotIndexed {
+                column: query.indexed.clone(),
+                projection: projection.name().to_string(),
+                indexed: projection.indexed().to_string(),
+            });
+        }
+        let wanted = match &query.columns {
+            None => (0..projection.columns().len()).collect(),
+            Some(names) => {
+                let mut wanted = Vec::with_capacity(names.len());
+                for name in names {
+                    let other = projection_of(name)?;
+                    if other != at {
+                        return Err(QueryError::OtherProjection {
+                            column: name.clone(),
+                            projection: projections[other].name().to_string(),
+                            queried: projection.name().to_string(),
+                        });
+                    }
+                    let position = projection.columns().iter().position(|one| one == name);
+                    wanted.push(position.expect("the column is in the projection"));
+                }
+                wanted
+            }
+        };
+        let column_type = self
+            .description
+            .columns()
+            .iter()
+            .find(|column| column.name() == query.indexed)
+            .expect("a projection names columns of its table")
+            .column_type();
+        for (end, which) in [(&query.low, RangeEnd::Low), (&query.high, RangeEnd::High)] {
+            let value = match end {
+                End::Open => continue,
+                End::Included(value) | End::NotIncluded(value) => value,
+            };
+            match value.column_type() {
+                None => return Err(QueryError::MissingEnd { end: which }),
+                Some(value_type) if value_type != column_type => {
+                    return Err(QueryError::WrongEndType {
+                        end: which,
+                        column: query.indexed.clone(),
+                        column_type,
+                        value_type,
+                    })
+                }
+                Some(_) => {
+                    if matches!(value, Value::Float(number) if number.is_nan()) {
+                        return Err(QueryError::NotANumberEnd { end: which });
+                    }
+                }
+            }
+        }
+        Ok((at, wanted))
     }
 
     /// The state of the table, with its lock held.
@@ -521,7 +651,7 @@ fn sync_folder(folder: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ColumnType, DescriptionFileError, Projection, TableColumn};
+    use crate::{ColumnType, DescriptionFileError, TableColumn};
     use pli_engine::{open_column_file, ColumnValue};
 
     /// A table of one projection.
@@ -554,6 +684,16 @@ mod tests {
             ],
         )
         .expect("a description")
+    }
+
+    /// The counts of a table with this many column files that has answered
+    /// no query.
+    fn no_select(column_files: u64) -> Counts {
+        Counts {
+            column_files,
+            files_read_by_select: 0,
+            column_bytes_read_by_select: 0,
+        }
     }
 
     /// The name and the bytes of every file in `folder`, sorted by name.
@@ -962,7 +1102,7 @@ mod tests {
             table.rows_of("by_name").expect("rows"),
             [row(1, [text("seven")])]
         );
-        assert_eq!(table.counts(), Counts { column_files: 0 });
+        assert_eq!(table.counts(), no_select(0));
         assert_eq!(names(folder.path()), ["lock", "table-description"]);
     }
 
@@ -1192,7 +1332,7 @@ mod tests {
         let blocker = folder.path().join("columns-000005");
         fs::create_dir(&blocker).expect("make a folder");
         let before = everything(&table, folder.path());
-        assert_eq!(before.1, Counts { column_files: 0 });
+        assert_eq!(before.1, no_select(0));
         let rows: Vec<Vec<Value>> = (2..=9)
             .map(|id| typed_row(id, &format!("name {id}"), id as f64))
             .collect();
@@ -1236,7 +1376,7 @@ mod tests {
         assert_eq!(numbers, [1, 2]);
         assert_eq!(table.insert(&typed_row(3, "c", 3.0)).expect("insert"), 3);
         assert_eq!(table.rows_of("by_id").expect("rows").len(), 3);
-        assert_eq!(table.counts(), Counts { column_files: 0 });
+        assert_eq!(table.counts(), no_select(0));
     }
 
     #[test]
@@ -1254,7 +1394,7 @@ mod tests {
             .expect_err("a failed write");
         assert!(matches!(error, Error::Io(_)), "{error:?}");
         let with_the_row = everything(&table, folder.path());
-        assert_eq!(with_the_row.1, Counts { column_files: 0 });
+        assert_eq!(with_the_row.1, no_select(0));
         assert_eq!(
             with_the_row.0[0],
             [
@@ -1284,7 +1424,7 @@ mod tests {
         // When it can, the row after it gets the number after it.
         fs::remove_dir(&blocker).expect("remove the folder");
         assert_eq!(table.insert(&typed_row(3, "c", 3.0)).expect("insert"), 3);
-        assert_eq!(table.counts(), Counts { column_files: 3 });
+        assert_eq!(table.counts(), no_select(3));
         assert_eq!(
             column_files(folder.path()),
             ["columns-000001", "columns-000002", "columns-000003"]
@@ -1414,13 +1554,13 @@ mod tests {
         for id in [40, 10, 30] {
             table.insert(&typed_row(id, "a", 1.0)).expect("insert");
         }
-        assert_eq!(table.counts(), Counts { column_files: 0 });
+        assert_eq!(table.counts(), no_select(0));
         assert_eq!(names(folder.path()), ["lock", "table-description"]);
 
         // The fourth row fills the one open bucket of every projection.
         // The files get their numbers in the order of the projections.
         table.insert(&typed_row(20, "b", 2.0)).expect("insert");
-        assert_eq!(table.counts(), Counts { column_files: 3 });
+        assert_eq!(table.counts(), no_select(3));
         assert_eq!(
             names(folder.path()),
             [
@@ -1509,7 +1649,7 @@ mod tests {
         for (id, name, price) in rows {
             table.insert(&typed_row(id, name, price)).expect("insert");
         }
-        assert_eq!(table.counts(), Counts { column_files: 3 });
+        assert_eq!(table.counts(), no_select(3));
         let numbers = |name: &str| -> Vec<u64> {
             rows_of_file(&folder.path().join(name))
                 .iter()
@@ -1542,7 +1682,7 @@ mod tests {
         // In an open bucket only.
         table.insert(&typed_row(50, "a", 1.0)).expect("insert");
         table.insert(&typed_row(20, "a", 1.0)).expect("insert");
-        assert_eq!(table.counts(), Counts { column_files: 0 });
+        assert_eq!(table.counts(), no_select(0));
         assert_eq!(
             table.rows_of("by_id").expect("rows"),
             expected(&[(2, 20), (1, 50)])
@@ -1550,7 +1690,7 @@ mod tests {
 
         // In a file only: the third row fills the bucket.
         table.insert(&typed_row(30, "a", 1.0)).expect("insert");
-        assert_eq!(table.counts(), Counts { column_files: 3 });
+        assert_eq!(table.counts(), no_select(3));
         assert_eq!(
             table.rows_of("by_id").expect("rows"),
             expected(&[(2, 20), (3, 30), (1, 50)])
@@ -1559,7 +1699,7 @@ mod tests {
         // In both, with values between those of the file.
         table.insert(&typed_row(40, "a", 1.0)).expect("insert");
         table.insert(&typed_row(10, "a", 1.0)).expect("insert");
-        assert_eq!(table.counts(), Counts { column_files: 3 });
+        assert_eq!(table.counts(), no_select(3));
         assert_eq!(
             table.rows_of("by_id").expect("rows"),
             expected(&[(5, 10), (2, 20), (3, 30), (4, 40), (1, 50)])
@@ -1647,9 +1787,9 @@ mod tests {
             }
         };
         insert(999);
-        assert_eq!(table.counts(), Counts { column_files: 0 });
+        assert_eq!(table.counts(), no_select(0));
         insert(1);
-        assert_eq!(table.counts(), Counts { column_files: 1 });
+        assert_eq!(table.counts(), no_select(1));
         // Ascending values fill the highest range again and again, and
         // every full bucket is split until there are 16.
         insert(20_000);
@@ -1663,7 +1803,7 @@ mod tests {
         for id in 1..=9 {
             table.insert(&typed_row(id, "a", 1.0)).expect("insert");
         }
-        assert_eq!(table.counts(), Counts { column_files: 12 });
+        assert_eq!(table.counts(), no_select(12));
         assert_eq!(table.state().projections[0].open_bucket_count(), 1);
         assert_eq!(table.rows_of("by_id").expect("rows").len(), 9);
     }
@@ -1675,7 +1815,7 @@ mod tests {
         for id in 1..=5 {
             table.insert(&typed_row(id, "a", 1.0)).expect("insert");
         }
-        assert_eq!(table.counts(), Counts { column_files: 6 });
+        assert_eq!(table.counts(), no_select(6));
         table.close().expect("close");
         // A column file that was being written, and a file of another kind.
         fs::write(folder.path().join("columns-000007.tmp"), b"half").expect("write");
@@ -1691,7 +1831,7 @@ mod tests {
             names(folder.path()),
             ["lock", "notes.txt", "table-description"]
         );
-        assert_eq!(table.counts(), Counts { column_files: 0 });
+        assert_eq!(table.counts(), no_select(0));
         for name in ["by_id", "by_price", "by_name"] {
             assert_eq!(table.rows_of(name).expect("rows"), []);
         }
@@ -1751,7 +1891,7 @@ mod tests {
         for name in folders {
             assert!(folder.path().join(name).join("inside").exists(), "{name}");
         }
-        assert_eq!(table.counts(), Counts { column_files: 0 });
+        assert_eq!(table.counts(), no_select(0));
     }
 
     #[test]
@@ -1801,5 +1941,704 @@ mod tests {
             .collect();
         ids.dedup();
         assert_eq!(ids.len(), 200);
+    }
+
+    /// The ids of the rows of [`queried_table`], in the order they are
+    /// inserted: the row with the id at place `n` has the row number
+    /// `n + 1`. The ids 4 and 7 are there three times and twice.
+    const QUERIED_IDS: [i64; 14] = [6, 2, 9, 4, 1, 7, 10, 4, 3, 8, 5, 7, 4, 11];
+
+    /// The three indexed values of the row with the id `id`.
+    fn queried_row(id: i64) -> Vec<Value> {
+        typed_row(id, &format!("name {id:02}"), id as f64 * 0.5)
+    }
+
+    /// A table `typed` with the rows of [`QUERIED_IDS`], in buckets of
+    /// `bucket_rows` rows.
+    fn queried_table(folder: &Path, bucket_rows: usize) -> Table {
+        let table = typed_table(folder, bucket_rows, 3);
+        for id in QUERIED_IDS {
+            table.insert(&queried_row(id)).expect("insert");
+        }
+        table
+    }
+
+    /// The row numbers of the rows of [`QUERIED_IDS`] whose id `holds`
+    /// takes, in the order of the id and then of the row number.
+    fn numbers_where(holds: impl Fn(i64) -> bool) -> Vec<u64> {
+        let mut rows: Vec<(i64, u64)> = QUERIED_IDS
+            .iter()
+            .enumerate()
+            .filter(|(_, &id)| holds(id))
+            .map(|(at, &id)| (id, at as u64 + 1))
+            .collect();
+        rows.sort();
+        rows.into_iter().map(|(_, number)| number).collect()
+    }
+
+    fn numbers_of(rows: &[Row]) -> Vec<u64> {
+        rows.iter().map(|row| row.number).collect()
+    }
+
+    /// Which ids an end of a range lets in.
+    type Takes = Box<dyn Fn(i64) -> bool>;
+
+    /// The three kinds of one end of a range, each with what it lets in.
+    type Ends = [(End, Takes); 3];
+
+    /// The three kinds of low end at the id `id` and what each lets in,
+    /// and the same for the high end. `value` makes the indexed value of
+    /// an id.
+    fn ends(id: i64, value: &dyn Fn(i64) -> Value) -> (Ends, Ends) {
+        (
+            [
+                (End::Open, Box::new(|_| true)),
+                (End::Included(value(id)), Box::new(move |one| one >= id)),
+                (End::NotIncluded(value(id)), Box::new(move |one| one > id)),
+            ],
+            [
+                (End::Open, Box::new(|_| true)),
+                (End::Included(value(id)), Box::new(move |one| one <= id)),
+                (End::NotIncluded(value(id)), Box::new(move |one| one < id)),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_range_with_each_kind_of_end_on_an_int_a_float_and_a_text_projection() {
+        let by_id: &dyn Fn(i64) -> Value = &Value::Int;
+        let by_price: &dyn Fn(i64) -> Value = &|id| Value::Float(id as f64 * 0.5);
+        let by_name: &dyn Fn(i64) -> Value = &|id| text(&format!("name {id:02}"));
+        // With buckets of 3 rows the rows are in files and in open
+        // buckets, and with 1000 in one open bucket.
+        for bucket_rows in [3, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = queried_table(folder.path(), bucket_rows);
+            for (indexed, value) in [("id", by_id), ("price", by_price), ("name", by_name)] {
+                let (lows, _) = ends(4, value);
+                for (low, above) in &lows {
+                    let (_, highs) = ends(7, value);
+                    for (high, below) in &highs {
+                        let query = Query::new(indexed).low(low.clone()).high(high.clone());
+                        let rows = table.select(&query).expect("select");
+                        assert_eq!(
+                            numbers_of(&rows),
+                            numbers_where(|id| above(id) && below(id)),
+                            "{indexed} from {low:?} to {high:?}, buckets of {bucket_rows}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_answer_has_the_row_number_and_the_values_in_the_order_of_the_indexed_value() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = queried_table(folder.path(), 3);
+        let query = Query::new("id")
+            .low(End::Included(Value::Int(3)))
+            .high(End::NotIncluded(Value::Int(6)));
+        assert_eq!(
+            table.select(&query).expect("select"),
+            [
+                row(9, [Value::Int(3), text("note 3")]),
+                row(4, [Value::Int(4), text("note 4")]),
+                row(8, [Value::Int(4), text("note 4")]),
+                row(13, [Value::Int(4), text("note 4")]),
+                row(11, [Value::Int(5), text("note 5")]),
+            ]
+        );
+        // All columns of the projection in its order, which is not the
+        // order of the table.
+        let query = Query::new("price")
+            .low(End::NotIncluded(Value::Float(4.5)))
+            .high(End::Open);
+        assert_eq!(
+            table.select(&query).expect("select"),
+            [
+                row(7, [Value::Int(100), Value::Float(5.0)]),
+                row(14, [Value::Int(110), Value::Float(5.5)]),
+            ]
+        );
+        let query = Query::new("name").high(End::Included(text("name 02")));
+        assert_eq!(
+            table.select(&query).expect("select"),
+            [row(5, [text("name 01")]), row(2, [text("name 02")])]
+        );
+    }
+
+    #[test]
+    fn a_range_of_one_value_has_all_the_rows_with_that_value() {
+        for bucket_rows in [3, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = queried_table(folder.path(), bucket_rows);
+            let one_value = |indexed: &str, value: Value| {
+                let query = Query::new(indexed)
+                    .low(End::Included(value.clone()))
+                    .high(End::Included(value));
+                numbers_of(&table.select(&query).expect("select"))
+            };
+            assert_eq!(one_value("id", Value::Int(4)), [4, 8, 13]);
+            assert_eq!(one_value("price", Value::Float(2.0)), [4, 8, 13]);
+            assert_eq!(one_value("name", text("name 07")), [6, 12]);
+        }
+    }
+
+    #[test]
+    fn a_range_that_holds_no_row_gives_an_empty_answer() {
+        for bucket_rows in [3, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = queried_table(folder.path(), bucket_rows);
+            let queries = [
+                // Below all rows, above all rows, and between two rows.
+                Query::new("id").high(End::NotIncluded(Value::Int(1))),
+                Query::new("id").low(End::NotIncluded(Value::Int(11))),
+                Query::new("id").low(End::Included(Value::Int(100))),
+                Query::new("price")
+                    .low(End::NotIncluded(Value::Float(2.0)))
+                    .high(End::NotIncluded(Value::Float(2.5))),
+                Query::new("price").high(End::Included(Value::Float(f64::NEG_INFINITY))),
+                Query::new("name")
+                    .low(End::Included(text("name 025")))
+                    .high(End::Included(text("name 029"))),
+                Query::new("name").high(End::Included(text(""))),
+            ];
+            for query in queries {
+                assert_eq!(table.select(&query).expect("select"), [], "{query:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_low_end_above_the_high_end_gives_an_empty_answer_and_reads_no_file() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = queried_table(folder.path(), 3);
+        assert!(table.counts().column_files > 3);
+        let queries = [
+            Query::new("id")
+                .low(End::Included(Value::Int(7)))
+                .high(End::Included(Value::Int(4))),
+            Query::new("id")
+                .low(End::NotIncluded(Value::Int(5)))
+                .high(End::NotIncluded(Value::Int(4))),
+            Query::new("price")
+                .low(End::Included(Value::Float(f64::INFINITY)))
+                .high(End::Included(Value::Float(f64::NEG_INFINITY))),
+            Query::new("name")
+                .low(End::Included(text("name 07")))
+                .high(End::Included(text("name 04"))),
+            // One value that is not included holds no row either.
+            Query::new("id")
+                .low(End::Included(Value::Int(4)))
+                .high(End::NotIncluded(Value::Int(4))),
+            Query::new("id")
+                .low(End::NotIncluded(Value::Int(4)))
+                .high(End::Included(Value::Int(4))),
+        ];
+        for query in queries {
+            assert_eq!(table.select(&query).expect("select"), [], "{query:?}");
+        }
+        assert_eq!(table.counts().files_read_by_select, 0);
+        assert_eq!(table.counts().column_bytes_read_by_select, 0);
+    }
+
+    #[test]
+    fn the_named_columns_are_in_the_order_they_were_named() {
+        for bucket_rows in [3, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = queried_table(folder.path(), bucket_rows);
+            let range = Query::new("price")
+                .low(End::Included(Value::Float(0.5)))
+                .high(End::Included(Value::Float(1.0)));
+            // Another order than the projection has them.
+            let query = range.clone().columns(["price", "count"]);
+            assert_eq!(
+                table.select(&query).expect("select"),
+                [
+                    row(5, [Value::Float(0.5), Value::Int(10)]),
+                    row(2, [Value::Float(1.0), Value::Int(20)]),
+                ]
+            );
+            // The indexed column left out: the rows are still those of
+            // the range, in the order of the indexed value.
+            let query = range.clone().columns(["count"]);
+            assert_eq!(
+                table.select(&query).expect("select"),
+                [row(5, [Value::Int(10)]), row(2, [Value::Int(20)])]
+            );
+            let query = Query::new("id")
+                .low(End::Included(Value::Int(10)))
+                .columns(["note"]);
+            assert_eq!(
+                table.select(&query).expect("select"),
+                [row(7, [text("note 10")]), row(14, [text("note 11")])]
+            );
+            // The indexed column alone, a column twice, and no column.
+            let query = range.clone().columns(["price"]);
+            assert_eq!(
+                table.select(&query).expect("select"),
+                [row(5, [Value::Float(0.5)]), row(2, [Value::Float(1.0)])]
+            );
+            let query = range.clone().columns(["count", "price", "count"]);
+            assert_eq!(
+                table.select(&query).expect("select"),
+                [
+                    row(5, [Value::Int(10), Value::Float(0.5), Value::Int(10)]),
+                    row(2, [Value::Int(20), Value::Float(1.0), Value::Int(20)]),
+                ]
+            );
+            let query = range.columns(Vec::<String>::new());
+            assert_eq!(
+                table.select(&query).expect("select"),
+                [row(5, []), row(2, [])]
+            );
+        }
+    }
+
+    #[test]
+    fn a_column_with_missing_values_is_in_the_answer() {
+        // In open buckets, and in column files.
+        for bucket_rows in [1000, 2] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = typed_table(folder.path(), bucket_rows, 4);
+            for id in 1..=6 {
+                let mut values = typed_row(id, "a", id as f64);
+                if id % 2 == 0 {
+                    values[3] = Value::Missing;
+                    values[4] = Value::Missing;
+                }
+                table.insert(&values).expect("insert");
+            }
+            let query = Query::new("id")
+                .low(End::Included(Value::Int(2)))
+                .high(End::Included(Value::Int(4)));
+            assert_eq!(
+                table.select(&query).expect("select"),
+                [
+                    row(2, [Value::Int(2), Value::Missing]),
+                    row(3, [Value::Int(3), text("note 3")]),
+                    row(4, [Value::Int(4), Value::Missing]),
+                ]
+            );
+            let query = Query::new("price")
+                .low(End::NotIncluded(Value::Float(3.0)))
+                .columns(["count"]);
+            assert_eq!(
+                table.select(&query).expect("select"),
+                [
+                    row(4, [Value::Missing]),
+                    row(5, [Value::Int(50)]),
+                    row(6, [Value::Missing]),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn each_refused_query_has_its_message_and_reads_no_file() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = queried_table(folder.path(), 3);
+        let unknown = |column: &str| QueryError::UnknownColumn(column.to_string());
+        let wrong_type = |end, column: &str, column_type, value_type| QueryError::WrongEndType {
+            end,
+            column: column.to_string(),
+            column_type,
+            value_type,
+        };
+        let refused = [
+            (
+                Query::new("size"),
+                unknown("size"),
+                "the table has no column \"size\"",
+            ),
+            (
+                // The name of a projection is not the name of a column.
+                Query::new("by_id"),
+                unknown("by_id"),
+                "the table has no column \"by_id\"",
+            ),
+            (
+                Query::new("id").columns(["note", "size"]),
+                unknown("size"),
+                "the table has no column \"size\"",
+            ),
+            (
+                Query::new("note"),
+                QueryError::NotIndexed {
+                    column: "note".to_string(),
+                    projection: "by_id".to_string(),
+                    indexed: "id".to_string(),
+                },
+                "the column \"note\" is not the indexed column of a projection: \
+                 it is in the projection \"by_id\", whose indexed column is \"id\"",
+            ),
+            (
+                Query::new("count").columns(["price"]),
+                QueryError::NotIndexed {
+                    column: "count".to_string(),
+                    projection: "by_price".to_string(),
+                    indexed: "price".to_string(),
+                },
+                "the column \"count\" is not the indexed column of a projection: \
+                 it is in the projection \"by_price\", whose indexed column is \"price\"",
+            ),
+            (
+                Query::new("id").columns(["id", "count"]),
+                QueryError::OtherProjection {
+                    column: "count".to_string(),
+                    projection: "by_price".to_string(),
+                    queried: "by_id".to_string(),
+                },
+                "the column \"count\" is in the projection \"by_price\", \
+                 and the query is on the projection \"by_id\"",
+            ),
+            (
+                // The indexed column of another projection is one too.
+                Query::new("price").columns(["name"]),
+                QueryError::OtherProjection {
+                    column: "name".to_string(),
+                    projection: "by_name".to_string(),
+                    queried: "by_price".to_string(),
+                },
+                "the column \"name\" is in the projection \"by_name\", \
+                 and the query is on the projection \"by_price\"",
+            ),
+            (
+                Query::new("id").low(End::Included(text("4"))),
+                wrong_type(RangeEnd::Low, "id", ColumnType::Int, ColumnType::Text),
+                "the indexed column \"id\" is of the type int, \
+                 and the low end of the range is of the type text",
+            ),
+            (
+                Query::new("price").high(End::NotIncluded(Value::Int(4))),
+                wrong_type(RangeEnd::High, "price", ColumnType::Float, ColumnType::Int),
+                "the indexed column \"price\" is of the type float, \
+                 and the high end of the range is of the type int",
+            ),
+            (
+                Query::new("name")
+                    .low(End::Included(text("a")))
+                    .high(End::Included(Value::Float(1.0))),
+                wrong_type(RangeEnd::High, "name", ColumnType::Text, ColumnType::Float),
+                "the indexed column \"name\" is of the type text, \
+                 and the high end of the range is of the type float",
+            ),
+            (
+                Query::new("id").low(End::NotIncluded(Value::Missing)),
+                QueryError::MissingEnd { end: RangeEnd::Low },
+                "the low end of the range is a missing value",
+            ),
+            (
+                Query::new("name").high(End::Included(Value::Missing)),
+                QueryError::MissingEnd {
+                    end: RangeEnd::High,
+                },
+                "the high end of the range is a missing value",
+            ),
+            (
+                Query::new("price").low(End::Included(Value::Float(f64::NAN))),
+                QueryError::NotANumberEnd { end: RangeEnd::Low },
+                "the low end of the range is \"not a number\"",
+            ),
+            (
+                Query::new("price").high(End::NotIncluded(Value::Float(f64::NAN))),
+                QueryError::NotANumberEnd {
+                    end: RangeEnd::High,
+                },
+                "the high end of the range is \"not a number\"",
+            ),
+        ];
+        let mut messages = Vec::new();
+        for (query, expected, message) in refused {
+            let error = table.select(&query).expect_err("a refused query");
+            assert_eq!(
+                error.to_string(),
+                format!("the query is refused: {message}")
+            );
+            let Error::Query(error) = error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(error, expected, "{query:?}");
+            messages.push(message);
+        }
+        // Each kind of refused query has a message of its own.
+        messages.sort();
+        messages.dedup();
+        assert!(messages.len() >= 12, "{messages:?}");
+        assert_eq!(table.counts().files_read_by_select, 0);
+        assert_eq!(table.counts().column_bytes_read_by_select, 0);
+    }
+
+    #[test]
+    fn select_reads_rows_in_open_buckets_in_files_and_in_both() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 3, 2);
+        let all = Query::new("id");
+        let from_20_to_40 = Query::new("id")
+            .low(End::Included(Value::Int(20)))
+            .high(End::Included(Value::Int(40)));
+        let expected = |ids: &[(u64, i64)]| -> Vec<Row> {
+            ids.iter()
+                .map(|&(number, id)| row(number, [Value::Int(id), text(&format!("note {id}"))]))
+                .collect()
+        };
+
+        // In an open bucket only: no file is there to be read.
+        table.insert(&typed_row(50, "a", 1.0)).expect("insert");
+        table.insert(&typed_row(20, "a", 1.0)).expect("insert");
+        assert_eq!(table.counts().column_files, 0);
+        assert_eq!(
+            table.select(&all).expect("select"),
+            expected(&[(2, 20), (1, 50)])
+        );
+        assert_eq!(
+            table.select(&from_20_to_40).expect("select"),
+            expected(&[(2, 20)])
+        );
+        assert_eq!(table.counts().files_read_by_select, 0);
+
+        // In a file only: the third row fills the bucket.
+        table.insert(&typed_row(30, "a", 1.0)).expect("insert");
+        assert_eq!(table.counts().column_files, 3);
+        assert_eq!(table.state().projections[0].room(), 3);
+        assert_eq!(
+            table.select(&all).expect("select"),
+            expected(&[(2, 20), (3, 30), (1, 50)])
+        );
+        assert_eq!(
+            table.select(&from_20_to_40).expect("select"),
+            expected(&[(2, 20), (3, 30)])
+        );
+        assert_eq!(table.counts().files_read_by_select, 2);
+
+        // In both, with values between those of the file.
+        table.insert(&typed_row(40, "a", 1.0)).expect("insert");
+        table.insert(&typed_row(10, "a", 1.0)).expect("insert");
+        assert_eq!(table.counts().column_files, 3);
+        assert_eq!(
+            table.select(&all).expect("select"),
+            expected(&[(5, 10), (2, 20), (3, 30), (4, 40), (1, 50)])
+        );
+        assert_eq!(
+            table.select(&from_20_to_40).expect("select"),
+            expected(&[(2, 20), (3, 30), (4, 40)])
+        );
+        // A range with rows in the open buckets only, between the values
+        // of the file: the file is opened, and has no row of the range.
+        let query = Query::new("id")
+            .low(End::Included(Value::Int(35)))
+            .high(End::Included(Value::Int(45)));
+        assert_eq!(table.select(&query).expect("select"), expected(&[(4, 40)]));
+
+        // In several files and several open buckets.
+        for id in [45, 15, 35, 25, 5, 55] {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        assert!(table.counts().column_files > 3);
+        assert_eq!(
+            table.select(&from_20_to_40).expect("select"),
+            expected(&[(2, 20), (9, 25), (3, 30), (8, 35), (4, 40)])
+        );
+    }
+
+    #[test]
+    fn rows_of_gives_the_rows_of_a_select_with_no_range_and_no_named_columns() {
+        for bucket_rows in [3, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = queried_table(folder.path(), bucket_rows);
+            for (projection, indexed) in
+                [("by_id", "id"), ("by_price", "price"), ("by_name", "name")]
+            {
+                let rows = table.rows_of(projection).expect("rows");
+                assert_eq!(rows.len(), QUERIED_IDS.len());
+                assert_eq!(table.select(&Query::new(indexed)).expect("select"), rows);
+            }
+        }
+        // And of a table with no row.
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = Table::create(folder.path(), typed()).expect("create");
+        assert_eq!(table.select(&Query::new("name")).expect("select"), []);
+    }
+
+    /// A table of one projection with four columns, indexed on `id`, and
+    /// three column files with the ids 1 to 4, 5 to 8 and 9 to 12. The ids
+    /// 13 and 14 are in an open bucket.
+    fn three_files(folder: &Path) -> Table {
+        let description = Description::new(
+            [
+                TableColumn::new("note", ColumnType::Text),
+                TableColumn::new("id", ColumnType::Int),
+                TableColumn::new("price", ColumnType::Float),
+                TableColumn::new("long", ColumnType::Text),
+            ],
+            [Projection::new(
+                "all",
+                ["note", "id", "price", "long"],
+                "id",
+            )],
+        )
+        .expect("a description");
+        let options = Options {
+            bucket_rows: 4,
+            max_open_buckets: 1,
+        };
+        let table = Table::create_with(folder, description, options).expect("create");
+        for id in 1..=14 {
+            let values = [
+                text(&format!("note {id}")),
+                Value::Int(id),
+                Value::Float(id as f64),
+                text(&"long ".repeat(40)),
+            ];
+            table.insert(&values).expect("insert");
+        }
+        assert_eq!(table.counts(), no_select(3));
+        table
+    }
+
+    /// The bytes that are read from a column file when it is opened and
+    /// the columns at `columns` are read, and the row numbers with
+    /// `row_numbers`.
+    fn bytes_of_parts(path: &Path, row_numbers: bool, columns: &[usize]) -> u64 {
+        let mut file = open_column_file(path).expect("open the column file");
+        if row_numbers {
+            file.read_row_numbers().expect("the row numbers");
+        }
+        for &position in columns {
+            file.read_column(position).expect("a column");
+        }
+        file.bytes_read()
+    }
+
+    #[test]
+    fn a_query_that_reads_one_file_of_several_counts_that_file_and_its_bytes() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = three_files(folder.path());
+        assert_eq!(table.state().projections[0].indexed_position(), 1);
+        let second = folder.path().join("columns-000002");
+
+        let query = Query::new("id")
+            .low(End::Included(Value::Int(6)))
+            .high(End::Included(Value::Int(7)))
+            .columns(["price"]);
+        assert_eq!(
+            table.select(&query).expect("select"),
+            [row(6, [Value::Float(6.0)]), row(7, [Value::Float(7.0)])]
+        );
+        // The one file whose range overlaps the range was opened, and of
+        // it the indexed column, the row numbers and the named column were
+        // read: not the two text columns.
+        let counts = table.counts();
+        assert_eq!(counts.column_files, 3);
+        assert_eq!(counts.files_read_by_select, 1);
+        let read = bytes_of_parts(&second, true, &[1, 2]);
+        assert_eq!(counts.column_bytes_read_by_select, read);
+        let whole = fs::metadata(&second).expect("the file").len();
+        assert_eq!(bytes_of_parts(&second, true, &[0, 1, 2, 3]), whole);
+        assert!(read < whole / 2, "{read} of {whole}");
+
+        // The counts go up with every query. This one names the indexed
+        // column alone, which is read once.
+        let query = query.columns(["id", "id"]);
+        assert_eq!(table.select(&query).expect("select").len(), 2);
+        let counts = table.counts();
+        assert_eq!(counts.files_read_by_select, 2);
+        assert_eq!(
+            counts.column_bytes_read_by_select,
+            read + bytes_of_parts(&second, true, &[1])
+        );
+    }
+
+    #[test]
+    fn of_a_file_with_no_row_in_the_range_only_the_indexed_column_is_read() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 3, 1);
+        // The file of `by_id` has the ids 10, 20 and 40.
+        for id in [10, 40, 20] {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        assert_eq!(table.counts(), no_select(3));
+        let query = Query::new("id")
+            .low(End::Included(Value::Int(25)))
+            .high(End::Included(Value::Int(35)));
+        assert_eq!(table.select(&query).expect("select"), []);
+        let counts = table.counts();
+        assert_eq!(counts.files_read_by_select, 1);
+        assert_eq!(
+            counts.column_bytes_read_by_select,
+            bytes_of_parts(&folder.path().join("columns-000001"), false, &[0])
+        );
+    }
+
+    #[test]
+    fn select_opens_only_the_files_whose_range_overlaps_the_range() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = three_files(folder.path());
+        let files_read = |query: Query, rows: usize| {
+            let before = table.counts().files_read_by_select;
+            assert_eq!(
+                table.select(&query).expect("select").len(),
+                rows,
+                "{query:?}"
+            );
+            table.counts().files_read_by_select - before
+        };
+        let int = Value::Int;
+        assert_eq!(files_read(Query::new("id"), 14), 3);
+        assert_eq!(
+            files_read(Query::new("id").high(End::Included(int(4))), 4),
+            1
+        );
+        assert_eq!(
+            files_read(Query::new("id").high(End::Included(int(5))), 5),
+            2
+        );
+        assert_eq!(
+            files_read(Query::new("id").low(End::Included(int(8))), 7),
+            2
+        );
+        // A file that only touches an end that is not included is not
+        // opened.
+        assert_eq!(
+            files_read(Query::new("id").high(End::NotIncluded(int(5))), 4),
+            1
+        );
+        assert_eq!(
+            files_read(Query::new("id").low(End::NotIncluded(int(8))), 6),
+            1
+        );
+        // Ranges outside the values of all files: the rows of the open
+        // bucket are found, and no file is opened.
+        assert_eq!(
+            files_read(Query::new("id").low(End::Included(int(13))), 2),
+            0
+        );
+        assert_eq!(
+            files_read(Query::new("id").high(End::Included(int(0))), 0),
+            0
+        );
+        assert_eq!(
+            files_read(
+                Query::new("id")
+                    .low(End::Included(int(2)))
+                    .high(End::Included(int(3))),
+                2
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn select_fails_when_a_column_file_cannot_be_read() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = three_files(folder.path());
+        fs::write(folder.path().join("columns-000002"), b"not a column file").expect("write");
+        let query = Query::new("id").low(End::Included(Value::Int(6)));
+        let error = table.select(&query).expect_err("a damaged file");
+        assert!(matches!(error, Error::ColumnFile(_)), "{error:?}");
+        // A query that does not need the file is answered.
+        let query = Query::new("id").high(End::Included(Value::Int(3)));
+        assert_eq!(table.select(&query).expect("select").len(), 3);
     }
 }
