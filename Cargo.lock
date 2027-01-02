@@ -234,6 +234,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pli-columnar"
+version = "0.1.0"
+dependencies = [
+ "pli-engine",
+ "tempfile",
+]
+
+[[package]]
 name = "pli-compare"
 version = "0.1.0"
 dependencies = [
@@ -250,6 +258,7 @@ version = "0.1.0"
 dependencies = [
  "pli-bench",
  "pli-cli",
+ "pli-columnar",
  "pli-compare",
  "pli-engine",
  "pli-local",

@@ -2,9 +2,9 @@
 //! number sizes of the machine it runs on. A file written on one machine
 //! is then the same bytes on every other.
 //!
-//! This is a check of the source text of the two crates that write and
-//! read store files, `pli-engine` and `pli-local`: every file under their
-//! `src/` folders, the unit tests in them included. A number goes into a
+//! This is a check of the source text of the three crates that write and
+//! read the files of a store or of a table, `pli-engine`, `pli-local` and
+//! `pli-columnar`: every file under their `src/` folders, the unit tests in them included. A number goes into a
 //! file through `to_le_bytes` and comes out through `from_le_bytes`, on a
 //! `u32`, a `u64` or an `i64`. A floating-point number goes through
 //! `to_bits` and `from_bits`, as a `u64`. What is refused:
@@ -141,13 +141,15 @@ fn no_file_format_code_uses_the_byte_order_or_the_number_sizes_of_the_machine() 
     let mut files = Vec::new();
     rust_files(&workspace.join("engine").join("src"), &mut files);
     rust_files(&workspace.join("local").join("src"), &mut files);
+    rust_files(&workspace.join("columnar").join("src"), &mut files);
     files.sort();
 
-    // The four modules that hold a file format are among them, and they
+    // The five modules that hold a file format are among them, and they
     // do write and read numbers, so the check has something to look at.
     for module in [
         "bucket_file.rs",
         "column_file.rs",
+        "description_file.rs",
         "log.rs",
         "store_list.rs",
     ] {

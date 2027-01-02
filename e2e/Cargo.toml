@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 pli-engine = { path = "../engine" }
 pli-local = { path = "../local" }
+pli-columnar = { path = "../columnar" }
 pli-bench = { path = "../bench" }
 pli-cli = { path = "../cli" }
 pli-compare = { path = "../compare" }
