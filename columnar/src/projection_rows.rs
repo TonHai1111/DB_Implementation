@@ -26,6 +26,22 @@
 //! [`OpenBuckets::take_and_split`] does it. The bucket stays in memory
 //! until its file is complete.
 //!
+//! # A range query
+//!
+//! [`ProjectionRows::select`] gives the rows whose indexed value is in a
+//! range, with the columns that are wanted. It asks the [`IntervalIndex`]
+//! for the column files whose range of indexed values overlaps the range
+//! of the query, and opens no other file. The index takes a range that is
+//! closed at both ends: an open end of the query is asked as the lowest or
+//! the highest indexed value of all files, and a file that only touches an
+//! end whose value is not included is left out afterwards, by the range of
+//! the file, which the projection keeps under the number of the file. From
+//! a file the indexed column is read first. The row numbers and the wanted
+//! columns are read only when the file has a row in the range, and no
+//! other column is read. The rows of the open buckets that are in the
+//! range are in the answer too. A range whose low end is above its high
+//! end holds no row, and no file is opened for it.
+//!
 //! # The other columns as bytes
 //!
 //! They are only in memory, never in a file. For each column of the
@@ -36,14 +52,68 @@
 //! `text` is its length in bytes, a `u64`, and its bytes in UTF-8.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::path::Path;
 
 use pli_engine::{
-    open_column_file, write_column_file, BucketId, Column, ColumnType, ColumnValue, FloatKey,
-    IntervalIndex, Key, OpenBuckets, COLUMN_FILE_TEMPORARY_SUFFIX,
+    open_column_file, write_column_file, BucketId, Column, ColumnFile, ColumnFileError,
+    ColumnFilePart, ColumnType, ColumnValue, FloatKey, Interval, IntervalIndex, Key, OpenBuckets,
+    COLUMN_FILE_TEMPORARY_SUFFIX,
 };
 
-use crate::{Description, Error, Options, Projection, Row, Value};
+use crate::{Description, End, Error, Options, Projection, Row, Value};
+
+/// What the range queries of a table have read from its column files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SelectCounts {
+    /// The column files that were opened.
+    pub(crate) files: u64,
+    /// The bytes that were read from them.
+    pub(crate) bytes: u64,
+}
+
+/// The value of one row of a column that was read from a column file.
+fn value_of(value: Option<ColumnValue<'_>>) -> Value {
+    match value {
+        None => Value::Missing,
+        Some(ColumnValue::Int(number)) => Value::Int(number),
+        Some(ColumnValue::Float(number)) => Value::Float(number),
+        Some(ColumnValue::Text(text)) => Value::Text(text.to_string()),
+    }
+}
+
+/// Whether `key` is not below the low end `low` of a range.
+fn not_below<K: Ord>(low: &Bound<K>, key: &K) -> bool {
+    match low {
+        Bound::Unbounded => true,
+        Bound::Included(low) => key >= low,
+        Bound::Excluded(low) => key > low,
+    }
+}
+
+/// Whether `key` is not above the high end `high` of a range.
+fn not_above<K: Ord>(high: &Bound<K>, key: &K) -> bool {
+    match high {
+        Bound::Unbounded => true,
+        Bound::Included(high) => key <= high,
+        Bound::Excluded(high) => key < high,
+    }
+}
+
+/// Whether the range from `low` to `high` can hold no key: its low end is
+/// above its high end, or the two are one value that is not included at
+/// both ends.
+fn holds_no_key<K: Ord>(low: &Bound<K>, high: &Bound<K>) -> bool {
+    match (low, high) {
+        (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
+        (Bound::Included(low), Bound::Included(high)) => low > high,
+        (
+            Bound::Included(low) | Bound::Excluded(low),
+            Bound::Included(high) | Bound::Excluded(high),
+        ) => low >= high,
+    }
+}
 
 /// What the name of every column file of a table starts with.
 const COLUMN_FILE_PREFIX: &str = "columns-";
@@ -244,6 +314,12 @@ struct Keyed<K: Key> {
     /// The lowest and the highest indexed value of every column file of
     /// the projection, under the number of the file.
     index: IntervalIndex<K>,
+    /// The same range of every column file, by the number of the file. A
+    /// range query looks a file up here that the index gave it.
+    ranges: BTreeMap<u64, Interval<K>>,
+    /// The lowest and the highest indexed value of all column files of the
+    /// projection. `None` while it has no file.
+    all_files: Option<Interval<K>>,
 }
 
 impl<K: IndexedKey> Keyed<K> {
@@ -251,7 +327,151 @@ impl<K: IndexedKey> Keyed<K> {
         Keyed {
             open: OpenBuckets::new(options.max_open_buckets, options.bucket_rows),
             index: IntervalIndex::new(),
+            ranges: BTreeMap::new(),
+            all_files: None,
         }
+    }
+
+    /// The end of a range as a bound of keys. The end was checked: its
+    /// value has the type of the indexed column.
+    fn bound(end: &End) -> Bound<K> {
+        let key = |value| K::of_value(value).expect("the end was checked");
+        match end {
+            End::Open => Bound::Unbounded,
+            End::Included(value) => Bound::Included(key(value)),
+            End::NotIncluded(value) => Bound::Excluded(key(value)),
+        }
+    }
+
+    /// The numbers of the column files whose range of indexed values
+    /// overlaps the range from `low` to `high`, in ascending order. The
+    /// index is asked for them.
+    fn files_in(&self, low: &Bound<K>, high: &Bound<K>) -> Vec<u64> {
+        let Some(all_files) = &self.all_files else {
+            return Vec::new();
+        };
+        // The index takes a range that is closed at both ends.
+        let from = match low {
+            Bound::Unbounded => all_files.low(),
+            Bound::Included(low) | Bound::Excluded(low) => low,
+        };
+        let to = match high {
+            Bound::Unbounded => all_files.high(),
+            Bound::Included(high) | Bound::Excluded(high) => high,
+        };
+        let Some(asked) = Interval::new(from.clone(), to.clone()) else {
+            // The range ends below the lowest value of all files, or
+            // starts above the highest.
+            return Vec::new();
+        };
+        let mut files: Vec<u64> = self
+            .index
+            .search(&asked)
+            .into_iter()
+            .map(|id| id.0)
+            .filter(|number| {
+                // A file that only touches an end that is not included
+                // holds no row of the range.
+                let range = &self.ranges[number];
+                not_below(low, range.high()) && not_above(high, range.low())
+            })
+            .collect();
+        files.sort_unstable();
+        files.dedup();
+        files
+    }
+
+    /// The rows whose indexed value is in the range from `low` to `high`,
+    /// with the columns at the positions `wanted` of the projection, in
+    /// the order of `wanted`: see the top of this module. The rows are
+    /// sorted by the indexed value and then by the row number.
+    fn select(
+        &self,
+        layout: &Layout,
+        folder: &Path,
+        (low, high): (&End, &End),
+        wanted: &[usize],
+        counts: &mut SelectCounts,
+    ) -> Result<Vec<Row>, Error> {
+        let (low, high) = (Self::bound(low), Self::bound(high));
+        if holds_no_key(&low, &high) {
+            return Ok(Vec::new());
+        }
+        let mut found: Vec<(K, Row)> = Vec::new();
+        for number in self.files_in(&low, &high) {
+            let mut file = open_column_file(folder.join(column_file_name(number)))?;
+            counts.files += 1;
+            let read = Self::select_from_file(&mut file, layout, (&low, &high), wanted, &mut found);
+            counts.bytes += file.bytes_read();
+            read?;
+        }
+        for bucket in self.open.buckets() {
+            for entry in bucket.entries() {
+                let key = entry.key();
+                if !(not_below(&low, key) && not_above(&high, key)) {
+                    continue;
+                }
+                let others = entry.value().expect("a row is a put");
+                let all = layout.decode(key.to_value(), others);
+                let values = wanted.iter().map(|&position| all[position].clone());
+                let row = Row {
+                    number: entry.sequence(),
+                    values: values.collect(),
+                };
+                found.push((key.clone(), row));
+            }
+        }
+        found.sort_by(|(one_key, one), (other_key, other)| {
+            one_key.cmp(other_key).then(one.number.cmp(&other.number))
+        });
+        Ok(found.into_iter().map(|(_, row)| row).collect())
+    }
+
+    /// Adds the rows of one column file that are in the range to `found`.
+    /// The indexed column is read first; the row numbers and the wanted
+    /// columns only when a row of the file is in the range.
+    fn select_from_file(
+        file: &mut ColumnFile,
+        layout: &Layout,
+        (low, high): (&Bound<K>, &Bound<K>),
+        wanted: &[usize],
+        found: &mut Vec<(K, Row)>,
+    ) -> Result<(), Error> {
+        let indexed = file.read_column(layout.indexed)?;
+        let mut in_range: Vec<(usize, K)> = Vec::new();
+        for at in 0..indexed.rows() {
+            // Every row of a column file has an indexed value.
+            let key = K::of_value(&value_of(indexed.value(at))).ok_or(
+                ColumnFileError::WrongContent(ColumnFilePart::Column(layout.indexed)),
+            )?;
+            if not_below(low, &key) && not_above(high, &key) {
+                in_range.push((at, key));
+            }
+        }
+        if in_range.is_empty() {
+            return Ok(());
+        }
+        let row_numbers = file.read_row_numbers()?;
+        // Each wanted column is read once, and the indexed one not again.
+        let mut columns: Vec<Option<Column>> = layout.types.iter().map(|_| None).collect();
+        columns[layout.indexed] = Some(indexed);
+        for &position in wanted {
+            if columns[position].is_none() {
+                columns[position] = Some(file.read_column(position)?);
+            }
+        }
+        for (at, key) in in_range {
+            let values = wanted.iter().map(|&position| {
+                let column = columns[position].as_ref().expect("the column was read");
+                value_of(column.value(at))
+            });
+            let row = Row {
+                number: row_numbers[at],
+                values: values.collect(),
+            };
+            found.push((key, row));
+        }
+        Ok(())
     }
 
     /// Adds a row to the open bucket that owns its indexed value. A bucket
@@ -316,7 +536,16 @@ impl<K: IndexedKey> Keyed<K> {
                 .bucket(at)
                 .interval()
                 .expect("a full bucket holds a row");
-            self.index.insert(interval, BucketId(*next_file));
+            self.index.insert(interval.clone(), BucketId(*next_file));
+            self.all_files = Some(match &self.all_files {
+                None => interval.clone(),
+                Some(all) => Interval::new(
+                    all.low().min(interval.low()).clone(),
+                    all.high().max(interval.high()).clone(),
+                )
+                .expect("the lowest value is not above the highest"),
+            });
+            self.ranges.insert(*next_file, interval);
             files.push(*next_file);
             *next_file += 1;
             self.open.take_and_split(at);
@@ -441,12 +670,7 @@ impl ProjectionRows {
             for (at, &number) in row_numbers.iter().enumerate() {
                 let values = columns
                     .iter()
-                    .map(|column| match column.value(at) {
-                        None => Value::Missing,
-                        Some(ColumnValue::Int(number)) => Value::Int(number),
-                        Some(ColumnValue::Float(number)) => Value::Float(number),
-                        Some(ColumnValue::Text(text)) => Value::Text(text.to_string()),
-                    })
+                    .map(|column| value_of(column.value(at)))
                     .collect();
                 rows.push(Row { number, values });
             }
@@ -454,6 +678,30 @@ impl ProjectionRows {
         with_keyed!(&self.kind, keyed => keyed.open_rows(&self.layout, &mut rows));
         rows.sort_by(|one, other| self.layout.compare(one, other));
         Ok(rows)
+    }
+
+    /// The rows of the projection whose indexed value is in the range from
+    /// `low` to `high`, with the columns at the positions `wanted` of the
+    /// projection, in that order, sorted by the indexed value and then by
+    /// the row number. The values of the two ends were checked: they have
+    /// the type of the indexed column. What is read from the column files
+    /// is added to `counts`. See the top of this module.
+    pub(crate) fn select(
+        &self,
+        folder: &Path,
+        ends: (&End, &End),
+        wanted: &[usize],
+        counts: &mut SelectCounts,
+    ) -> Result<Vec<Row>, Error> {
+        let layout = &self.layout;
+        with_keyed!(&self.kind, keyed => keyed.select(layout, folder, ends, wanted, counts))
+    }
+
+    /// The position of the indexed column among the columns of the
+    /// projection.
+    #[cfg(test)]
+    pub(crate) fn indexed_position(&self) -> usize {
+        self.layout.indexed
     }
 
     /// The number of open buckets of the projection.
@@ -577,6 +825,37 @@ mod tests {
         };
         assert!(alone.encode_others(&[&Value::Float(1.5)]).is_empty());
         assert_eq!(alone.decode(Value::Float(1.5), &[]), [Value::Float(1.5)]);
+    }
+
+    #[test]
+    fn a_range_with_its_low_end_above_its_high_end_holds_no_key() {
+        use Bound::{Excluded, Included, Unbounded};
+        assert!(holds_no_key(&Included(5), &Included(4)));
+        assert!(holds_no_key(&Excluded(5), &Excluded(4)));
+        assert!(!holds_no_key(&Included(5), &Included(5)));
+        // One value that is not included at both ends.
+        assert!(holds_no_key(&Included(5), &Excluded(5)));
+        assert!(holds_no_key(&Excluded(5), &Included(5)));
+        assert!(holds_no_key(&Excluded(5), &Excluded(5)));
+        assert!(!holds_no_key(&Included(4), &Excluded(5)));
+        assert!(!holds_no_key(&Unbounded, &Included(i64::MIN)));
+        assert!(!holds_no_key(&Excluded(i64::MAX), &Unbounded));
+        assert!(!holds_no_key::<i64>(&Unbounded, &Unbounded));
+    }
+
+    #[test]
+    fn a_key_is_checked_against_each_kind_of_end() {
+        use Bound::{Excluded, Included, Unbounded};
+        assert!(not_below(&Unbounded, &i64::MIN));
+        assert!(not_below(&Included(3), &3));
+        assert!(!not_below(&Excluded(3), &3));
+        assert!(not_below(&Excluded(3), &4));
+        assert!(!not_below(&Included(3), &2));
+        assert!(not_above(&Unbounded, &i64::MAX));
+        assert!(not_above(&Included(3), &3));
+        assert!(!not_above(&Excluded(3), &3));
+        assert!(not_above(&Excluded(3), &2));
+        assert!(!not_above(&Included(3), &4));
     }
 
     #[test]

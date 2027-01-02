@@ -1,11 +1,11 @@
 //! Integration test of the public API: a table is made on a folder from a
 //! description, closed and opened again, and its folder is open in one
 //! table at a time. Rows are inserted into it and read back from every
-//! projection.
+//! projection, and a range query gives the rows of a range.
 
 use pli_columnar::{
-    ColumnType, Counts, Description, DescriptionError, Error, Options, Projection, Row, RowError,
-    Table, TableColumn, Value,
+    ColumnType, Counts, Description, DescriptionError, End, Error, Options, Projection, Query,
+    QueryError, Row, RowError, Table, TableColumn, Value,
 };
 
 fn description() -> Description {
@@ -190,12 +190,26 @@ fn a_table_that_is_opened_again_is_empty() {
             .insert(&[Value::Int(id), Value::Float(0.5), Value::Missing])
             .expect("insert");
     }
-    assert_eq!(table.counts(), Counts { column_files: 4 });
+    assert_eq!(
+        table.counts(),
+        Counts {
+            column_files: 4,
+            files_read_by_select: 0,
+            column_bytes_read_by_select: 0,
+        }
+    );
     assert!(folder.path().join("columns-000004").exists());
     table.close().expect("close");
 
     let table = Table::open_with(folder.path(), options).expect("open");
-    assert_eq!(table.counts(), Counts { column_files: 0 });
+    assert_eq!(
+        table.counts(),
+        Counts {
+            column_files: 0,
+            files_read_by_select: 0,
+            column_bytes_read_by_select: 0,
+        }
+    );
     assert_eq!(table.rows_of("by_id").expect("rows"), []);
     assert!(!folder.path().join("columns-000001").exists());
 
@@ -206,4 +220,76 @@ fn a_table_that_is_opened_again_is_empty() {
     drop(table);
     let error = Table::open_with(folder.path(), zero).expect_err("0 rows");
     assert!(matches!(error, Error::ZeroBucketRows), "{error:?}");
+}
+
+#[test]
+fn a_range_query_gives_the_rows_of_a_range_with_the_named_columns() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let options = Options {
+        bucket_rows: 2,
+        max_open_buckets: 2,
+    };
+    let table = Table::create_with(folder.path(), description(), options).expect("create");
+    for (id, price, name) in [
+        (7, 1.5, "pen"),
+        (3, 0.25, "cup"),
+        (7, 9.0, "ink"),
+        (5, 2.0, "pad"),
+    ] {
+        table
+            .insert(&[Value::Int(id), Value::Float(price), text(name)])
+            .expect("insert");
+    }
+    let row = |number, values: Vec<Value>| Row { number, values };
+
+    let query = Query::new("id")
+        .low(End::NotIncluded(Value::Int(3)))
+        .high(End::Included(Value::Int(7)))
+        .columns(["name", "id"]);
+    assert_eq!(
+        table.select(&query).expect("select"),
+        [
+            row(4, vec![text("pad"), Value::Int(5)]),
+            row(1, vec![text("pen"), Value::Int(7)]),
+            row(3, vec![text("ink"), Value::Int(7)]),
+        ]
+    );
+    let counts = table.counts();
+    assert!(counts.files_read_by_select >= 1);
+    assert!(counts.column_bytes_read_by_select > 0);
+
+    // With no range and no named columns, the projection whole.
+    assert_eq!(
+        table.select(&Query::new("price")).expect("select"),
+        table.rows_of("by_price").expect("rows")
+    );
+
+    // The low end above the high end: no row, and no file is read.
+    let query = Query::new("price")
+        .low(End::Included(Value::Float(2.0)))
+        .high(End::Included(Value::Float(1.0)));
+    let before = table.counts();
+    assert_eq!(table.select(&query).expect("select"), []);
+    assert_eq!(table.counts(), before);
+
+    let error = table
+        .select(&Query::new("name"))
+        .expect_err("not an indexed column");
+    assert!(
+        matches!(&error, Error::Query(QueryError::NotIndexed { projection, .. }) if projection == "by_id"),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "the query is refused: the column \"name\" is not the indexed column of a projection: \
+         it is in the projection \"by_id\", whose indexed column is \"id\""
+    );
+    let error = table
+        .select(&Query::new("id").columns(["price"]))
+        .expect_err("a column of another projection");
+    assert_eq!(
+        error.to_string(),
+        "the query is refused: the column \"price\" is in the projection \"by_price\", \
+         and the query is on the projection \"by_id\""
+    );
 }

@@ -53,7 +53,128 @@ pub enum Error {
     UnknownProjection(String),
     /// A column file of the table cannot be read.
     ColumnFile(ColumnFileError),
+    /// The query given to [`Table::select`](crate::Table::select) is
+    /// refused. No file was read.
+    Query(QueryError),
 }
+
+/// The low or the high end of the range of a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeEnd {
+    /// The low end.
+    Low,
+    /// The high end.
+    High,
+}
+
+impl RangeEnd {
+    /// The name of the end: `low` or `high`.
+    pub fn name(self) -> &'static str {
+        match self {
+            RangeEnd::Low => "low",
+            RangeEnd::High => "high",
+        }
+    }
+}
+
+/// What is wrong with a query that a table refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryError {
+    /// The table has no column with this name: the first column of the
+    /// query, or a named column of the answer.
+    UnknownColumn(String),
+    /// The first column of the query is not the indexed column of a
+    /// projection.
+    NotIndexed {
+        /// The name of the column.
+        column: String,
+        /// The name of the projection the column is in.
+        projection: String,
+        /// The name of the indexed column of that projection.
+        indexed: String,
+    },
+    /// A named column of the answer is in another projection than the one
+    /// the query is on.
+    OtherProjection {
+        /// The name of the column.
+        column: String,
+        /// The name of the projection the column is in.
+        projection: String,
+        /// The name of the projection the query is on.
+        queried: String,
+    },
+    /// The value of an end of the range has another type than the indexed
+    /// column.
+    WrongEndType {
+        /// Which end it is.
+        end: RangeEnd,
+        /// The name of the indexed column.
+        column: String,
+        /// The type of the indexed column.
+        column_type: ColumnType,
+        /// The type of the value of the end.
+        value_type: ColumnType,
+    },
+    /// The value of an end of the range is `Missing`.
+    MissingEnd {
+        /// Which end it is.
+        end: RangeEnd,
+    },
+    /// The value of an end of the range is "not a number".
+    NotANumberEnd {
+        /// Which end it is.
+        end: RangeEnd,
+    },
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            QueryError::UnknownColumn(column) => {
+                write!(f, "the table has no column {column:?}")
+            }
+            QueryError::NotIndexed {
+                column,
+                projection,
+                indexed,
+            } => write!(
+                f,
+                "the column {column:?} is not the indexed column of a projection: \
+                 it is in the projection {projection:?}, whose indexed column is {indexed:?}"
+            ),
+            QueryError::OtherProjection {
+                column,
+                projection,
+                queried,
+            } => write!(
+                f,
+                "the column {column:?} is in the projection {projection:?}, \
+                 and the query is on the projection {queried:?}"
+            ),
+            QueryError::WrongEndType {
+                end,
+                column,
+                column_type,
+                value_type,
+            } => write!(
+                f,
+                "the indexed column {column:?} is of the type {}, \
+                 and the {} end of the range is of the type {}",
+                column_type.name(),
+                end.name(),
+                value_type.name()
+            ),
+            QueryError::MissingEnd { end } => {
+                write!(f, "the {} end of the range is a missing value", end.name())
+            }
+            QueryError::NotANumberEnd { end } => {
+                write!(f, "the {} end of the range is \"not a number\"", end.name())
+            }
+        }
+    }
+}
+
+impl std::error::Error for QueryError {}
 
 /// What is wrong with a row that a table refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +269,7 @@ impl fmt::Display for Error {
                 write!(f, "the table has no projection {name:?}")
             }
             Error::ColumnFile(error) => write!(f, "a column file of the table: {error}"),
+            Error::Query(error) => write!(f, "the query is refused: {error}"),
         }
     }
 }
@@ -159,6 +281,7 @@ impl std::error::Error for Error {
             Error::DescriptionFile(error) => Some(error),
             Error::Row(error) | Error::RowOfList { error, .. } => Some(error),
             Error::ColumnFile(error) => Some(error),
+            Error::Query(error) => Some(error),
             _ => None,
         }
     }
@@ -229,6 +352,31 @@ mod tests {
             },
             Error::UnknownProjection("by_id".to_string()),
             Error::ColumnFile(ColumnFileError::BadMarker),
+            Error::Query(QueryError::UnknownColumn("size".to_string())),
+            Error::Query(QueryError::NotIndexed {
+                column: "name".to_string(),
+                projection: "by_id".to_string(),
+                indexed: "id".to_string(),
+            }),
+            Error::Query(QueryError::OtherProjection {
+                column: "price".to_string(),
+                projection: "by_price".to_string(),
+                queried: "by_id".to_string(),
+            }),
+            Error::Query(QueryError::WrongEndType {
+                end: RangeEnd::Low,
+                column: "id".to_string(),
+                column_type: ColumnType::Int,
+                value_type: ColumnType::Text,
+            }),
+            Error::Query(QueryError::MissingEnd { end: RangeEnd::Low }),
+            Error::Query(QueryError::MissingEnd {
+                end: RangeEnd::High,
+            }),
+            Error::Query(QueryError::NotANumberEnd { end: RangeEnd::Low }),
+            Error::Query(QueryError::NotANumberEnd {
+                end: RangeEnd::High,
+            }),
         ];
         let mut messages = Vec::new();
         for error in &errors {
@@ -321,6 +469,56 @@ mod tests {
             .to_string(),
             "row 3 of the list is refused: \
              the value of the column \"price\" is \"not a number\""
+        );
+    }
+
+    #[test]
+    fn the_message_of_a_refused_query_says_what_is_wrong() {
+        assert_eq!(
+            Error::Query(QueryError::UnknownColumn("size".to_string())).to_string(),
+            "the query is refused: the table has no column \"size\""
+        );
+        assert_eq!(
+            Error::Query(QueryError::NotIndexed {
+                column: "name".to_string(),
+                projection: "by_id".to_string(),
+                indexed: "id".to_string(),
+            })
+            .to_string(),
+            "the query is refused: the column \"name\" is not the indexed column of a \
+             projection: it is in the projection \"by_id\", whose indexed column is \"id\""
+        );
+        assert_eq!(
+            Error::Query(QueryError::OtherProjection {
+                column: "price".to_string(),
+                projection: "by_price".to_string(),
+                queried: "by_id".to_string(),
+            })
+            .to_string(),
+            "the query is refused: the column \"price\" is in the projection \"by_price\", \
+             and the query is on the projection \"by_id\""
+        );
+        assert_eq!(
+            Error::Query(QueryError::WrongEndType {
+                end: RangeEnd::High,
+                column: "id".to_string(),
+                column_type: ColumnType::Int,
+                value_type: ColumnType::Text,
+            })
+            .to_string(),
+            "the query is refused: the indexed column \"id\" is of the type int, \
+             and the high end of the range is of the type text"
+        );
+        assert_eq!(
+            Error::Query(QueryError::MissingEnd { end: RangeEnd::Low }).to_string(),
+            "the query is refused: the low end of the range is a missing value"
+        );
+        assert_eq!(
+            Error::Query(QueryError::NotANumberEnd {
+                end: RangeEnd::High
+            })
+            .to_string(),
+            "the query is refused: the high end of the range is \"not a number\""
         );
     }
 }
