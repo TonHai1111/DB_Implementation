@@ -143,9 +143,14 @@ fn no_file_format_code_uses_the_byte_order_or_the_number_sizes_of_the_machine() 
     rust_files(&workspace.join("local").join("src"), &mut files);
     files.sort();
 
-    // The three modules that hold a file format are among them, and they
+    // The four modules that hold a file format are among them, and they
     // do write and read numbers, so the check has something to look at.
-    for module in ["bucket_file.rs", "log.rs", "store_list.rs"] {
+    for module in [
+        "bucket_file.rs",
+        "column_file.rs",
+        "log.rs",
+        "store_list.rs",
+    ] {
         let path = files
             .iter()
             .find(|path| path.file_name().is_some_and(|name| name == module))
@@ -163,4 +168,10 @@ fn no_file_format_code_uses_the_byte_order_or_the_number_sizes_of_the_machine() 
         }
     }
     assert_eq!(problems, Vec::<String>::new());
+
+    // The column, which the column file writes and reads, is among the
+    // files that were checked.
+    assert!(files
+        .iter()
+        .any(|path| path.file_name().is_some_and(|name| name == "column.rs")));
 }
