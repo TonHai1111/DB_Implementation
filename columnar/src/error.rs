@@ -3,9 +3,9 @@
 use std::fmt;
 use std::io;
 
-use pli_engine::{ColumnFileError, ColumnType};
+use pli_engine::{ColumnFileError, ColumnType, LogError};
 
-use crate::{DescriptionFileError, TableListError};
+use crate::{DescriptionFileError, LogRecordError, TableListError};
 
 /// The error of every `Table` function.
 #[derive(Debug)]
@@ -45,6 +45,30 @@ pub enum Error {
     /// [`Options::max_open_buckets`](crate::Options::max_open_buckets) is
     /// 0. Nothing was read or changed.
     ZeroMaxOpenBuckets,
+    /// [`Options::max_log_bytes`](crate::Options::max_log_bytes) is 0.
+    /// Nothing was read or changed.
+    ZeroMaxLogBytes,
+    /// The log of the table, the file `log`, is not a log this table can
+    /// use: its marker is wrong, it has a version this code does not
+    /// know, or it holds keys of another key type than `u64`. Only
+    /// [`Table::open`](crate::Table::open) returns this. Nothing in the
+    /// folder was changed.
+    Log(LogError),
+    /// A record of the table's log is not a row of the table's
+    /// description. Only [`Table::open`](crate::Table::open) returns
+    /// this. Nothing in the folder was changed.
+    LogRecord {
+        /// The row number of the record.
+        row: u64,
+        /// Why the record is not a row of the table.
+        error: LogRecordError,
+    },
+    /// An earlier insert could not force the log to disk, with
+    /// [`Options::sync_writes`](crate::Options::sync_writes), so the log
+    /// on disk may have a hole and the table takes no more rows. Nothing
+    /// was written and the table is unchanged. Open the table again to
+    /// insert again.
+    LogNotForced,
     /// The row given to [`Table::insert`](crate::Table::insert) is
     /// refused. The table is unchanged.
     Row(RowError),
@@ -274,6 +298,20 @@ impl fmt::Display for Error {
             Error::ZeroMaxOpenBuckets => {
                 write!(f, "the highest number of open buckets must be at least 1")
             }
+            Error::ZeroMaxLogBytes => write!(
+                f,
+                "the size of the log before a save point must be at least 1 byte"
+            ),
+            Error::Log(error) => write!(f, "the log of the table: {error}"),
+            Error::LogRecord { row, error } => write!(
+                f,
+                "the log of the table: the record of row {row} is not a row of the table: {error}"
+            ),
+            Error::LogNotForced => write!(
+                f,
+                "an earlier insert could not force the log to disk: \
+                 open the table again before the next insert"
+            ),
             Error::Row(error) => write!(f, "the row is refused: {error}"),
             Error::RowOfList { row, error } => {
                 write!(f, "row {row} of the list is refused: {error}")
@@ -293,6 +331,8 @@ impl std::error::Error for Error {
             Error::Io(error) => Some(error),
             Error::DescriptionFile(error) => Some(error),
             Error::TableList(error) => Some(error),
+            Error::Log(error) => Some(error),
+            Error::LogRecord { error, .. } => Some(error),
             Error::Row(error) | Error::RowOfList { error, .. } => Some(error),
             Error::ColumnFile(error) => Some(error),
             Error::Query(error) => Some(error),
@@ -316,6 +356,17 @@ impl From<DescriptionFileError> for Error {
 impl From<TableListError> for Error {
     fn from(error: TableListError) -> Error {
         Error::TableList(error)
+    }
+}
+
+impl From<LogError> for Error {
+    /// A log that cannot be read at all is [`Error::Io`], and one that
+    /// cannot be used is [`Error::Log`].
+    fn from(error: LogError) -> Error {
+        match error {
+            LogError::Io(error) => Error::Io(error),
+            error => Error::Log(error),
+        }
     }
 }
 
@@ -367,6 +418,18 @@ mod tests {
             Error::MissingColumnFile("columns-000003".to_string()),
             Error::ZeroBucketRows,
             Error::ZeroMaxOpenBuckets,
+            Error::ZeroMaxLogBytes,
+            Error::Log(LogError::BadMarker),
+            Error::Log(LogError::UnknownVersion(7)),
+            Error::Log(LogError::WrongKeyType {
+                file: pli_engine::KeyType::Text,
+                expected: pli_engine::KeyType::U64,
+            }),
+            Error::LogRecord {
+                row: 12,
+                error: LogRecordError::Truncated,
+            },
+            Error::LogNotForced,
             Error::Row(RowError::WrongCount {
                 values: 1,
                 columns: 2,
@@ -476,6 +539,39 @@ mod tests {
             Error::UnknownProjection("by_id".to_string()).to_string(),
             "the table has no projection \"by_id\""
         );
+    }
+
+    #[test]
+    fn the_messages_of_the_log_say_what_went_wrong_and_name_the_row() {
+        assert_eq!(
+            Error::ZeroMaxLogBytes.to_string(),
+            "the size of the log before a save point must be at least 1 byte"
+        );
+        assert!(Error::Log(LogError::BadMarker)
+            .to_string()
+            .starts_with("the log of the table: "));
+        assert_eq!(
+            Error::LogRecord {
+                row: 12,
+                error: LogRecordError::TooLong,
+            }
+            .to_string(),
+            "the log of the table: the record of row 12 is not a row of the table: \
+             there are bytes after the value of the last column"
+        );
+        assert_eq!(
+            Error::LogNotForced.to_string(),
+            "an earlier insert could not force the log to disk: \
+             open the table again before the next insert"
+        );
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_is_an_io_error_and_one_that_cannot_be_used_its_own() {
+        let error = Error::from(LogError::Io(io::Error::other("no access")));
+        assert!(matches!(error, Error::Io(_)));
+        let error = Error::from(LogError::UnknownVersion(7));
+        assert!(matches!(error, Error::Log(LogError::UnknownVersion(7))));
     }
 
     #[test]

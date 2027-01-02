@@ -177,6 +177,7 @@ fn every_projection_read_whole_equals_the_inserted_rows() {
     let options = Options {
         bucket_rows: BUCKET_ROWS,
         max_open_buckets: MAX_OPEN_BUCKETS,
+        ..Options::default()
     };
     let table = Table::create_with(folder.path(), description(), options).expect("create");
 

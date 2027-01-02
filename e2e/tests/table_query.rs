@@ -243,6 +243,7 @@ fn range_queries_of_three_projections_equal_a_list_and_read_little() {
     let options = Options {
         bucket_rows: BUCKET_ROWS,
         max_open_buckets: MAX_OPEN_BUCKETS,
+        ..Options::default()
     };
     let table = Table::create_with(folder.path(), description(), options).expect("create");
 

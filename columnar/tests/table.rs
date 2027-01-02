@@ -2,11 +2,12 @@
 //! description, closed and opened again, and its folder is open in one
 //! table at a time. Rows are inserted into it and read back from every
 //! projection, a range query gives the rows of a range, and a table that
-//! was closed is opened with its rows.
+//! was closed is opened with its rows. A table that is dropped without a
+//! close is opened with its rows too: they come back from its log.
 
 use pli_columnar::{
-    ColumnType, Counts, Description, DescriptionError, End, Error, Options, Projection, Query,
-    QueryError, Row, RowError, Table, TableColumn, TableListError, Value,
+    ColumnType, Counts, Description, DescriptionError, End, Error, LogError, Options, Projection,
+    Query, QueryError, Row, RowError, Table, TableColumn, TableListError, Value,
 };
 
 fn description() -> Description {
@@ -184,6 +185,7 @@ fn a_table_that_is_closed_is_opened_with_its_rows() {
     let options = Options {
         bucket_rows: 2,
         max_open_buckets: 2,
+        ..Options::default()
     };
     let table = Table::create_with(folder.path(), description(), options).expect("create");
     for id in 0..5 {
@@ -197,6 +199,7 @@ fn a_table_that_is_closed_is_opened_with_its_rows() {
             column_files: 4,
             files_read_by_select: 0,
             column_bytes_read_by_select: 0,
+            rows_from_log: 0,
         }
     );
     assert!(folder.path().join("columns-000004").exists());
@@ -216,6 +219,7 @@ fn a_table_that_is_closed_is_opened_with_its_rows() {
             column_files: 6,
             files_read_by_select: 0,
             column_bytes_read_by_select: 0,
+            rows_from_log: 0,
         }
     );
     assert_eq!(table.rows_of("by_id").expect("rows"), by_id);
@@ -227,10 +231,15 @@ fn a_table_that_is_closed_is_opened_with_its_rows() {
         .expect("insert");
     assert_eq!(number, 6);
 
-    // Dropped without a close: the row is not there at the next open.
+    // Dropped without a close: the row comes back from the log at the
+    // next open, in every projection.
+    let with_the_row = table.rows_of("by_id").expect("rows");
     drop(table);
     let table = Table::open_with(folder.path(), options).expect("open");
-    assert_eq!(table.rows_of("by_id").expect("rows"), by_id);
+    assert_eq!(table.counts().rows_from_log, 1);
+    assert_eq!(table.rows_of("by_id").expect("rows"), with_the_row);
+    assert_eq!(with_the_row.len(), 6);
+    assert_eq!(table.rows_of("by_price").expect("rows").len(), 6);
 
     // A list that was changed is refused.
     drop(table);
@@ -263,6 +272,7 @@ fn a_range_query_gives_the_rows_of_a_range_with_the_named_columns() {
     let options = Options {
         bucket_rows: 2,
         max_open_buckets: 2,
+        ..Options::default()
     };
     let table = Table::create_with(folder.path(), description(), options).expect("create");
     for (id, price, name) in [
@@ -327,4 +337,108 @@ fn a_range_query_gives_the_rows_of_a_range_with_the_named_columns() {
         "the query is refused: the column \"price\" is in the projection \"by_price\", \
          and the query is on the projection \"by_id\""
     );
+}
+
+#[test]
+fn a_table_that_is_dropped_without_a_close_is_opened_with_every_row() {
+    for sync_writes in [false, true] {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        // A small log, so that the table makes save points by itself.
+        let options = Options {
+            bucket_rows: 3,
+            max_open_buckets: 2,
+            max_log_bytes: 400,
+            sync_writes,
+        };
+        let table = Table::create_with(folder.path(), description(), options).expect("create");
+        for id in 0..40 {
+            let name = Value::Text(format!("name {id}"));
+            let number = table
+                .insert(&[Value::Int(id % 7), Value::Float(id as f64), name])
+                .expect("insert");
+            assert_eq!(number, id as u64 + 1);
+        }
+        let numbers = table
+            .insert_rows(&[
+                vec![Value::Int(50), Value::Float(0.25), Value::Missing],
+                vec![Value::Int(51), Value::Float(0.75), Value::Missing],
+            ])
+            .expect("insert");
+        assert_eq!(numbers, [41, 42]);
+        let by_id = table.rows_of("by_id").expect("rows");
+        let by_price = table.rows_of("by_price").expect("rows");
+        assert_eq!(by_id.len(), 42);
+        // The table made a save point by itself: the list is there.
+        assert!(folder.path().join("table-list").exists());
+        assert!(
+            std::fs::metadata(folder.path().join("log"))
+                .expect("the log")
+                .len()
+                <= 400
+        );
+        drop(table);
+
+        let table = Table::open_with(folder.path(), options).expect("open");
+        assert_eq!(table.rows_of("by_id").expect("rows"), by_id);
+        assert_eq!(table.rows_of("by_price").expect("rows"), by_price);
+        let from_log = table.counts().rows_from_log;
+        assert!((1..42).contains(&from_log), "{from_log}");
+        let number = table
+            .insert(&[Value::Int(60), Value::Float(6.0), Value::Missing])
+            .expect("insert");
+        assert_eq!(number, 43);
+    }
+}
+
+#[test]
+fn a_log_that_cannot_be_used_and_a_limit_of_0_are_refused() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let table = Table::create(folder.path(), description()).expect("create");
+    table
+        .insert(&[Value::Int(1), Value::Float(0.5), Value::Missing])
+        .expect("insert");
+    drop(table);
+
+    let zero = Options {
+        max_log_bytes: 0,
+        ..Options::default()
+    };
+    let error = Table::open_with(folder.path(), zero).expect_err("a limit of 0");
+    assert!(matches!(error, Error::ZeroMaxLogBytes), "{error:?}");
+
+    let log = folder.path().join("log");
+    let sound = std::fs::read(&log).expect("read");
+    let mut bytes = sound.clone();
+    bytes[0] = b'X';
+    std::fs::write(&log, &bytes).expect("write");
+    let error = Table::open(folder.path()).expect_err("a wrong marker");
+    assert!(
+        matches!(error, Error::Log(LogError::BadMarker)),
+        "{error:?}"
+    );
+    assert_eq!(std::fs::read(&log).expect("read"), bytes);
+
+    // A record that is not a row of the table: the log of a table with
+    // one column, which is a sound log.
+    std::fs::remove_file(&log).expect("remove the log");
+    let other = tempfile::tempdir().expect("a temporary folder");
+    let one_column = Description::new(
+        [TableColumn::new("id", ColumnType::Int)],
+        [Projection::new("by_id", ["id"], "id")],
+    )
+    .expect("a description");
+    let table = Table::create(other.path(), one_column).expect("create");
+    table.insert(&[Value::Int(1)]).expect("insert");
+    drop(table);
+    std::fs::copy(other.path().join("log"), &log).expect("copy the log");
+    let error = Table::open(folder.path()).expect_err("a row of another table");
+    assert!(
+        matches!(error, Error::LogRecord { row: 1, .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("row 1"), "{error}");
+
+    std::fs::write(&log, &sound).expect("write");
+    let table = Table::open(folder.path()).expect("open");
+    assert_eq!(table.counts().rows_from_log, 1);
 }

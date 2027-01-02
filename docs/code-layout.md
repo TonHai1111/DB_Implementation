@@ -41,7 +41,11 @@ it reads for that, and is opened again as it was closed: a close writes
 the rows that wait in memory as column files and then the table's list,
 the file `table-list`, and an open reads the list, removes what a crash
 left behind, and refuses a list it cannot use and a column file that is
-missing, and
+missing, and has a log, the file `log`, the log of the engine, to which
+every row is added whole before its insert is confirmed, so that a table
+that was dropped without a close gets its rows back when it is opened,
+makes save points, at a close and when the log has grown large, and, with
+an option, forces the log to disk before an insert returns, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
 a test of the store writing full buckets to disk, a test of keys that are
@@ -76,6 +80,7 @@ and a test of a table and its description,
 and a test of rows inserted into a table,
 and a test of range queries on a table,
 and a test of a table closed and opened again,
+and a test of a table dropped without a close and opened again,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -141,7 +146,10 @@ columnar/      crate pli-columnar: the portable columnar database, so
                projection whose indexed value is in a range, with the
                columns it names; a close writes the rows that wait
                in memory and the table's list, and an open reads the
-               list and has the table as it was closed
+               list and has the table as it was closed; every row
+               goes into the log of the table first, and a table
+               whose program crashed is opened again with every row
+               it had confirmed
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
@@ -198,8 +206,8 @@ So far `pli-e2e` uses `pli-engine`, `pli-local`, `pli-columnar`, `pli-bench`,
 `pli-cli` and `pli-compare`, the six crates there are. `pli-local` uses
 `pli-engine` for its buckets, bucket files and range index. `pli-columnar`
 uses `pli-engine` only, for the column types, the function `crc32`, the
-open buckets, the key types, the interval, the range index and the column
-file, and not `pli-local`: the two stores are built on the engine side by side. `pli-bench` uses `pli-local`
+open buckets, the key types, the interval, the range index, the column
+file and the log, and not `pli-local`: the two stores are built on the engine side by side. `pli-bench` uses `pli-local`
 only, and so does `pli-cli`. `pli-compare` uses `pli-local` and `pli-bench`.
 Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
 all seven so far. `pli-compare` is the one crate with a dependency from
@@ -213,7 +221,8 @@ store from outside; the CRC-32 of the bucket file is written in
 `pli-engine` itself, the log of `pli-engine` uses it for its records, and
 `pli-local` uses that same function, `crc32`, for its store list, and
 `pli-columnar` for its description file and its table's list.
-`pli-local` writes and reads its log with the log of `pli-engine`.
+`pli-local` writes and reads its log with the log of `pli-engine`, and so
+does `pli-columnar` for the log of a table.
 
 - `pli-engine` uses no other crate of this workspace, and has no network code.
 - `pli-local`, `pli-columnar` and `pli-cloud` use `pli-engine` through its
@@ -367,7 +376,8 @@ engine/
                    unknown key type, are refused and not changed;
                    file_len is the length of the log file, and clear
                    starts the log again, empty, as version 2; the store
-                   writes its log with this
+                   writes its log with this, and so does the table of
+                   pli-columnar, with u64 keys
     key.rs         what a key is: the trait Key, a total order and bytes
                    that are the same on every machine, with write_to and
                    read_from; KeyType, the four key types with the number
@@ -681,16 +691,36 @@ columnar/
   Cargo.toml
   src/
     lib.rs         declares the modules and the public API; it gives out
-                   ColumnType of pli-engine too
+                   ColumnType and LogError of pli-engine too
     value.rs       Value, the value of one column of one row: Int with
                    an i64, Float with an f64, Text with a String, or
                    Missing; column_type gives the type of column it
                    goes into, and None for Missing; Row, a row of an
                    answer: number, its row number, and values
     options.rs     Options, the settings of a table: bucket_rows, the
-                   number of rows of a bucket, 1000 by default, and
+                   number of rows of a bucket, 1000 by default,
                    max_open_buckets, the highest number of open buckets
-                   of a projection, 16 by default
+                   of a projection, 16 by default, max_log_bytes, the
+                   size of the log past which the table makes a save
+                   point by itself, 64 MiB by default, and sync_writes,
+                   whether an insert forces the log to disk before it
+                   returns, off by default
+    row_bytes.rs   a row as bytes, the value of a record of the table's
+                   log, used inside the crate only: the values of all
+                   columns of the table in their order, each one byte,
+                   0 for a missing value or the number of its column
+                   type, and then the value, an i64, the bits of an
+                   f64, or the length and the bytes of a text; the
+                   form is described at the top of the file;
+                   row_to_bytes and row_from_bytes, which reads the
+                   bytes with the description; row_record, the record
+                   of a row, a put with the row number as its key and
+                   the sequence number 0, row_number_of and
+                   row_of_record; LogRecordError, public, why a record
+                   is not a row of the table: Delete, Truncated,
+                   TooLong, WrongType and NotUtf8 with the name of the
+                   column, and Row with a RowError for a row the table
+                   does not take
     projection_rows.rs  ProjectionRows, the rows of one projection, used
                    inside the crate only: an OpenBuckets and an
                    IntervalIndex of the engine, of the key type of the
@@ -793,6 +823,11 @@ columnar/
                    be used, MissingColumnFile with the name of a
                    column file the list names and the folder does not
                    have, ZeroBucketRows, ZeroMaxOpenBuckets,
+                   ZeroMaxLogBytes, Log with the LogError of the engine
+                   for a log that cannot be used, LogRecord for a
+                   record of the log that is not a row, with its row
+                   number and a LogRecordError, LogNotForced for an
+                   insert after a forcing of the log that failed,
                    Row for a refused row, RowOfList for a refused row
                    of a list, with its place in the list, 1 for the
                    first, UnknownProjection, ColumnFile and Query for
@@ -812,7 +847,8 @@ columnar/
                    or missing from a Description and writes the
                    description file; open opens the table of a folder
                    and creates nothing; create_with and open_with take
-                   Options and refuse a 0 in either; description gives
+                   Options and refuse a 0 in bucket_rows,
+                   max_open_buckets or max_log_bytes; description gives
                    the description back; insert checks one row, gives
                    it the next row number, from 1 on, adds it to every
                    projection and then writes the buckets it filled;
@@ -830,33 +866,66 @@ columnar/
                    on disk, files_read_by_select, the column files
                    select opened since the table was opened, and
                    column_bytes_read_by_select, the bytes it read from
-                   them; every
+                   them, and rows_from_log, the rows open put back
+                   from the log; every
                    function takes &self, and the state, the next row
                    number, the number of the next column file, the
                    ProjectionRows of every projection and the counts
                    of select, is behind one
-                   Mutex; close is the save point: it writes every
+                   Mutex; the log of the table, the file log, a
+                   LogWriter of the engine with u64 keys, is behind a
+                   second Mutex, which is taken only while the first
+                   is held; insert adds the record of its row, as
+                   row_bytes.rs makes it, to the log before the row
+                   goes into any projection, and insert_rows adds the
+                   records of all its rows with one write; with
+                   sync_writes the log is then forced to disk, and
+                   after a forcing that failed the row is in the
+                   table and every later insert fails with
+                   Error::LogNotForced, until the table is opened
+                   again; a save point writes every
                    open bucket that holds rows as a column file,
                    forces the column files written since the last
-                   save point to disk, writes the table's list and
-                   forces it and the folder to disk; open reads the
+                   save point to disk, writes the table's list,
+                   forces it and the folder to disk, and starts the
+                   log again, empty; close makes one, and insert and
+                   insert_rows make one after the write that takes
+                   the log past max_log_bytes; open reads the
                    list with the description and has the table as it
-                   was closed, every row in every projection, the
+                   was at its last save point, every row in every
+                   projection, the
                    open buckets with the same starts, and the next
                    row number and file number; a folder with no list
                    is an empty table; open fails and changes nothing
-                   on a list that cannot be used and on a column file
-                   the list names that is not in the folder; then it
+                   on a list that cannot be used, on a column file
+                   the list names that is not in the folder, on a log
+                   with a wrong marker, an unknown version or another
+                   key type than u64, and on a record of the log that
+                   is not a row of the description; then it
                    removes what a crash left: a regular file with
                    exactly the name table-list.tmp or
                    table-description.tmp or the name of a column file
                    with .tmp, and a column file the list does not
-                   name; when a full bucket cannot be
+                   name; then it puts every row of the log into every
+                   projection, with the row number of its record, as
+                   an insert does, a record below the next row number
+                   of the list left out, and the next row number is
+                   one above the highest there is; a damaged or
+                   half-written end of the log is left out and cut
+                   off; with sync_writes open forces the folder to
+                   disk, and when the log held records it makes a
+                   save point before the table takes a row, because
+                   the records of the table before may not be on
+                   disk; create forces the folder to disk and the
+                   folder above every folder it made; when a full bucket cannot be
                    written, insert fails, the row and the bucket stay
                    in memory, and the next insert writes it first;
                    insert_rows puts its list into a copy of the state
-                   when the list can fill a bucket, so that a failed
-                   write leaves none of the list in the table and
+                   when the list can fill a bucket, and adds its
+                   records to the log when the column files are
+                   written, so that a failed
+                   write leaves none of the list in the table or in
+                   the log and
                    none of its column files in the folder; the lock on
                    the folder, an exclusive lock of the operating system
                    on the empty file lock, taken with File::try_lock and
@@ -873,11 +942,15 @@ columnar/
                    inserted, one and a list, and read back from every
                    projection; a refused row changes nothing; a table
                    that is closed is opened with its rows, one that is
-                   dropped without a close opens as it was at its last
-                   close, and a changed list is refused; a range query
+                   dropped without a close opens with the rows of its
+                   log too, and a changed list is refused; a range query
                    gives
                    the rows of a range with the named columns, and a
-                   refused query its message
+                   refused query its message; a table with a small
+                   log limit, without and with sync_writes, is dropped
+                   without a close and opened with every row; a log
+                   limit of 0, a log with a wrong marker and a log
+                   with a record that is not a row are refused
 ```
 
 The `bench` crate is a library and a program. The library has the public
@@ -1556,8 +1629,26 @@ e2e/
                        its name; a column file and temporary files the
                        list does not name are gone after an open; and
                        rows inserted before a drop without a close are
-                       not there after the next open, while all rows
-                       from before the last close are
+                       there after the next open, from the log, with
+                       all rows from before the last close
+    table_recovery.rs  a table dropped without a close and opened again:
+                       a projection indexed on an int, one on a float
+                       and one on a text column, buckets of 32 rows and
+                       up to 6 open buckets; five rounds, each with
+                       rows from a fixed seed, with missing values,
+                       inserted one at a time and in lists, a drop
+                       without a close, an open, and every projection
+                       checked against a list the test keeps, through
+                       rows_of and through select with no range and
+                       with 20 ranges from the seed; a new table, with
+                       every row in the log; after a clean close, with
+                       rows in the column files of the list and in the
+                       log; with a small max_log_bytes, where the table
+                       makes save points by itself and the log stays
+                       small; with the log cut in the middle of its
+                       last record before the open, where every row
+                       but the last is there, in every projection, and
+                       the last is in none; and with sync_writes
     key_types.rs       the four key types, through the public interface
                        of pli-engine only: 5000 keys of each type from a
                        fixed seed are written one after the other into

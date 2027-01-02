@@ -11,8 +11,8 @@
 //! refused and no file has changed; a removed column file is refused by
 //! its name; a column file and a temporary file that the list does not
 //! name are gone after an open; and rows that were inserted before a drop
-//! without a close are not there after the next open, while all rows from
-//! before the last close are.
+//! without a close are there after the next open, from the log of the
+//! table, with all rows from before the last close.
 
 use std::cmp::Ordering;
 use std::fs;
@@ -52,6 +52,8 @@ const RANGES: usize = 40;
 const OPTIONS: Options = Options {
     bucket_rows: BUCKET_ROWS,
     max_open_buckets: MAX_OPEN_BUCKETS,
+    max_log_bytes: 64 * 1024 * 1024,
+    sync_writes: false,
 };
 
 /// The columns of the table: `id`, `note`, `count`, `distance`, `vendor`
@@ -399,23 +401,28 @@ fn a_table_is_closed_and_opened_with_its_rows_and_a_damaged_folder_is_refused() 
         assert_eq!(files(copy.path()), closed);
     }
 
-    // Rows that are inserted before a drop without a close are not there
-    // after the next open, and all rows from before the last close are.
+    // Rows that are inserted before a drop without a close are there
+    // after the next open, from the log of the table, with all rows from
+    // before the last close.
     {
         let copy = copy_of(folder);
         let table = Table::open_with(copy.path(), OPTIONS).expect("open");
         let mut with_more = inserted.clone();
         insert(&table, &mut numbers, &mut with_more, 300);
         check(&table, &mut numbers, &with_more);
-        assert!(column_files(copy.path()).len() > column_files_closed.len());
+        let column_files_dropped = column_files(copy.path());
+        assert!(column_files_dropped.len() > column_files_closed.len());
         drop(table);
 
         let table = Table::open_with(copy.path(), OPTIONS).expect("open");
-        assert_eq!(column_files(copy.path()), column_files_closed);
-        check(&table, &mut numbers, &inserted);
-        // The next row gets the number it would have got after the close.
+        assert_eq!(table.counts().rows_from_log, 300);
+        // The column files from after the close were in no list: the
+        // open removed them and wrote them again from the log.
+        assert_eq!(column_files(copy.path()), column_files_dropped);
+        check(&table, &mut numbers, &with_more);
+        // The next row gets the number after the last row of the log.
         let number = table.insert(&random_row(&mut numbers)).expect("insert");
-        assert_eq!(number, inserted.len() as u64 + 1);
+        assert_eq!(number, with_more.len() as u64 + 1);
     }
 
     // The folder itself was left alone by all of it.
