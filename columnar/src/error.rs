@@ -90,11 +90,72 @@ pub enum Error {
     UnknownProjection(String),
     /// A column file of the table cannot be read.
     ColumnFile(ColumnFileError),
-    /// The query given to [`Table::select`](crate::Table::select) or to
-    /// [`Table::delete`](crate::Table::delete) is refused. No file was
-    /// read, and no row was deleted.
+    /// The query given to [`Table::select`](crate::Table::select), to
+    /// [`Table::delete`](crate::Table::delete) or to
+    /// [`Table::aggregate`](crate::Table::aggregate) is refused. No file
+    /// was read, and no row was deleted.
     Query(QueryError),
+    /// The list of what to compute that was given to
+    /// [`Table::aggregate`](crate::Table::aggregate) is refused. No file
+    /// was read.
+    Aggregate(AggregateError),
+    /// The sum of the `int` column with this name, over the rows of a
+    /// query, does not fit an `i64`. Only
+    /// [`Table::aggregate`](crate::Table::aggregate) returns this.
+    SumTooLarge(String),
 }
+
+/// What is wrong with a list of what to compute that a table refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AggregateError {
+    /// The list is empty.
+    Empty,
+    /// The table has no column with this name.
+    UnknownColumn(String),
+    /// The column is in another projection than the one the query is on.
+    OtherProjection {
+        /// The name of the column.
+        column: String,
+        /// The name of the projection the column is in.
+        projection: String,
+        /// The name of the projection the query is on.
+        queried: String,
+    },
+    /// A sum or an average is asked of a `text` column.
+    Text {
+        /// What is asked: `sum` or `avg`.
+        aggregate: &'static str,
+        /// The name of the column.
+        column: String,
+    },
+}
+
+impl fmt::Display for AggregateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AggregateError::Empty => write!(f, "the list of what to compute is empty"),
+            AggregateError::UnknownColumn(column) => write!(
+                f,
+                "it names the column {column:?}, and the table has no such column"
+            ),
+            AggregateError::OtherProjection {
+                column,
+                projection,
+                queried,
+            } => write!(
+                f,
+                "it names the column {column:?}, which is in the projection {projection:?}, \
+                 and the query is on the projection {queried:?}"
+            ),
+            AggregateError::Text { aggregate, column } => write!(
+                f,
+                "the column {column:?} is of the type text, which has no {aggregate}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AggregateError {}
 
 /// The low or the high end of the range of a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,6 +454,13 @@ impl fmt::Display for Error {
             }
             Error::ColumnFile(error) => write!(f, "a column file of the table: {error}"),
             Error::Query(error) => write!(f, "the query is refused: {error}"),
+            Error::Aggregate(error) => {
+                write!(f, "what to compute is refused: {error}")
+            }
+            Error::SumTooLarge(column) => write!(
+                f,
+                "the sum of the column {column:?} does not fit a whole number of 64 bits"
+            ),
         }
     }
 }
@@ -409,6 +477,7 @@ impl std::error::Error for Error {
             Error::Row(error) | Error::RowOfList { error, .. } => Some(error),
             Error::ColumnFile(error) => Some(error),
             Error::Query(error) => Some(error),
+            Error::Aggregate(error) => Some(error),
             _ => None,
         }
     }
@@ -579,6 +648,22 @@ mod tests {
             Error::Query(QueryError::NotANumberCondition {
                 column: "price".to_string(),
             }),
+            Error::Aggregate(AggregateError::Empty),
+            Error::Aggregate(AggregateError::UnknownColumn("size".to_string())),
+            Error::Aggregate(AggregateError::OtherProjection {
+                column: "price".to_string(),
+                projection: "by_price".to_string(),
+                queried: "by_id".to_string(),
+            }),
+            Error::Aggregate(AggregateError::Text {
+                aggregate: "sum",
+                column: "name".to_string(),
+            }),
+            Error::Aggregate(AggregateError::Text {
+                aggregate: "avg",
+                column: "name".to_string(),
+            }),
+            Error::SumTooLarge("count".to_string()),
         ];
         let mut messages = Vec::new();
         for error in &errors {
@@ -768,5 +853,43 @@ mod tests {
             .to_string(),
             "the query is refused: the high end of the range is \"not a number\""
         );
+    }
+
+    #[test]
+    fn the_message_of_a_refused_list_of_what_to_compute_says_what_is_wrong() {
+        assert_eq!(
+            Error::Aggregate(AggregateError::Empty).to_string(),
+            "what to compute is refused: the list of what to compute is empty"
+        );
+        assert_eq!(
+            Error::Aggregate(AggregateError::UnknownColumn("size".to_string())).to_string(),
+            "what to compute is refused: it names the column \"size\", \
+             and the table has no such column"
+        );
+        assert_eq!(
+            Error::Aggregate(AggregateError::OtherProjection {
+                column: "price".to_string(),
+                projection: "by_price".to_string(),
+                queried: "by_id".to_string(),
+            })
+            .to_string(),
+            "what to compute is refused: it names the column \"price\", which is in the \
+             projection \"by_price\", and the query is on the projection \"by_id\""
+        );
+        assert_eq!(
+            Error::Aggregate(AggregateError::Text {
+                aggregate: "avg",
+                column: "name".to_string(),
+            })
+            .to_string(),
+            "what to compute is refused: the column \"name\" is of the type text, \
+             which has no avg"
+        );
+        assert_eq!(
+            Error::SumTooLarge("count".to_string()).to_string(),
+            "the sum of the column \"count\" does not fit a whole number of 64 bits"
+        );
+        let error = Error::Aggregate(AggregateError::Empty);
+        assert!(std::error::Error::source(&error).is_some());
     }
 }

@@ -9,6 +9,9 @@
 //! the conditions of the query, with the columns the query names.
 //! [`Table::delete_rows`] deletes rows by their
 //! row numbers, and [`Table::delete`] the rows a [`Query`] selects.
+//! [`Table::aggregate`] computes a list of [`Aggregate`] over the rows a
+//! [`Query`] selects: how many there are, and the sum, the lowest, the
+//! highest and the average of a column.
 //!
 //! # The folder
 //!
@@ -196,8 +199,8 @@ use crate::query::Condition;
 use crate::row_bytes::{delete_record, row_number_of, row_of_record, row_record};
 use crate::table_list::{self, read_table_list, write_table_list, TableList};
 use crate::{
-    Description, End, Error, LogRecordError, Options, Projection, Query, QueryError, RangeEnd, Row,
-    RowError, Value,
+    Aggregate, AggregateError, Description, End, Error, LogRecordError, Options, Projection, Query,
+    QueryError, RangeEnd, Row, RowError, Value,
 };
 
 /// The name of the lock file in the table's folder.
@@ -215,11 +218,12 @@ const LOCK_POISONED: &str = "a thread panicked while it held the lock of the tab
 pub struct Counts {
     /// The column files of the table on disk now, of all its projections.
     pub column_files: u64,
-    /// The column files [`Table::select`] opened since the table was
-    /// opened. A file counts once for every query that opened it.
+    /// The column files [`Table::select`] and [`Table::aggregate`] opened
+    /// since the table was opened. A file counts once for every query
+    /// that opened it.
     pub files_read_by_select: u64,
-    /// The bytes [`Table::select`] read from the column files it opened,
-    /// since the table was opened: of each file its header and directory,
+    /// The bytes [`Table::select`] and [`Table::aggregate`] read from the
+    /// column files they opened, since the table was opened: of each file its header and directory,
     /// and the parts that were read.
     pub column_bytes_read_by_select: u64,
     /// The rows that [`Table::open`] put back from the log when this table
@@ -1011,6 +1015,114 @@ impl Table {
             wanted: &checked.wanted,
         };
         projections[checked.projection].select(&self.folder, &asked, deleted, select_counts)
+    }
+
+    /// Computes `aggregates` over the rows that `query` selects: the rows
+    /// of one projection whose indexed value is in the range of the query
+    /// and that pass every condition of it, as [`Table::select`] finds
+    /// them, without the deleted rows. Returns one value for each
+    /// [`Aggregate`], in the order of the list. The module of
+    /// [`Aggregate`] says what each gives: a row with no value in a
+    /// column is left out of what is computed of that column; a count is
+    /// an `Int`, and 0 over no row; and a sum, a lowest, a highest and an
+    /// average over no value are [`Value::Missing`]. The values of a
+    /// `float` column are added in the order of the answer of `select`.
+    ///
+    /// The columns the query names play no part. From a column file only
+    /// the indexed column, the columns of the conditions, the row numbers
+    /// and the columns the list names are read, each as `select` reads
+    /// it, so a [`Aggregate::Count`] alone reads no other column. What is
+    /// read is counted in [`Counts::files_read_by_select`] and
+    /// [`Counts::column_bytes_read_by_select`].
+    ///
+    /// A query that [`Table::select`] refuses is refused here with the
+    /// same [`Error::Query`]. The list is refused with
+    /// [`Error::Aggregate`] when it is empty, when it names a column the
+    /// table does not have or one of another projection than that of the
+    /// query, and when it asks for the sum or the average of a `text`
+    /// column. No file is read then. Fails with [`Error::SumTooLarge`]
+    /// when the sum of an `int` column does not fit an `i64`; its average
+    /// is still right. Fails with [`Error::ColumnFile`] when a column
+    /// file cannot be read.
+    pub fn aggregate(&self, query: &Query, aggregates: &[Aggregate]) -> Result<Vec<Value>, Error> {
+        let checked = self.check_query(query).map_err(Error::Query)?;
+        let (wanted, places) = self
+            .check_aggregates(checked.projection, aggregates)
+            .map_err(Error::Aggregate)?;
+        let mut state = self.state();
+        let State {
+            projections,
+            select_counts,
+            deleted,
+            ..
+        } = &mut *state;
+        let asked = Asked {
+            low: &query.low,
+            high: &query.high,
+            conditions: &checked.conditions,
+            wanted: &wanted,
+        };
+        let rows =
+            projections[checked.projection].select(&self.folder, &asked, deleted, select_counts)?;
+        let values = aggregates
+            .iter()
+            .zip(places)
+            .map(|(aggregate, place)| aggregate.over(&rows, place));
+        values.collect()
+    }
+
+    /// Checks a list of what to compute against the description of the
+    /// table, for a query on the projection at the place `at`. Returns
+    /// the positions in that projection of the columns the list names,
+    /// each once, and for each [`Aggregate`] the place of its column
+    /// among them. The place of a [`Aggregate::Count`] is 0 and stands
+    /// for nothing.
+    fn check_aggregates(
+        &self,
+        at: usize,
+        aggregates: &[Aggregate],
+    ) -> Result<(Vec<usize>, Vec<usize>), AggregateError> {
+        if aggregates.is_empty() {
+            return Err(AggregateError::Empty);
+        }
+        let projections = self.description.projections();
+        let projection = &projections[at];
+        let mut wanted = Vec::new();
+        let mut places = Vec::with_capacity(aggregates.len());
+        for aggregate in aggregates {
+            let Some(name) = aggregate.column() else {
+                places.push(0);
+                continue;
+            };
+            let mut columns = self.description.columns().iter();
+            let Some(column) = columns.find(|column| column.name() == name) else {
+                return Err(AggregateError::UnknownColumn(name.to_string()));
+            };
+            let Some(position) = projection.columns().iter().position(|one| one == name) else {
+                let other = projections
+                    .iter()
+                    .find(|other| other.columns().iter().any(|one| one == name))
+                    .expect("every column of a table is in a projection");
+                return Err(AggregateError::OtherProjection {
+                    column: name.to_string(),
+                    projection: other.name().to_string(),
+                    queried: projection.name().to_string(),
+                });
+            };
+            let added = matches!(aggregate, Aggregate::Sum(_) | Aggregate::Avg(_));
+            if added && column.column_type() == crate::ColumnType::Text {
+                return Err(AggregateError::Text {
+                    aggregate: aggregate.name(),
+                    column: name.to_string(),
+                });
+            }
+            let place = wanted.iter().position(|one| *one == position);
+            places.push(place.unwrap_or_else(|| {
+                wanted.push(position);
+                wanted.len() - 1
+            }));
+        }
+        Ok((wanted, places))
     }
 
     /// Deletes the rows with the row numbers `row_numbers`. Returns how
@@ -6288,5 +6400,508 @@ mod tests {
         table.insert_rows(&rows).expect_err("no file is written");
         assert_eq!(live(&table), [2, 3, 4, 5, 6]);
         assert_eq!(table.counts().deleted_rows, 1);
+    }
+
+    /// A table whose projection `by_id` has an `int`, a `float` and a
+    /// `text` column that are not indexed, with buckets of 4 rows, and six
+    /// rows: four in a column file and two in an open bucket. Some have
+    /// no value in a column, and row 6 has none in all three.
+    fn measured(folder: &Path) -> Table {
+        let description = Description::new(
+            [
+                TableColumn::new("id", ColumnType::Int),
+                TableColumn::new("size", ColumnType::Int),
+                TableColumn::new("weight", ColumnType::Float),
+                TableColumn::new("label", ColumnType::Text),
+                TableColumn::new("other", ColumnType::Int),
+            ],
+            [
+                Projection::new("by_id", ["id", "size", "weight", "label"], "id"),
+                Projection::new("by_other", ["other"], "other"),
+            ],
+        )
+        .expect("a description");
+        let options = Options {
+            bucket_rows: 4,
+            max_open_buckets: 1,
+            ..Options::default()
+        };
+        let table = Table::create_with(folder, description, options).expect("create");
+        let rows = [
+            (Value::Int(10), Value::Float(0.5), text("b")),
+            (Value::Missing, Value::Float(1.5), Value::Missing),
+            (Value::Int(30), Value::Missing, text("a")),
+            (Value::Int(-5), Value::Float(0.25), text("c")),
+            (Value::Int(7), Value::Float(2.0), text("ab")),
+            (Value::Missing, Value::Missing, Value::Missing),
+        ];
+        for (id, (size, weight, label)) in (1..).zip(rows) {
+            let values = [Value::Int(id), size, weight, label, Value::Int(id * 100)];
+            table.insert(&values).expect("insert");
+        }
+        assert_eq!(table.counts(), no_select(2));
+        table
+    }
+
+    /// The six of the column `column`.
+    fn six(column: &str) -> [Aggregate; 6] {
+        [
+            Aggregate::Count,
+            Aggregate::CountOf(column.to_string()),
+            Aggregate::Sum(column.to_string()),
+            Aggregate::Min(column.to_string()),
+            Aggregate::Max(column.to_string()),
+            Aggregate::Avg(column.to_string()),
+        ]
+    }
+
+    fn ids(low: i64, high: i64) -> Query {
+        Query::new("id")
+            .low(End::Included(Value::Int(low)))
+            .high(End::Included(Value::Int(high)))
+    }
+
+    #[test]
+    fn aggregate_gives_each_of_the_six_of_an_int_and_of_a_float_column() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = measured(folder.path());
+        let all = Query::new("id");
+        // The rows 2 and 6 have no size, and the rows 3 and 6 no weight.
+        assert_eq!(
+            table.aggregate(&all, &six("size")).expect("aggregate"),
+            [
+                Value::Int(6),
+                Value::Int(4),
+                Value::Int(42),
+                Value::Int(-5),
+                Value::Int(30),
+                Value::Float(10.5),
+            ]
+        );
+        let sum = 0.5 + 1.5 + 0.25 + 2.0;
+        assert_eq!(
+            table.aggregate(&all, &six("weight")).expect("aggregate"),
+            [
+                Value::Int(6),
+                Value::Int(4),
+                Value::Float(sum),
+                Value::Float(0.25),
+                Value::Float(2.0),
+                Value::Float(sum / 4.0),
+            ]
+        );
+        // The indexed column has a value in every row.
+        assert_eq!(
+            table.aggregate(&all, &six("id")).expect("aggregate"),
+            [
+                Value::Int(6),
+                Value::Int(6),
+                Value::Int(21),
+                Value::Int(1),
+                Value::Int(6),
+                Value::Float(3.5),
+            ]
+        );
+    }
+
+    #[test]
+    fn aggregate_counts_a_text_column_and_gives_its_lowest_and_highest_by_the_bytes() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = measured(folder.path());
+        let label = || "label".to_string();
+        let list = [
+            Aggregate::Max(label()),
+            Aggregate::CountOf(label()),
+            Aggregate::Min(label()),
+        ];
+        assert_eq!(
+            table
+                .aggregate(&Query::new("id"), &list)
+                .expect("aggregate"),
+            [text("c"), Value::Int(4), text("a")]
+        );
+    }
+
+    #[test]
+    fn aggregate_gives_several_of_several_columns_in_the_order_of_the_list() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = measured(folder.path());
+        let list = [
+            Aggregate::Max("weight".to_string()),
+            Aggregate::Sum("size".to_string()),
+            Aggregate::Count,
+            Aggregate::Min("label".to_string()),
+            Aggregate::Sum("size".to_string()),
+            Aggregate::Count,
+            Aggregate::CountOf("weight".to_string()),
+        ];
+        assert_eq!(
+            table.aggregate(&ids(1, 4), &list).expect("aggregate"),
+            [
+                Value::Float(1.5),
+                Value::Int(35),
+                Value::Int(4),
+                text("a"),
+                Value::Int(35),
+                Value::Int(4),
+                Value::Int(3),
+            ]
+        );
+    }
+
+    #[test]
+    fn aggregate_is_over_the_range_and_the_conditions_without_the_deleted_rows() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = measured(folder.path());
+        // The rows 3, 4 and 5: one of a file and one of an open bucket.
+        assert_eq!(
+            table
+                .aggregate(&ids(3, 5), &six("size"))
+                .expect("aggregate"),
+            [
+                Value::Int(3),
+                Value::Int(3),
+                Value::Int(32),
+                Value::Int(-5),
+                Value::Int(30),
+                Value::Float(32.0 / 3.0),
+            ]
+        );
+        // A condition on another column than the one that is added: the
+        // rows 1, 2 and 5 pass it, and row 2 has no size.
+        let heavy =
+            Query::new("id").condition("weight", Comparison::GreaterOrEqual, Value::Float(0.5));
+        assert_eq!(
+            table.aggregate(&heavy, &six("size")).expect("aggregate"),
+            [
+                Value::Int(3),
+                Value::Int(2),
+                Value::Int(17),
+                Value::Int(7),
+                Value::Int(10),
+                Value::Float(8.5),
+            ]
+        );
+        // The named columns of the query play no part.
+        let named = heavy.clone().columns(["label"]);
+        assert_eq!(
+            table.aggregate(&named, &six("size")).expect("aggregate"),
+            table.aggregate(&heavy, &six("size")).expect("aggregate")
+        );
+        // A range and a condition, and then two deleted rows: one of a
+        // file and one of an open bucket.
+        let query = ids(2, 6).condition("size", Comparison::Greater, Value::Int(-100));
+        assert_eq!(
+            table.aggregate(&query, &six("size")).expect("aggregate")[..3],
+            [Value::Int(3), Value::Int(3), Value::Int(32)]
+        );
+        assert_eq!(table.delete_rows(&[3, 5]).expect("delete"), 2);
+        assert_eq!(
+            table.aggregate(&query, &six("size")).expect("aggregate"),
+            [
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(-5),
+                Value::Int(-5),
+                Value::Int(-5),
+                Value::Float(-5.0),
+            ]
+        );
+        assert_eq!(
+            table
+                .aggregate(&Query::new("id"), &six("weight"))
+                .expect("aggregate")[..3],
+            [Value::Int(4), Value::Int(3), Value::Float(0.5 + 1.5 + 0.25)]
+        );
+    }
+
+    #[test]
+    fn aggregate_over_no_row_and_over_rows_with_no_value_gives_0_and_missing() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = measured(folder.path());
+        let nothing = |count: i64| {
+            [
+                Value::Int(count),
+                Value::Int(0),
+                Value::Missing,
+                Value::Missing,
+                Value::Missing,
+                Value::Missing,
+            ]
+        };
+        for column in ["size", "weight", "label"] {
+            let list: Vec<Aggregate> = six(column)
+                .into_iter()
+                .filter(|one| column != "label" || !matches!(one.name(), "sum" | "avg"))
+                .collect();
+            let expected = |count: i64| {
+                let mut values = nothing(count).to_vec();
+                values.truncate(list.len());
+                values
+            };
+            // No row is in the range, and a range with its ends the wrong
+            // way round holds none.
+            for query in [ids(100, 200), ids(5, 2)] {
+                assert_eq!(
+                    table.aggregate(&query, &list).expect("aggregate"),
+                    expected(0),
+                    "{column}"
+                );
+            }
+            // No row passes the condition.
+            let none = Query::new("id").condition("id", Comparison::Less, Value::Int(0));
+            assert_eq!(
+                table.aggregate(&none, &list).expect("aggregate"),
+                expected(0)
+            );
+            // Row 6 is the one row of the range, and it has no value.
+            assert_eq!(
+                table.aggregate(&ids(6, 6), &list).expect("aggregate"),
+                expected(1),
+                "{column}"
+            );
+        }
+        // A table with no row at all.
+        let empty = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(empty.path(), 4, 1);
+        assert_eq!(
+            table
+                .aggregate(&Query::new("price"), &six("count"))
+                .expect("aggregate"),
+            nothing(0)
+        );
+    }
+
+    #[test]
+    fn a_sum_that_does_not_fit_names_its_column_and_the_average_of_the_same_rows_is_right() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 1);
+        // The column `count` of a row of `typed` is ten times its id.
+        let id = i64::MAX / 10;
+        for price in [1.0, 2.0, 3.0] {
+            table.insert(&typed_row(id, "a", price)).expect("insert");
+        }
+        let query = Query::new("price");
+        let sum = [Aggregate::Count, Aggregate::Sum("count".to_string())];
+        let error = table.aggregate(&query, &sum).expect_err("a sum");
+        assert!(
+            matches!(&error, Error::SumTooLarge(column) if column == "count"),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "the sum of the column \"count\" does not fit a whole number of 64 bits"
+        );
+        let exact = 3 * i128::from(id * 10);
+        assert!(i64::try_from(exact).is_err());
+        assert_eq!(
+            table
+                .aggregate(&query, &[Aggregate::Avg("count".to_string())])
+                .expect("aggregate"),
+            [Value::Float(exact as f64 / 3.0)]
+        );
+        // The sum of one of the rows fits.
+        let one = query.high(End::Included(Value::Float(1.0)));
+        assert_eq!(
+            table.aggregate(&one, &sum).expect("aggregate"),
+            [Value::Int(1), Value::Int(id * 10)]
+        );
+    }
+
+    #[test]
+    fn the_values_of_a_float_column_are_added_in_the_order_of_the_answer() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let description = Description::new(
+            [
+                TableColumn::new("id", ColumnType::Int),
+                TableColumn::new("weight", ColumnType::Float),
+            ],
+            [Projection::new("all", ["id", "weight"], "id")],
+        )
+        .expect("a description");
+        let options = Options {
+            bucket_rows: 3,
+            max_open_buckets: 1,
+            ..Options::default()
+        };
+        let table = Table::create_with(folder.path(), description, options).expect("create");
+        // In the order of the inserts the sum is 0.0, and in the order of
+        // the answer 1.0. Two rows have the id 3: the one with the lower
+        // row number is added first, and the other way round the sum is
+        // 0.0 too.
+        for (id, weight) in [(3, -1e16), (2, 1.0), (3, 1.0), (1, 1e16)] {
+            table
+                .insert(&[Value::Int(id), Value::Float(weight)])
+                .expect("insert");
+        }
+        assert_eq!(((-1e16 + 1.0) + 1.0) + 1e16, 0.0);
+        assert_eq!(((1e16 + 1.0) + 1.0) + -1e16, 0.0);
+        assert_eq!(((1e16 + 1.0) + -1e16) + 1.0, 1.0);
+        let list = [
+            Aggregate::Sum("weight".to_string()),
+            Aggregate::Avg("weight".to_string()),
+        ];
+        assert_eq!(
+            table
+                .aggregate(&Query::new("id"), &list)
+                .expect("aggregate"),
+            [Value::Float(1.0), Value::Float(0.25)]
+        );
+    }
+
+    #[test]
+    fn each_refused_aggregate_has_its_message_and_reads_no_file() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = measured(folder.path());
+        let all = Query::new("id");
+        let refused: [(Query, Vec<Aggregate>, &str); 8] = [
+            (
+                all.clone(),
+                vec![],
+                "what to compute is refused: the list of what to compute is empty",
+            ),
+            (
+                all.clone(),
+                vec![Aggregate::Count, Aggregate::Min("length".to_string())],
+                "what to compute is refused: it names the column \"length\", \
+                 and the table has no such column",
+            ),
+            (
+                all.clone(),
+                vec![Aggregate::CountOf("other".to_string())],
+                "what to compute is refused: it names the column \"other\", which is in \
+                 the projection \"by_other\", and the query is on the projection \"by_id\"",
+            ),
+            (
+                Query::new("other"),
+                vec![Aggregate::Sum("size".to_string())],
+                "what to compute is refused: it names the column \"size\", which is in \
+                 the projection \"by_id\", and the query is on the projection \"by_other\"",
+            ),
+            (
+                all.clone(),
+                vec![Aggregate::Sum("label".to_string())],
+                "what to compute is refused: the column \"label\" is of the type text, \
+                 which has no sum",
+            ),
+            (
+                all.clone(),
+                vec![Aggregate::Avg("label".to_string())],
+                "what to compute is refused: the column \"label\" is of the type text, \
+                 which has no avg",
+            ),
+            // A query that `select` refuses is refused first, with the
+            // error of `select`.
+            (
+                Query::new("size"),
+                vec![],
+                "the query is refused: the column \"size\" is not the indexed column of a \
+                 projection: it is in the projection \"by_id\", whose indexed column is \"id\"",
+            ),
+            (
+                all.clone().low(End::Included(text("a"))),
+                vec![Aggregate::Count],
+                "the query is refused: the indexed column \"id\" is of the type int, \
+                 and the low end of the range is of the type text",
+            ),
+        ];
+        for (query, list, message) in refused {
+            let error = table.aggregate(&query, &list).expect_err("refused");
+            assert_eq!(error.to_string(), message);
+            match (&error, table.select(&query)) {
+                (Error::Query(one), Err(Error::Query(other))) => assert_eq!(*one, other),
+                (Error::Aggregate(_), Ok(_)) => {}
+                (_, selected) => panic!("{error:?} and {selected:?}"),
+            }
+        }
+        // The kinds of the list.
+        let kind = |list: &[Aggregate]| match table.aggregate(&all, list) {
+            Err(Error::Aggregate(error)) => error,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(kind(&[]), AggregateError::Empty);
+        assert_eq!(
+            kind(&[Aggregate::Max("length".to_string())]),
+            AggregateError::UnknownColumn("length".to_string())
+        );
+        assert_eq!(
+            kind(&[Aggregate::Max("other".to_string())]),
+            AggregateError::OtherProjection {
+                column: "other".to_string(),
+                projection: "by_other".to_string(),
+                queried: "by_id".to_string(),
+            }
+        );
+        assert_eq!(
+            kind(&[Aggregate::Sum("label".to_string())]),
+            AggregateError::Text {
+                aggregate: "sum",
+                column: "label".to_string(),
+            }
+        );
+        // The selects of this test that were answered read the files; no
+        // aggregate did.
+        let before = table.counts();
+        table.aggregate(&all, &[]).expect_err("refused");
+        table
+            .aggregate(&all, &[Aggregate::Avg("label".to_string())])
+            .expect_err("refused");
+        assert_eq!(table.counts(), before);
+    }
+
+    #[test]
+    fn a_count_reads_the_indexed_column_and_the_row_numbers_and_no_other_column() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = three_files(folder.path());
+        // The columns of the one projection are `note`, `id`, which is
+        // indexed, `price` and `long`. The second file has the ids 5 to 8.
+        let second = folder.path().join("columns-000002");
+        let read_by = |read: &dyn Fn()| {
+            let before = table.counts();
+            read();
+            let after = table.counts();
+            assert_eq!(after.files_read_by_select - before.files_read_by_select, 1);
+            after.column_bytes_read_by_select - before.column_bytes_read_by_select
+        };
+        let query = ids(6, 7);
+        let by_select = read_by(&|| {
+            assert_eq!(table.select(&query).expect("select").len(), 2);
+        });
+        assert_eq!(by_select, bytes_of_parts(&second, true, &[0, 1, 2, 3]));
+
+        let aggregate = |query: &Query, list: &[Aggregate], expected: &[Value]| {
+            assert_eq!(table.aggregate(query, list).expect("aggregate"), expected);
+        };
+        let by_count = read_by(&|| aggregate(&query, &[Aggregate::Count], &[Value::Int(2)]));
+        assert_eq!(by_count, bytes_of_parts(&second, true, &[1]));
+        assert!(by_count * 2 < by_select, "{by_count} and {by_select}");
+
+        // The named columns of the query are not read for it.
+        let named = query.clone().columns(["long", "note"]);
+        let by_named = read_by(&|| aggregate(&named, &[Aggregate::Count], &[Value::Int(2)]));
+        assert_eq!(by_named, by_count);
+
+        // A column the list names is read, once, and so is the column of
+        // a condition.
+        let price = || "price".to_string();
+        let list = [
+            Aggregate::Sum(price()),
+            Aggregate::Count,
+            Aggregate::Max(price()),
+        ];
+        let expected = [Value::Float(13.0), Value::Int(2), Value::Float(7.0)];
+        let by_sum = read_by(&|| aggregate(&query, &list, &expected));
+        assert_eq!(by_sum, bytes_of_parts(&second, true, &[1, 2]));
+        let with_condition = query
+            .clone()
+            .condition("note", Comparison::Equal, text("note 6"));
+        let by_condition = read_by(&|| {
+            aggregate(
+                &with_condition,
+                &[Aggregate::Sum(price())],
+                &[Value::Float(6.0)],
+            )
+        });
+        assert_eq!(by_condition, bytes_of_parts(&second, true, &[0, 1, 2]));
     }
 }

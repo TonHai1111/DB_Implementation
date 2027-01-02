@@ -38,7 +38,9 @@ one projection whose indexed value is in a range and the columns the query
 names, checks the conditions of the query on other columns of the
 projection row by row, reading only the column files the index of the projection gives and
 of them only the columns that are needed, counts the files and the bytes
-it reads for that, and is opened again as it was closed: a close writes
+it reads for that, computes a list of `Aggregate` over the rows a query
+selects, a count, and the sum, the lowest, the highest and the average of a
+column, and is opened again as it was closed: a close writes
 the rows that wait in memory as column files and then the table's list,
 the file `table-list`, and an open reads the list, removes what a crash
 left behind, and refuses a list it cannot use and a column file that is
@@ -88,6 +90,8 @@ and a test of a table closed and opened again,
 and a test of a table dropped without a close and opened again,
 and a test of rows deleted from a table,
 and a test of queries with conditions on a table,
+and a test of counts, sums, lowest and highest values and averages over
+the rows of queries on a table,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -160,7 +164,10 @@ columnar/      crate pli-columnar: the portable columnar database, so
                whose program crashed is opened again with every row
                it had confirmed; rows are deleted, by their row
                numbers or by a query, onto a list of deleted rows
-               that every query skips, and no column file changes
+               that every query skips, and no column file changes;
+               a count, and the sum, the lowest, the highest and the
+               average of a column are computed over the rows a query
+               selects, with only the needed columns read
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
@@ -708,6 +715,24 @@ columnar/
                    Missing; column_type gives the type of column it
                    goes into, and None for Missing; Row, a row of an
                    answer: number, its row number, and values
+    aggregate.rs   Aggregate, what is computed over the rows a query
+                   selects: Count, the number of rows, CountOf with
+                   the name of a column, the number of rows with a
+                   value in it, and Sum, Min, Max and Avg, each with
+                   the name of a column; over, used inside the crate
+                   only, computes one over the rows of an answer, in
+                   their order: a missing value is left out; Count
+                   and CountOf give an Int; Sum gives an Int for an
+                   int column, from an exact sum in an i128, and
+                   Error::SumTooLarge when it does not fit an i64,
+                   and a Float for a float column, added in the order
+                   of the rows; Min and Max give a value of the
+                   column, a text compared by its bytes, and of
+                   values that compare as equal the first; Avg gives
+                   a Float, for an int column from the exact sum;
+                   Sum, Min, Max and Avg over no value give Missing;
+                   a float sum that is "not a number" is always
+                   f64::NAN
     options.rs     Options, the settings of a table: bucket_rows, the
                    number of rows of a bucket, 1000 by default,
                    max_open_buckets, the highest number of open buckets
@@ -882,8 +907,17 @@ columnar/
                    failed,
                    Row for a refused row, RowOfList for a refused row
                    of a list, with its place in the list, 1 for the
-                   first, UnknownProjection, ColumnFile and Query for
-                   a query that select or delete refuses; RowError,
+                   first, UnknownProjection, ColumnFile, Query for
+                   a query that select, delete or aggregate refuses,
+                   Aggregate for a list of what to compute that
+                   aggregate refuses, and SumTooLarge with the name
+                   of an int column whose sum does not fit an i64;
+                   AggregateError, what is wrong with a refused list:
+                   Empty, UnknownColumn, OtherProjection for a column
+                   of another projection than that of the query,
+                   with both projections, and Text for a sum or an
+                   average of a text column, with which of the two
+                   and the column; RowError,
                    what is wrong with a refused row: WrongCount,
                    WrongType, MissingIndexed and NotANumber, the last
                    three with the name of the column; QueryError, what
@@ -925,9 +959,9 @@ columnar/
                    indexed value and then by the row number; counts
                    gives Counts, with column_files, the column files
                    on disk, files_read_by_select, the column files
-                   select opened since the table was opened, and
-                   column_bytes_read_by_select, the bytes it read from
-                   them, rows_from_log, the rows open put back
+                   select and aggregate opened since the table was
+                   opened, and column_bytes_read_by_select, the bytes
+                   they read from them, rows_from_log, the rows open put back
                    from the log, and deleted_rows, the rows that are
                    deleted; delete_rows takes a list of row numbers,
                    puts those that are the number of a row, from 1 to
@@ -939,8 +973,18 @@ columnar/
                    but the indexed one and those of the conditions,
                    which the counts of select leave out, and deletes
                    them the
-                   same way; rows_of and select leave the deleted
-                   rows out; a delete adds one delete record for each
+                   same way; aggregate takes a Query and a list of
+                   Aggregate, checks the query as select does and
+                   the list against the description, refuses the
+                   list with an AggregateError before any file is
+                   read, selects the rows of the query with the
+                   columns the list names, each once, and no other,
+                   so a Count alone reads the indexed column and the
+                   row numbers, and gives one Value for each
+                   Aggregate, in the order of the list, as
+                   aggregate.rs computes it; what it reads is in the
+                   counts of select; rows_of, select and aggregate
+                   leave the deleted rows out; a delete adds one delete record for each
                    deleted row, as row_bytes.rs makes it, to the log
                    before it returns, all records of a call with one
                    write, forces the log to disk with sync_writes,
@@ -1793,6 +1837,25 @@ e2e/
                        queries of each kind more are checked after
                        the deletes, and again after a close and an
                        open
+    table_aggregate.rs  counts, sums, lowest and highest values and
+                       averages on a table: a projection of 29
+                       columns indexed on an int, one indexed on a
+                       float and one on a text column, each with int,
+                       float and text columns that are not indexed,
+                       buckets of 50 rows and up to 6 open buckets;
+                       4000 rows from a fixed seed, with missing
+                       values, and about one in eight deleted; on
+                       each projection 120 ranges from the seed, each
+                       with and without a condition, are asked for
+                       Count, CountOf, Min and Max, and Sum and Avg
+                       of the int and float columns, of all four
+                       columns of a narrow projection and of four of
+                       the wide one, in one call, and every value
+                       equals a direct computation on a list the test
+                       keeps, a float bit for bit; and a Count over a
+                       range of the projection of 29 columns reads
+                       fewer than a fifth of the column bytes that a
+                       select of all columns reads for the same range
     key_types.rs       the four key types, through the public interface
                        of pli-engine only: 5000 keys of each type from a
                        fixed seed are written one after the other into
