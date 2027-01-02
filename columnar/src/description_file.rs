@@ -73,7 +73,7 @@ use crate::{Description, DescriptionError, Projection, TableColumn};
 pub(crate) const FILE_NAME: &str = "table-description";
 
 /// The name the description file has while it is written.
-const TEMPORARY_FILE_NAME: &str = "table-description.tmp";
+pub(crate) const TEMPORARY_FILE_NAME: &str = "table-description.tmp";
 
 /// The first bytes of every description file.
 const MARKER: [u8; 8] = *b"PLITABLE";

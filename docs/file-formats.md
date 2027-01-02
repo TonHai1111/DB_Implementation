@@ -30,19 +30,32 @@ buckets as column files, under the names in the list of a table folder below.
 ## The files of a table folder
 
 The columnar database, `pli-columnar`, keeps a table in one folder: its
-description, and the rows of its full buckets as column files. The rows of
-the open buckets are in memory only so far, and `Table::open` removes the
-column files it finds, since a table does not remember its rows yet.
+description, its rows as column files, and the table's list, which says
+which column files belong to which projection. The three files so far are
+`table-description`, version 1, `table-list`, version 1, and the column
+files, version 1. A full bucket is written as a column file when it fills.
+The rows of the open buckets are in memory until `Table::close` writes them
+as column files too, and the list after them. `Table::open` reads the list
+and has the table as it was closed. A table that is dropped without a close
+opens as it was at its last close: the log of a table is still to come.
 
 | File | What it holds | Format version | Described in |
 | ---- | ------------- | -------------- | ------------ |
 | `table-description` | The description the table was made with: after the marker `PLITABLE` and the format version, the columns in their order, each with its name and the number of its type, and the projections, each with its name, the names of its columns and the name of its indexed column. A name is its length, a `u32`, and its bytes in UTF-8. A CRC-32 of every byte before it is at the end. It is written once, by `Table::create`, and never changed. | 1 is written and read. | `columnar/src/description_file.rs` (`pli_columnar::description_file`) |
+| `table-list` | The table's list, the state of the table when it was last closed: after the marker `PLITLIST` and the format version, the next row number, the number of the next column file, and for every projection, in the order of the description, its column files, each with its number and its lowest and highest indexed value, and the starts of its open buckets, the lowest value of every open bucket but the first. Every number is little-endian, and an indexed value is the bytes `Key::write_to` of the engine writes: 8 bytes for an `int` or a `float`, and the length, a `u32`, and the bytes of a `text`. A CRC-32 of every byte before it is at the end. `Table::close` writes it, in place of the list of the close before. A table that was never closed has none, and is empty. | 1 is written and read. | `columnar/src/table_list.rs` (`pli_columnar::table_list`) |
 | `lock` | Nothing. The file is empty: the table holds a lock of the operating system on it while it is open, so that one program at a time uses the folder. | None: it has no bytes. | `columnar/src/table.rs` (`pli_columnar::table`) |
-| `columns-000001`, `columns-000002`, ... | A column file of the engine, as above: the rows of one full bucket of one projection, with the row numbers and every column of the projection in its order, the rows in the order of their indexed value and then of their row numbers. The number has six digits and goes up by one for every file of the table, whichever projection it belongs to. | 1 | `engine/src/column_file.rs`, and `columnar/src/projection_rows.rs` for what a table puts into it |
-| `columns-000001.tmp`, ... | A column file that is being written. It gets its real name when it is complete. | That of the file it becomes. | `engine/src/column_file.rs` |
-| `table-description.tmp` | A description that is being written. It gets its real name when it is complete. | That of the file it becomes. | `columnar/src/description_file.rs` |
+| `columns-000001`, `columns-000002`, ... | A column file of the engine, as above: the rows of one bucket of one projection, a full one or one that held rows when the table was closed, with the row numbers and every column of the projection in its order, the rows in the order of their indexed value and then of their row numbers. The number has six digits and goes up by one for every file of the table, whichever projection it belongs to. The table's list says which projection that is. A column file that the list does not name was written after the last close: it is removed when the table is opened, and is never read. | 1 is written and read. | `engine/src/column_file.rs`, and `columnar/src/projection_rows.rs` for what a table puts into it |
+| `columns-000001.tmp`, ... | A column file that is being written. It gets its real name when it is complete. One that a crash left is removed when the table is opened, and is never read. | That of the file it becomes. | `engine/src/column_file.rs` |
+| `table-list.tmp` | A table's list that is being written. It gets its real name when it is complete. One that a crash left is removed when the table is opened, and is never read. | That of the file it becomes. | `columnar/src/table_list.rs` |
+| `table-description.tmp` | A description that is being written. It gets its real name when it is complete. One that is next to a description is removed when the table is opened. | That of the file it becomes. | `columnar/src/description_file.rs` |
 
-`columnar/src/table.rs` describes the folder as a whole.
+`columnar/src/table.rs` describes the folder as a whole: which file is
+written when, and what `Table::open` does with each. `Table::open` fails,
+and changes nothing in the folder, on a list it cannot use, with a
+`TableListError` for a wrong marker, an unknown version, a wrong checksum, a
+cut end, or a content that does not fit the description, and on a column
+file that the list names and that is not in the folder, with an error that
+names the file.
 
 ## On every machine
 
@@ -56,8 +69,8 @@ a store file uses the byte order of the machine (`to_ne_bytes`,
 `from_ne_bytes`) or a number whose size is that of the machine (a `usize`
 written as it is): a length is written as a `u64`, or as a `u32` in the log.
 `e2e/tests/portable_bytes.rs` checks the source of `pli-engine`,
-`pli-local` and `pli-columnar`, the column file and the description file
-of a table included, for this: a number that is read is a `u32`, a `u64` or an `i64`,
+`pli-local` and `pli-columnar`, the column file, the description file and
+the list of a table included, for this: a number that is read is a `u32`, a `u64` or an `i64`,
 and nothing else, an `f64` read from bytes as it is included, is accepted.
 
 ## The rule for a change of a format

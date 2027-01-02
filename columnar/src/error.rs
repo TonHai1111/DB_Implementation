@@ -5,7 +5,7 @@ use std::io;
 
 use pli_engine::{ColumnFileError, ColumnType};
 
-use crate::DescriptionFileError;
+use crate::{DescriptionFileError, TableListError};
 
 /// The error of every `Table` function.
 #[derive(Debug)]
@@ -31,6 +31,14 @@ pub enum Error {
     FolderNotEmpty,
     /// The description file of the table cannot be used.
     DescriptionFile(DescriptionFileError),
+    /// The table's list, the file `table-list`, cannot be used. Only
+    /// [`Table::open`](crate::Table::open) returns this. Nothing in the
+    /// folder was changed.
+    TableList(TableListError),
+    /// The table's list names the column file with this name, and the
+    /// folder has no such file. Only [`Table::open`](crate::Table::open)
+    /// returns this. Nothing in the folder was changed.
+    MissingColumnFile(String),
     /// [`Options::bucket_rows`](crate::Options::bucket_rows) is 0. Nothing
     /// was read or changed.
     ZeroBucketRows,
@@ -255,6 +263,11 @@ impl fmt::Display for Error {
             Error::DescriptionFile(error) => {
                 write!(f, "the description file of the table: {error}")
             }
+            Error::TableList(error) => write!(f, "the table's list: {error}"),
+            Error::MissingColumnFile(name) => write!(
+                f,
+                "the table's list names the column file {name}, which is not in the folder"
+            ),
             Error::ZeroBucketRows => {
                 write!(f, "the number of rows of a bucket must be at least 1")
             }
@@ -279,6 +292,7 @@ impl std::error::Error for Error {
         match self {
             Error::Io(error) => Some(error),
             Error::DescriptionFile(error) => Some(error),
+            Error::TableList(error) => Some(error),
             Error::Row(error) | Error::RowOfList { error, .. } => Some(error),
             Error::ColumnFile(error) => Some(error),
             Error::Query(error) => Some(error),
@@ -296,6 +310,12 @@ impl From<io::Error> for Error {
 impl From<DescriptionFileError> for Error {
     fn from(error: DescriptionFileError) -> Error {
         Error::DescriptionFile(error)
+    }
+}
+
+impl From<TableListError> for Error {
+    fn from(error: TableListError) -> Error {
+        Error::TableList(error)
     }
 }
 
@@ -327,6 +347,24 @@ mod tests {
             Error::DescriptionFile(DescriptionFileError::BadDescription(
                 DescriptionError::BadName("a\nb".to_string()),
             )),
+            Error::TableList(TableListError::BadMarker),
+            Error::TableList(TableListError::UnknownVersion(7)),
+            Error::TableList(TableListError::ChecksumMismatch),
+            Error::TableList(TableListError::Truncated),
+            Error::TableList(TableListError::BadKey(pli_engine::KeyError::NotUtf8)),
+            Error::TableList(TableListError::ProjectionCount {
+                list: 2,
+                description: 3,
+            }),
+            Error::TableList(TableListError::ZeroNextRow),
+            Error::TableList(TableListError::ZeroNextFile),
+            Error::TableList(TableListError::BadFileNumber { file: 9, next: 4 }),
+            Error::TableList(TableListError::FileNamedTwice(2)),
+            Error::TableList(TableListError::LowAboveHigh { file: 2 }),
+            Error::TableList(TableListError::StartsNotAscending {
+                projection: "by_id".to_string(),
+            }),
+            Error::MissingColumnFile("columns-000003".to_string()),
             Error::ZeroBucketRows,
             Error::ZeroMaxOpenBuckets,
             Error::Row(RowError::WrongCount {
@@ -417,6 +455,14 @@ mod tests {
         assert_eq!(
             Error::DescriptionFile(DescriptionFileError::BadMarker).to_string(),
             "the description file of the table: the file does not start with the marker PLITABLE"
+        );
+        assert_eq!(
+            Error::TableList(TableListError::BadMarker).to_string(),
+            "the table's list: the file does not start with the marker PLITLIST"
+        );
+        assert_eq!(
+            Error::MissingColumnFile("columns-000003".to_string()).to_string(),
+            "the table's list names the column file columns-000003, which is not in the folder"
         );
         assert_eq!(
             Error::ZeroBucketRows.to_string(),

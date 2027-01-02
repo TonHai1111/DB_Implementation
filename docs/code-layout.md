@@ -37,8 +37,11 @@ projection back whole, answers a range query, a `Query`, with the rows of
 one projection whose indexed value is in a range and the columns the query
 names, reading only the column files the index of the projection gives and
 of them only the columns that are needed, counts the files and the bytes
-it reads for that, and does not remember its rows yet when it is opened
-again, and
+it reads for that, and is opened again as it was closed: a close writes
+the rows that wait in memory as column files and then the table's list,
+the file `table-list`, and an open reads the list, removes what a crash
+left behind, and refuses a list it cannot use and a column file that is
+missing, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
 a test of the store writing full buckets to disk, a test of keys that are
@@ -72,6 +75,7 @@ and a test of the column file with 29 columns,
 and a test of a table and its description,
 and a test of rows inserted into a table,
 and a test of range queries on a table,
+and a test of a table closed and opened again,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -135,8 +139,9 @@ columnar/      crate pli-columnar: the portable columnar database, so
                into every projection, a projection is read back
                whole, and a range query gives the rows of one
                projection whose indexed value is in a range, with the
-               columns it names; it does not remember its rows yet
-               when it is opened again
+               columns it names; a close writes the rows that wait
+               in memory and the table's list, and an open reads the
+               list and has the table as it was closed
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
@@ -207,7 +212,7 @@ outside the workspace, and the engine and the stores never depend on a
 store from outside; the CRC-32 of the bucket file is written in
 `pli-engine` itself, the log of `pli-engine` uses it for its records, and
 `pli-local` uses that same function, `crc32`, for its store list, and
-`pli-columnar` for its description file.
+`pli-columnar` for its description file and its table's list.
 `pli-local` writes and reads its log with the log of `pli-engine`.
 
 - `pli-engine` uses no other crate of this workspace, and has no network code.
@@ -706,7 +711,15 @@ columnar/
                    OpenBuckets::take_and_split; it also keeps the
                    range of every file by the number of the file, and
                    the lowest and the highest indexed value of all
-                   files; rows reads every row,
+                   files; write_open, for a close, writes every open
+                   bucket that holds rows as a column file in the same
+                   way, full or not, and splits no range; list gives
+                   what the table's list holds of the projection, and
+                   from_list makes the projection again from it, with
+                   its files in the range index and empty open buckets
+                   with the same starts, reading no file;
+                   column_file_number reads the number from the name
+                   of a column file; rows reads every row,
                    from the column files and from the open buckets,
                    sorted the same way; select gives the rows whose
                    indexed value is in a range, with the columns at
@@ -751,10 +764,35 @@ columnar/
                    UnknownVersion, ChecksumMismatch, Truncated,
                    UnknownColumnType, NotUtf8 and BadDescription for a
                    content that breaks a rule of a description
+    table_list.rs  the file table-list, the table's list: the marker
+                   PLITLIST, the format version 1, the next row number,
+                   the number of the next column file, and for every
+                   projection, in the order of the description, its
+                   column files, each with its number and its lowest
+                   and highest indexed value, and the starts of its
+                   open buckets, and a CRC-32 of every byte before it,
+                   with every number little-endian and every key as
+                   the bytes Key::write_to writes; the format is
+                   described at the top of the file; TableList, with a
+                   ProjectionList for every projection, Int, Float or
+                   Text with a KeyedList of that key type, used inside
+                   the crate only; it is written under the temporary
+                   name table-list.tmp, forced to disk and renamed,
+                   and read with the description, which gives the key
+                   type of every projection; TableListError, with
+                   BadMarker, UnknownVersion, ChecksumMismatch,
+                   Truncated and BadKey, and for a content that does
+                   not fit the description or cannot be the state of a
+                   table ProjectionCount, ZeroNextRow, ZeroNextFile,
+                   BadFileNumber, FileNamedTwice, LowAboveHigh and
+                   StartsNotAscending
     error.rs       Error, the one error type of every function of Table,
                    with a message of one line for each kind: Io, InUse,
                    NoTable, TableExists, FolderNotEmpty,
-                   DescriptionFile, ZeroBucketRows, ZeroMaxOpenBuckets,
+                   DescriptionFile, TableList for a list that cannot
+                   be used, MissingColumnFile with the name of a
+                   column file the list names and the folder does not
+                   have, ZeroBucketRows, ZeroMaxOpenBuckets,
                    Row for a refused row, RowOfList for a refused row
                    of a list, with its place in the list, 1 for the
                    first, UnknownProjection, ColumnFile and Query for
@@ -797,18 +835,29 @@ columnar/
                    number, the number of the next column file, the
                    ProjectionRows of every projection and the counts
                    of select, is behind one
-                   Mutex; open gives an empty table and removes the
-                   column files it finds, since a table does not
-                   remember its rows yet: only a regular file with
-                   exactly the name of a column file, with or without
-                   .tmp, is removed; when a full bucket cannot be
+                   Mutex; close is the save point: it writes every
+                   open bucket that holds rows as a column file,
+                   forces the column files written since the last
+                   save point to disk, writes the table's list and
+                   forces it and the folder to disk; open reads the
+                   list with the description and has the table as it
+                   was closed, every row in every projection, the
+                   open buckets with the same starts, and the next
+                   row number and file number; a folder with no list
+                   is an empty table; open fails and changes nothing
+                   on a list that cannot be used and on a column file
+                   the list names that is not in the folder; then it
+                   removes what a crash left: a regular file with
+                   exactly the name table-list.tmp or
+                   table-description.tmp or the name of a column file
+                   with .tmp, and a column file the list does not
+                   name; when a full bucket cannot be
                    written, insert fails, the row and the bucket stay
                    in memory, and the next insert writes it first;
                    insert_rows puts its list into a copy of the state
                    when the list can fill a bucket, so that a failed
                    write leaves none of the list in the table and
-                   none of its column files in the folder;
-                   close closes the table; the lock on
+                   none of its column files in the folder; the lock on
                    the folder, an exclusive lock of the operating system
                    on the empty file lock, taken with File::try_lock and
                    held from create or open until the table is closed or
@@ -823,7 +872,10 @@ columnar/
                    description that breaks a rule is refused; rows are
                    inserted, one and a list, and read back from every
                    projection; a refused row changes nothing; a table
-                   that is opened again is empty; a range query gives
+                   that is closed is opened with its rows, one that is
+                   dropped without a close opens as it was at its last
+                   close, and a changed list is refused; a range query
+                   gives
                    the rows of a range with the named columns, and a
                    refused query its message
 ```
@@ -1440,8 +1492,9 @@ e2e/
                        to_bits and from_bits, as a u64; column.rs and
                        column_file.rs of the engine are among the files
                        it checks, and column_file.rs among those that
-                       must write and read numbers, as is
-                       description_file.rs of pli-columnar
+                       must write and read numbers, as are
+                       description_file.rs and table_list.rs of
+                       pli-columnar
     column_file.rs     the column file as a table will use it: a file of
                        29 columns, int, float and text in turn, and 4000
                        rows from a fixed seed, with missing values, is
@@ -1488,6 +1541,23 @@ e2e/
                        query for 2 of the 29 columns reads fewer than a
                        fifth of the bytes of the same range with all
                        columns
+    table_reopen.rs    a table closed and opened again: a projection
+                       indexed on an int, one on a float and one on a
+                       text column, buckets of 40 rows and up to 6 open
+                       buckets; 1500 rows from a fixed seed, with
+                       missing values, are inserted, the table is
+                       closed and opened, and every projection equals
+                       a list the test keeps, through select with no
+                       range and with 40 ranges from the seed; 700 rows
+                       more, a close, an open, and the same checks;
+                       then, each on a copy of the folder: a list with
+                       a changed byte is refused and no file has
+                       changed; a removed column file is refused by
+                       its name; a column file and temporary files the
+                       list does not name are gone after an open; and
+                       rows inserted before a drop without a close are
+                       not there after the next open, while all rows
+                       from before the last close are
     key_types.rs       the four key types, through the public interface
                        of pli-engine only: 5000 keys of each type from a
                        fixed seed are written one after the other into
