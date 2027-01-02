@@ -247,6 +247,16 @@ error, and the table takes no more rows: every later insert returns `an
 earlier insert could not force the log to disk: open the table again before
 the next insert`, until the table is opened again.
 
+For that promise the table does two more things, as the key-value store
+does. `Table::create` forces the folder of the table to disk, and the
+folder above every folder it made, so that a power cut does not take the
+new table. And a `Table::open` with `sync_writes` on a log that holds
+records makes a save point after it put the rows back and before the table
+takes a row: the records of the table before may never have reached the
+disk, for example after a forcing that failed, and a new record behind them
+would be lost with them. A folder cannot be forced to disk on Windows, and
+that part is left out there.
+
 The end-to-end test `e2e/tests/table_recovery.rs` drops a table without a
 close in several rounds and checks every projection after each open. It
 does not kill a program: a test that does that comes with a later issue.

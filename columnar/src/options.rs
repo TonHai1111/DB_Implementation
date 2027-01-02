@@ -34,9 +34,13 @@ pub struct Options {
     /// log has been forced to disk with its record, so a confirmed row
     /// survives a power cut too. That is slower, often by far.
     ///
-    /// With `true`, [`Table::open`](crate::Table::open) also forces the
-    /// log it finds and the folder to disk, so that no new record lies
-    /// behind one that never reached the disk. When a forcing fails, the
+    /// For the promise of `true`, the table does more. When it is opened
+    /// it forces its folder to disk, which makes the name of the log file
+    /// last; on Windows a folder cannot be forced to disk, and this is
+    /// left out. When it is opened on a log that holds records, it makes
+    /// a save point before it takes a row: the records of the table
+    /// before may never have reached the disk, and a new record behind
+    /// them would be lost with them. When a forcing fails, the
     /// insert returns the error, and every later insert returns
     /// [`Error::LogNotForced`](crate::Error::LogNotForced), until the
     /// table is opened again.

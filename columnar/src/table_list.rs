@@ -1,8 +1,9 @@
 //! The table's list: the state of a table at a save point, written into
 //! the table's folder as the file `table-list`.
 //!
-//! [`Table::close`](crate::Table::close) writes it, after it has written
-//! the rows that waited in memory as column files, and
+//! A save point writes it, after it has written the rows that waited in
+//! memory as column files: [`Table::close`](crate::Table::close) makes
+//! one, and the table makes one by itself when its log has grown large.
 //! [`Table::open`](crate::Table::open) reads it. With the list a table
 //! knows the column files of every projection and their ranges of indexed
 //! values without reading any of them, which part of the values each open
@@ -13,7 +14,8 @@
 //!
 //! The list is written under a temporary name in the same folder,
 //! `table-list.tmp`, forced to disk and closed, and then renamed to
-//! `table-list`. So the list of an earlier close is replaced as a whole,
+//! `table-list`. So the list of the save point before is replaced as a
+//! whole,
 //! and a crash on the way can leave a file under the temporary name, and
 //! never a half-written list under the real name.
 //! [`Table::open`](crate::Table::open) removes a file with the temporary

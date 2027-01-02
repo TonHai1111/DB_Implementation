@@ -77,7 +77,9 @@
 //!
 //! [`Table::close`] makes a save point. The table makes one by itself
 //! when the log has grown large: an insert whose write takes the log past
-//! [`Options::max_log_bytes`] makes one before it returns.
+//! [`Options::max_log_bytes`] makes one before it returns. And
+//! [`Table::open_with`] makes one with [`Options::sync_writes`] when the
+//! log held records, which may never have reached the disk.
 //!
 //! [`Table::open`] reads the list and has the table as it was at its last
 //! save point: every row, in every projection, with its row number; empty
@@ -353,7 +355,10 @@ impl State {
 impl Table {
     /// Makes a table with the description `description` on `folder`, with
     /// the default [`Options`], and opens it. The folder is made when it
-    /// is missing, and so are the folders above it.
+    /// is missing, and so are the folders above it. The folder is forced
+    /// to disk, and so is the folder above every folder that was made, so
+    /// that a power cut does not take the new table; on Windows a folder
+    /// cannot be forced to disk, and this is left out.
     ///
     /// Fails with [`Error::TableExists`] on a folder that already holds a
     /// table, and with [`Error::FolderNotEmpty`] on a folder that holds
@@ -376,9 +381,17 @@ impl Table {
     ) -> Result<Table, Error> {
         check_options(&options)?;
         let folder = folder.as_ref();
+        // The folders that are created here: `folder` and those above it.
+        let mut created: Vec<&Path> = Vec::new();
         match fs::read_dir(folder) {
             Ok(entries) => check_empty(entries, false)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(folder)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                created = folder
+                    .ancestors()
+                    .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
+                    .collect();
+                fs::create_dir_all(folder)?;
+            }
             Err(error) => return Err(Error::Io(error)),
         }
         let lock = OpenOptions::new()
@@ -394,6 +407,11 @@ impl Table {
         write_description(folder, &description)?;
         let log = LogWriter::open(folder.join(LOG_FILE_NAME))?;
         sync_folder(folder)?;
+        // The name of a folder that was created is in the folder above
+        // it: without this a power cut could take the whole table.
+        for path in created {
+            sync_folder(folder_above(path))?;
+        }
         Ok(Table::new(folder, description, &options, lock, None, log))
     }
 
@@ -424,7 +442,9 @@ impl Table {
     /// with a row number below the next row number of the list is left
     /// out: its row is in the column files of the list.
     /// [`Counts::rows_from_log`] says how many rows were put back. The log
-    /// is not emptied: the next save point does that.
+    /// is not emptied: the next save point does that. Only with
+    /// [`Options::sync_writes`] and a log that holds records does the open
+    /// make that save point itself: see [`Table::open_with`].
     ///
     /// Fails with [`Error::NoTable`] on a folder that is missing or holds
     /// no table, and creates nothing. Fails with [`Error::InUse`] when a
@@ -449,10 +469,14 @@ impl Table {
     /// [`Error::ZeroMaxOpenBuckets`] or [`Error::ZeroMaxLogBytes`] when
     /// one of these settings is 0, before anything is read or changed.
     ///
-    /// With [`Options::sync_writes`] the log and the folder are forced to
-    /// disk before the table takes a row: the records of the table before
-    /// may never have reached the disk, and a new record behind them
-    /// would be lost with them.
+    /// With [`Options::sync_writes`] the folder is forced to disk, which
+    /// makes the name of the log file last. And when the log held
+    /// records, the open makes a save point after it put their rows back
+    /// and before the table takes a row: the records of the table before
+    /// may never have reached the disk, a forcing of the log now does not
+    /// say that they have, and a new record behind them would be lost
+    /// with them. After the save point the rows are in column files that
+    /// were forced to disk, and the log is empty.
     pub fn open_with(folder: impl AsRef<Path>, options: Options) -> Result<Table, Error> {
         check_options(&options)?;
         let folder = folder.as_ref();
@@ -522,7 +546,9 @@ impl Table {
         // is none.
         let log = LogWriter::open(&log_path)?;
         if options.sync_writes {
-            log.sync()?;
+            // The name of the log file must be on disk before a row in it
+            // is confirmed. An earlier open without the option may have
+            // made the log, so this is done at every open.
             sync_folder(folder)?;
         }
         let mut table = Table::new(folder, description, &options, lock, list, log);
@@ -534,6 +560,13 @@ impl Table {
         for (row, values) in logged.iter().filter(|(row, _)| *row >= saved) {
             state.put(folder, *row, values)?;
             table.rows_from_log += 1;
+        }
+        if options.sync_writes && !records.is_empty() {
+            // The records of the table before may not be on disk, and
+            // forcing the log now does not say that they are. After the
+            // save point nothing depends on them.
+            let log = table.log.get_mut().expect(LOCK_POISONED);
+            state.save_point(folder, &mut log.writer)?;
         }
         Ok(table)
     }
@@ -1103,6 +1136,8 @@ fn lock_file(file: File) -> Result<File, Error> {
 /// renamed in it keep their names after a power loss. Does nothing on
 /// Windows: a folder cannot be forced to disk there.
 fn sync_folder(folder: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    FOLDERS_FORCED.with(|forced| forced.borrow_mut().push(folder.to_path_buf()));
     #[cfg(not(windows))]
     {
         File::open(folder)?.sync_all()
@@ -1111,6 +1146,22 @@ fn sync_folder(folder: &Path) -> io::Result<()> {
     {
         let _ = folder;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The folders `sync_folder` was called for on this thread, in order.
+    static FOLDERS_FORCED: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The folder that holds `path`. For a relative path of one name that is
+/// the current folder.
+fn folder_above(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
 }
 
@@ -4456,5 +4507,142 @@ mod tests {
             assert_eq!(table.rows_of("by_name").expect("rows").len(), 5);
             assert_eq!(table.insert(&typed_row(6, "b", 2.0)).expect("insert"), 6);
         }
+    }
+    #[test]
+    fn open_with_sync_writes_makes_a_save_point_when_the_log_held_records() {
+        for bucket_rows in [2, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            // The table before did not force its log to disk.
+            let table = typed_with_log(folder.path(), true, bucket_rows, 1 << 20, false);
+            for id in 1..=5 {
+                table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+            }
+            let rows = typed_rows(&table);
+            drop(table);
+            assert_eq!(logged(folder.path()).len(), 5);
+            assert!(!folder.path().join(table_list::FILE_NAME).exists());
+
+            let table = typed_with_log(folder.path(), false, bucket_rows, 1 << 20, true);
+            // The rows were put back, and then went into column files
+            // that the list names. The log is empty, and was not forced.
+            assert_eq!(table.counts().rows_from_log, 5);
+            assert_eq!(typed_rows(&table), rows);
+            assert_eq!(log_len(folder.path()), EMPTY_LOG_LEN);
+            assert_eq!(list_in(folder.path()).next_row, 6);
+            assert_eq!(table.log().forcings, 0);
+            let files = column_files(folder.path());
+            assert_eq!(table.counts().column_files, files.len() as u64);
+            assert!(!files.is_empty());
+            // The next row is the only record of the log.
+            assert_eq!(table.insert(&typed_row(6, "b", 2.0)).expect("insert"), 6);
+            assert_eq!(table.log().forcings, 1);
+            assert_eq!(logged(folder.path()).len(), 1);
+            let with_six = typed_rows(&table);
+            drop(table);
+
+            // Nothing depends on the old records: with the log emptied
+            // by hand, the five rows are still there.
+            let log = fs::read(folder.path().join("log")).expect("read");
+            fs::write(folder.path().join("log"), &log[..EMPTY_LOG_LEN as usize]).expect("write");
+            let table = typed_with_log(folder.path(), false, bucket_rows, 1 << 20, true);
+            assert_eq!(table.counts().rows_from_log, 0);
+            assert_eq!(typed_rows(&table), rows);
+            drop(table);
+            fs::write(folder.path().join("log"), log).expect("write");
+            let table = typed_with_log(folder.path(), false, bucket_rows, 1 << 20, true);
+            assert_eq!(table.counts().rows_from_log, 1);
+            assert_eq!(typed_rows(&table), with_six);
+        }
+    }
+
+    #[test]
+    fn open_with_sync_writes_makes_a_save_point_after_a_forcing_that_failed() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_with_log(folder.path(), true, 1000, 1 << 20, true);
+        table.insert(&typed_row(1, "a", 1.0)).expect("insert");
+        table.log().fail_next_sync = true;
+        table
+            .insert(&typed_row(2, "b", 2.0))
+            .expect_err("a forcing that failed");
+        drop(table);
+        // The record that may not be on disk is not kept in the log: its
+        // row is in a column file before the table takes the next row.
+        let table = typed_with_log(folder.path(), false, 1000, 1 << 20, true);
+        assert_eq!(table.counts().rows_from_log, 2);
+        assert_eq!(log_len(folder.path()), EMPTY_LOG_LEN);
+        assert_eq!(list_in(folder.path()).next_row, 3);
+        assert_eq!(table.insert(&typed_row(3, "c", 3.0)).expect("insert"), 3);
+        assert_eq!(logged(folder.path()).len(), 1);
+    }
+
+    #[test]
+    fn open_makes_no_save_point_for_an_empty_log_or_without_sync_writes() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        drop(typed_with_log(folder.path(), true, 1000, 1 << 20, true));
+        drop(typed_with_log(folder.path(), false, 1000, 1 << 20, true));
+        assert!(!folder.path().join(table_list::FILE_NAME).exists());
+
+        let table = typed_with_log(folder.path(), false, 1000, 1 << 20, false);
+        table.insert(&typed_row(1, "a", 1.0)).expect("insert");
+        drop(table);
+        drop(typed_with_log(folder.path(), false, 1000, 1 << 20, false));
+        assert!(!folder.path().join(table_list::FILE_NAME).exists());
+        assert_eq!(logged(folder.path()).len(), 1);
+        assert_eq!(column_files(folder.path()), [] as [&str; 0]);
+    }
+
+    /// The folders forced to disk on this thread since the last call.
+    fn folders_forced() -> Vec<PathBuf> {
+        FOLDERS_FORCED.with(|forced| std::mem::take(&mut *forced.borrow_mut()))
+    }
+
+    #[test]
+    fn create_forces_the_folder_and_the_folders_above_the_ones_it_made() {
+        for sync_writes in [false, true] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let path = folder.path().join("a").join("b");
+            folders_forced();
+            drop(typed_with_log(&path, true, 1000, 1 << 20, sync_writes));
+            // The table's folder, then the folder above each folder that
+            // was made: above `b`, and above `a`.
+            assert_eq!(
+                folders_forced(),
+                [
+                    path.as_path(),
+                    folder.path().join("a").as_path(),
+                    folder.path()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn create_on_a_folder_that_is_there_forces_only_that_folder() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        folders_forced();
+        drop(typed_with_log(folder.path(), true, 1000, 1 << 20, true));
+        assert_eq!(folders_forced(), [folder.path()]);
+        // A create that is refused forces nothing.
+        Table::create(folder.path(), typed()).expect_err("a table is there");
+        assert_eq!(folders_forced(), [] as [&Path; 0]);
+    }
+
+    #[test]
+    fn open_forces_the_folder_of_the_log_only_with_sync_writes() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        drop(typed_with_log(folder.path(), true, 1000, 1 << 20, false));
+        folders_forced();
+        drop(typed_with_log(folder.path(), false, 1000, 1 << 20, false));
+        assert_eq!(folders_forced(), [] as [&Path; 0]);
+        drop(typed_with_log(folder.path(), false, 1000, 1 << 20, true));
+        assert_eq!(folders_forced(), [folder.path()]);
+    }
+
+    #[test]
+    fn the_folder_above_a_path_of_one_name_is_the_current_folder() {
+        assert_eq!(folder_above(Path::new("table")), Path::new("."));
+        assert_eq!(folder_above(Path::new("data/table")), Path::new("data"));
+        assert_eq!(folder_above(Path::new("/table")), Path::new("/"));
+        assert_eq!(folder_above(Path::new("/")), Path::new("."));
     }
 }

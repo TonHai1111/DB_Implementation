@@ -912,8 +912,12 @@ columnar/
                    of the list left out, and the next row number is
                    one above the highest there is; a damaged or
                    half-written end of the log is left out and cut
-                   off; with sync_writes open forces the log and the
-                   folder to disk; when a full bucket cannot be
+                   off; with sync_writes open forces the folder to
+                   disk, and when the log held records it makes a
+                   save point before the table takes a row, because
+                   the records of the table before may not be on
+                   disk; create forces the folder to disk and the
+                   folder above every folder it made; when a full bucket cannot be
                    written, insert fails, the row and the bucket stay
                    in memory, and the next insert writes it first;
                    insert_rows puts its list into a copy of the state
