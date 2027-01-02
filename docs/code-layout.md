@@ -595,7 +595,7 @@ function `run` and the types it takes and returns, and the public function
 `program`, which is the program behind its command line: it takes the
 arguments and two writers, for the standard output and the error output,
 and returns the exit code, 0, 2 for a command line that is refused and 1
-for a run that failed. So `pli-e2e` runs the program without starting it:
+for a run that failed or an output that cannot be written. So `pli-e2e` runs the program without starting it:
 
 ```
 bench/
@@ -611,7 +611,9 @@ bench/
                    unknown key type with a line that lists the four
                    names, a --nearest-k of 0 and a --nearest above 0
                    with text keys, calls run, prints the report and
-                   returns the exit code; and the usage text
+                   returns the exit code, 1 with a line on the error
+                   output when the report cannot be written; and the
+                   usage text
     config.rs      Config, the configuration of one run, with check, which
                    refuses more deletes than keys, no writer thread,
                    more than MAX_THREADS threads, the key type float

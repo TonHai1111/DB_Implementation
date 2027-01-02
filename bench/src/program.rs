@@ -120,16 +120,14 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
 /// `error_output` gets the message of an error, which starts with
 /// `pli-bench: `. The exit code is 0 when the run was made or the usage
 /// text was asked for, 2 when the command line is refused, with the usage
-/// text behind the message, and 1 when the run failed.
+/// text behind the message, and 1 when the run failed or when `output`
+/// cannot be written, so a table that is lost or cut off is never a success.
 pub fn program(arguments: &[String], output: &mut dyn Write, error_output: &mut dyn Write) -> u8 {
     let (config, folder) = match parse(arguments) {
         Ok(Command::Run(config, folder)) => (config, folder),
-        Ok(Command::Help) => {
-            // Nothing more can be done when the output cannot be written.
-            let _ = write!(output, "{USAGE}");
-            return 0;
-        }
+        Ok(Command::Help) => return print(USAGE, output, error_output),
         Err(message) => {
+            // Nothing more can be done when this cannot be written.
             let _ = writeln!(error_output, "pli-bench: {message}\n\n{USAGE}");
             return 2;
         }
@@ -145,12 +143,28 @@ pub fn program(arguments: &[String], output: &mut dyn Write, error_output: &mut 
         let _ = fs::remove_dir_all(&folder);
     }
     match result {
-        Ok(report) => {
-            let _ = write!(output, "{report}");
-            0
-        }
+        Ok(report) => print(&report.to_string(), output, error_output),
         Err(error) => {
             let _ = writeln!(error_output, "pli-bench: {error}");
+            1
+        }
+    }
+}
+
+/// Writes `text` to `output`, all of it, and returns the exit code: 0, or 1
+/// with a message on `error_output` when the output cannot be written.
+fn print(text: &str, output: &mut dyn Write, error_output: &mut dyn Write) -> u8 {
+    match output
+        .write_all(text.as_bytes())
+        .and_then(|()| output.flush())
+    {
+        Ok(()) => 0,
+        Err(error) => {
+            // Nothing more can be done when this fails too.
+            let _ = writeln!(
+                error_output,
+                "pli-bench: the output cannot be written: {error}"
+            );
             1
         }
     }
@@ -510,5 +524,62 @@ mod tests {
         let (code, output, error_output) = program_of(&line);
         assert_eq!((code, output.as_str()), (1, ""));
         assert!(error_output.starts_with("pli-bench: the folder is not empty"));
+    }
+
+    /// An output that cannot be written to.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An output that takes everything and fails when it is flushed, as a
+    /// full disk can.
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("full"))
+        }
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_written_is_an_error_with_the_exit_code_1() {
+        let run = "--keys 40 --bucket-capacity 8 --lookups 5 --scans 2 --nearest 3";
+        for line in [run, "--help"] {
+            let outputs: [(&mut dyn Write, &str); 2] =
+                [(&mut Closed, "closed"), (&mut Full, "full")];
+            for (output, reason) in outputs {
+                let mut error_output = Vec::new();
+                let code = program(&arguments(line), output, &mut error_output);
+                assert_eq!(code, 1, "{line}");
+                assert_eq!(
+                    String::from_utf8(error_output).expect("text"),
+                    format!("pli-bench: the output cannot be written: {reason}\n"),
+                    "{line}"
+                );
+            }
+        }
+        // A command line that is refused keeps its exit code when the error
+        // output cannot be written: there is nowhere left to say so.
+        let mut output = Vec::new();
+        assert_eq!(
+            program(&arguments("--nearest-k 0"), &mut output, &mut Closed),
+            2
+        );
+        assert_eq!(output, b"");
     }
 }
