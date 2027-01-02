@@ -3,6 +3,8 @@
 use std::fmt;
 use std::io;
 
+use pli_engine::{ColumnFileError, ColumnType};
+
 use crate::DescriptionFileError;
 
 /// The error of every `Table` function.
@@ -29,7 +31,90 @@ pub enum Error {
     FolderNotEmpty,
     /// The description file of the table cannot be used.
     DescriptionFile(DescriptionFileError),
+    /// [`Options::bucket_rows`](crate::Options::bucket_rows) is 0. Nothing
+    /// was read or changed.
+    ZeroBucketRows,
+    /// [`Options::max_open_buckets`](crate::Options::max_open_buckets) is
+    /// 0. Nothing was read or changed.
+    ZeroMaxOpenBuckets,
+    /// The row given to [`Table::insert`](crate::Table::insert) is
+    /// refused. The table is unchanged.
+    Row(RowError),
+    /// A row of the list given to
+    /// [`Table::insert_rows`](crate::Table::insert_rows) is refused. No
+    /// row of the list was inserted: the table is unchanged.
+    RowOfList {
+        /// Which row of the list it is: 1 is the first.
+        row: usize,
+        /// What is wrong with the row.
+        error: RowError,
+    },
+    /// The table has no projection with this name.
+    UnknownProjection(String),
+    /// A column file of the table cannot be read.
+    ColumnFile(ColumnFileError),
 }
+
+/// What is wrong with a row that a table refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowError {
+    /// The row has another number of values than the table has columns.
+    WrongCount {
+        /// The number of values of the row.
+        values: usize,
+        /// The number of columns of the table.
+        columns: usize,
+    },
+    /// A value has another type than its column.
+    WrongType {
+        /// The name of the column.
+        column: String,
+        /// The type of the column.
+        column_type: ColumnType,
+        /// The type of the value.
+        value_type: ColumnType,
+    },
+    /// The value of an indexed column is missing.
+    MissingIndexed {
+        /// The name of the column.
+        column: String,
+    },
+    /// A floating-point value is "not a number".
+    NotANumber {
+        /// The name of the column.
+        column: String,
+    },
+}
+
+impl fmt::Display for RowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RowError::WrongCount { values, columns } => write!(
+                f,
+                "the row has {values} values, and the table has {columns} columns"
+            ),
+            RowError::WrongType {
+                column,
+                column_type,
+                value_type,
+            } => write!(
+                f,
+                "the column {column:?} is of the type {}, and its value is of the type {}",
+                column_type.name(),
+                value_type.name()
+            ),
+            RowError::MissingIndexed { column } => write!(
+                f,
+                "the column {column:?} is indexed, and its value is missing"
+            ),
+            RowError::NotANumber { column } => {
+                write!(f, "the value of the column {column:?} is \"not a number\"")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RowError {}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -49,6 +134,20 @@ impl fmt::Display for Error {
             Error::DescriptionFile(error) => {
                 write!(f, "the description file of the table: {error}")
             }
+            Error::ZeroBucketRows => {
+                write!(f, "the number of rows of a bucket must be at least 1")
+            }
+            Error::ZeroMaxOpenBuckets => {
+                write!(f, "the highest number of open buckets must be at least 1")
+            }
+            Error::Row(error) => write!(f, "the row is refused: {error}"),
+            Error::RowOfList { row, error } => {
+                write!(f, "row {row} of the list is refused: {error}")
+            }
+            Error::UnknownProjection(name) => {
+                write!(f, "the table has no projection {name:?}")
+            }
+            Error::ColumnFile(error) => write!(f, "a column file of the table: {error}"),
         }
     }
 }
@@ -58,6 +157,8 @@ impl std::error::Error for Error {
         match self {
             Error::Io(error) => Some(error),
             Error::DescriptionFile(error) => Some(error),
+            Error::Row(error) | Error::RowOfList { error, .. } => Some(error),
+            Error::ColumnFile(error) => Some(error),
             _ => None,
         }
     }
@@ -72,6 +173,12 @@ impl From<io::Error> for Error {
 impl From<DescriptionFileError> for Error {
     fn from(error: DescriptionFileError) -> Error {
         Error::DescriptionFile(error)
+    }
+}
+
+impl From<ColumnFileError> for Error {
+    fn from(error: ColumnFileError) -> Error {
+        Error::ColumnFile(error)
     }
 }
 
@@ -97,6 +204,31 @@ mod tests {
             Error::DescriptionFile(DescriptionFileError::BadDescription(
                 DescriptionError::BadName("a\nb".to_string()),
             )),
+            Error::ZeroBucketRows,
+            Error::ZeroMaxOpenBuckets,
+            Error::Row(RowError::WrongCount {
+                values: 1,
+                columns: 2,
+            }),
+            Error::Row(RowError::WrongType {
+                column: "id".to_string(),
+                column_type: ColumnType::Int,
+                value_type: ColumnType::Text,
+            }),
+            Error::Row(RowError::MissingIndexed {
+                column: "id".to_string(),
+            }),
+            Error::Row(RowError::NotANumber {
+                column: "price".to_string(),
+            }),
+            Error::RowOfList {
+                row: 3,
+                error: RowError::NotANumber {
+                    column: "price".to_string(),
+                },
+            },
+            Error::UnknownProjection("by_id".to_string()),
+            Error::ColumnFile(ColumnFileError::BadMarker),
         ];
         let mut messages = Vec::new();
         for error in &errors {
@@ -137,6 +269,58 @@ mod tests {
         assert_eq!(
             Error::DescriptionFile(DescriptionFileError::BadMarker).to_string(),
             "the description file of the table: the file does not start with the marker PLITABLE"
+        );
+        assert_eq!(
+            Error::ZeroBucketRows.to_string(),
+            "the number of rows of a bucket must be at least 1"
+        );
+        assert_eq!(
+            Error::ZeroMaxOpenBuckets.to_string(),
+            "the highest number of open buckets must be at least 1"
+        );
+        assert_eq!(
+            Error::UnknownProjection("by_id".to_string()).to_string(),
+            "the table has no projection \"by_id\""
+        );
+    }
+
+    #[test]
+    fn the_message_of_a_refused_row_names_the_column_and_what_is_wrong() {
+        assert_eq!(
+            Error::Row(RowError::WrongCount {
+                values: 1,
+                columns: 2,
+            })
+            .to_string(),
+            "the row is refused: the row has 1 values, and the table has 2 columns"
+        );
+        assert_eq!(
+            Error::Row(RowError::WrongType {
+                column: "id".to_string(),
+                column_type: ColumnType::Int,
+                value_type: ColumnType::Text,
+            })
+            .to_string(),
+            "the row is refused: the column \"id\" is of the type int, \
+             and its value is of the type text"
+        );
+        assert_eq!(
+            Error::Row(RowError::MissingIndexed {
+                column: "id".to_string(),
+            })
+            .to_string(),
+            "the row is refused: the column \"id\" is indexed, and its value is missing"
+        );
+        assert_eq!(
+            Error::RowOfList {
+                row: 3,
+                error: RowError::NotANumber {
+                    column: "price".to_string(),
+                },
+            }
+            .to_string(),
+            "row 3 of the list is refused: \
+             the value of the column \"price\" is \"not a number\""
         );
     }
 }
