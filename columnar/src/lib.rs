@@ -6,8 +6,10 @@
 //! whole, and a [`Query`] asks for the rows of a projection whose indexed
 //! value is in a range, with the columns it names. A table that is closed
 //! is opened again as it was: closing writes the rows that wait in memory
-//! and the table's list, and opening reads the list. A table that is
-//! dropped without a close opens as it was at its last close.
+//! and the table's list, and opening reads the list. Every row is added
+//! to the log of the table before its insert is confirmed, so a table
+//! that is dropped without a close, or whose program crashed, opens with
+//! every confirmed row, each in every projection.
 
 mod description;
 mod description_file;
@@ -15,6 +17,7 @@ mod error;
 mod options;
 mod projection_rows;
 mod query;
+mod row_bytes;
 mod table;
 mod table_list;
 mod value;
@@ -24,7 +27,9 @@ pub use description_file::DescriptionFileError;
 pub use error::{Error, QueryError, RangeEnd, RowError};
 pub use options::Options;
 pub use pli_engine::ColumnType;
+pub use pli_engine::LogError;
 pub use query::{End, Query};
+pub use row_bytes::LogRecordError;
 pub use table::{Counts, Table};
 pub use table_list::TableListError;
 pub use value::{Row, Value};

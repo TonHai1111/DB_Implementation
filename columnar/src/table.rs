@@ -23,10 +23,14 @@
 //!   projection it belongs to. The engine has the format, and the module
 //!   `projection_rows` says what a file holds. While a file is written it
 //!   has its name with `.tmp` at the end.
-//! - `table-list`: the table's list, the state of the table when it was
-//!   last closed. The module `table_list` has its format. `close` writes
-//!   it, under the temporary name `table-list.tmp` first. A table that was
-//!   never closed has none.
+//! - `table-list`: the table's list, the state of the table at its last
+//!   save point. The module `table_list` has its format. A save point
+//!   writes it, under the temporary name `table-list.tmp` first. A table
+//!   that never made a save point has none.
+//! - `log`: the log of the table, with every row that was inserted since
+//!   the last save point. It is a log of the engine with `u64` keys, and
+//!   the module `row_bytes` says what a record holds. `create` makes it,
+//!   and so does an `open` that finds none.
 //!
 //! `create` makes a table only in a folder that is empty or not there yet:
 //! a folder with a table, or with any other file or folder in it, is
@@ -44,46 +48,76 @@
 //! value, and writes a bucket that is full into the folder as one column
 //! file. The module `projection_rows` has the details.
 //!
-//! # A close and an open
+//! # The log
 //!
-//! The rows of the open buckets are in memory only, and nothing in a
-//! column file says which projection it belongs to. [`Table::close`] is
-//! the save point of the table: it writes every open bucket that holds
-//! rows as a column file, forces the column files written since the last
-//! save point to disk, and then writes the table's list: the next row
-//! number, the number of the next column file, and for every projection
-//! its column files with their ranges of indexed values and the starts of
-//! its open buckets. The list is forced to disk, and the folder after it.
+//! The rows of the open buckets are in memory only, so every row is also
+//! written to the log of the table, the file `log`, whole: one record
+//! with the row number and the values of all columns. [`Table::insert`]
+//! adds the record before the row goes into any projection and before it
+//! returns, and [`Table::insert_rows`] adds the records of all its rows
+//! with one write. With [`Options::sync_writes`] the log is forced to
+//! disk before the insert returns.
 //!
-//! [`Table::open`] reads the list and has the table as it was closed:
-//! every row, in every projection, with its row number; empty open buckets
-//! with the same starts; and the next row number and file number where
-//! they were. It reads no column file for that. A folder with a
-//! description and no list is an empty table.
+//! So a table that is dropped without a close, or whose program crashes,
+//! loses no row whose insert returned: the next open puts the rows of the
+//! log back. A row is one record, and a record that is cut short or
+//! damaged is left out whole, so after a crash a row is in every
+//! projection or in none.
 //!
-//! A table that is dropped without a close, or whose program ends, loses
-//! the rows that were inserted since its last close: it opens as it was at
-//! that close. The log of a table is still to come.
+//! # A save point, a close and an open
 //!
-//! Every file is written under a temporary name first and renamed, so a
-//! crash never leaves a half-written file under a real name. What a crash
-//! can leave, `open` removes, after it has found the folder sound: a file
-//! with a temporary name, `table-list.tmp`, `table-description.tmp` or
-//! the name of a column file with `.tmp` at the end; and a column file
-//! that the list does not name, which was written after the last close.
-//! Only regular files with exactly such a name are removed: any other
-//! file, and every folder, stays.
+//! Nothing in a column file says which projection it belongs to. A save
+//! point writes every open bucket that holds rows as a column file,
+//! forces the column files written since the last save point to disk, and
+//! then writes the table's list: the next row number, the number of the
+//! next column file, and for every projection its column files with their
+//! ranges of indexed values and the starts of its open buckets. The list
+//! is forced to disk, and the folder after it. Every row is in a column
+//! file of every projection then, so the log is started again, empty.
+//!
+//! [`Table::close`] makes a save point. The table makes one by itself
+//! when the log has grown large: an insert whose write takes the log past
+//! [`Options::max_log_bytes`] makes one before it returns.
+//!
+//! [`Table::open`] reads the list and has the table as it was at its last
+//! save point: every row, in every projection, with its row number; empty
+//! open buckets with the same starts; and the next row number and file
+//! number where they were. It reads no column file for that. A folder
+//! with a description and no list is an empty table. Then it puts every
+//! row of the log into every projection, with the row number of its
+//! record, as an insert does, and the next row gets a number one above the
+//! highest there is. A damaged or half-written end of the log is left out
+//! and cut off, as the log of the engine does it. A record with a row
+//! number below the next row number of the list is left out too: a crash
+//! between the writing of the list and the emptying of the log leaves
+//! such records, and their rows are in the column files of the list.
+//!
+//! Every file but the log is written under a temporary name first and
+//! renamed, so a crash never leaves a half-written file under a real
+//! name. What a crash can leave, `open` removes, after it has found the
+//! folder sound: a file with a temporary name, `table-list.tmp`,
+//! `table-description.tmp` or the name of a column file with `.tmp` at
+//! the end; and a column file that the list does not name, which was
+//! written after the last save point: its rows are in the log, which
+//! holds every row since that save point, and come back from there. Only
+//! regular files with exactly such a name are removed: any other file,
+//! and every folder, stays.
 //!
 //! `open` fails, and changes nothing in the folder, when the list cannot
-//! be used, with [`Error::TableList`], and when the list names a column
-//! file that is not in the folder, with [`Error::MissingColumnFile`],
-//! which names the file.
+//! be used, with [`Error::TableList`], when the list names a column file
+//! that is not in the folder, with [`Error::MissingColumnFile`], which
+//! names the file, when the log cannot be used, with a wrong marker, an
+//! unknown version or another key type than `u64`, with [`Error::Log`],
+//! and when a record of the log is not a row of the table's description,
+//! with [`Error::LogRecord`], which names the row number.
 //!
 //! # Several threads
 //!
 //! Every function of a table takes `&self`, so a table can be shared
 //! between threads. The state of the table, its rows and its numbers, is
-//! behind one lock: one function runs at a time, and the others wait.
+//! behind one lock: one function runs at a time, and the others wait. The
+//! log has a lock of its own, which is only ever taken by a thread that
+//! holds the lock of the state.
 //!
 //! # The lock
 //!
@@ -109,17 +143,24 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use pli_engine::{read_log, LogError, LogRecord, LogWriter};
+
 use crate::description_file::{self, read_description, write_description};
 use crate::projection_rows::{
     column_file_name, column_file_number, is_column_file_name, ProjectionRows, SelectCounts,
 };
+use crate::row_bytes::{row_number_of, row_of_record, row_record};
 use crate::table_list::{self, read_table_list, write_table_list, TableList};
 use crate::{
-    Description, End, Error, Options, Projection, Query, QueryError, RangeEnd, Row, RowError, Value,
+    Description, End, Error, LogRecordError, Options, Projection, Query, QueryError, RangeEnd, Row,
+    RowError, Value,
 };
 
 /// The name of the lock file in the table's folder.
 const LOCK_FILE_NAME: &str = "lock";
+
+/// The name of the log file in the table's folder.
+const LOG_FILE_NAME: &str = "log";
 
 /// What a panic says when a thread finds the lock of the table's state
 /// poisoned: another thread panicked while it held it.
@@ -137,6 +178,11 @@ pub struct Counts {
     /// since the table was opened: of each file its header and directory,
     /// and the parts that were read.
     pub column_bytes_read_by_select: u64,
+    /// The rows that [`Table::open`] put back from the log when this table
+    /// was opened: the rows that were inserted after the last save point
+    /// of the table before. It is 0 for a table that was closed, and for
+    /// one that was just made.
+    pub rows_from_log: u64,
 }
 
 /// A table that is open on a folder. See the top of this module.
@@ -149,9 +195,77 @@ pub struct Table {
     indexed: Vec<bool>,
     /// The state of the table, behind the one lock.
     state: Mutex<State>,
+    /// The log of the table. Its lock is taken only while the lock of the
+    /// state is held.
+    log: Mutex<Log>,
+    /// The size of the log past which an insert makes a save point.
+    max_log_bytes: u64,
+    /// Whether an insert forces the log to disk before it returns.
+    sync_writes: bool,
+    /// The rows that `open` put back from the log.
+    rows_from_log: u64,
     /// The lock file of the folder. The table holds the lock on it for as
     /// long as it has the file.
     _lock: File,
+}
+
+/// The log of a table that is open.
+#[derive(Debug)]
+struct Log {
+    /// The writer of the file `log`.
+    writer: LogWriter<u64>,
+    /// Whether a forcing of the log to disk failed. No row is taken after
+    /// that: the log on disk may have a hole where the record of that
+    /// insert is, and a record behind a hole would be lost with it.
+    not_forced: bool,
+    /// Makes the next forcing of the log to disk fail.
+    #[cfg(test)]
+    fail_next_sync: bool,
+    /// The times the log was written to for an insert.
+    #[cfg(test)]
+    writes: u64,
+    /// The times the log was forced to disk for an insert.
+    #[cfg(test)]
+    forcings: u64,
+}
+
+impl Log {
+    fn new(writer: LogWriter<u64>) -> Log {
+        Log {
+            writer,
+            not_forced: false,
+            #[cfg(test)]
+            fail_next_sync: false,
+            #[cfg(test)]
+            writes: 0,
+            #[cfg(test)]
+            forcings: 0,
+        }
+    }
+
+    /// Adds `records` to the end of the log with one write to the file.
+    fn append(&mut self, records: &[LogRecord<u64>]) -> io::Result<()> {
+        self.writer.append(records)?;
+        #[cfg(test)]
+        {
+            self.writes += 1;
+        }
+        Ok(())
+    }
+
+    /// Forces the log to disk.
+    fn sync(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            if std::mem::take(&mut self.fail_next_sync) {
+                return Err(io::Error::other(
+                    "the test made the forcing of the log fail",
+                ));
+            }
+            self.forcings += 1;
+        }
+        self.writer.sync()
+    }
 }
 
 /// What changes in a table that is open.
@@ -188,8 +302,10 @@ impl State {
         }
     }
 
-    /// The save point of a close: see the top of this module.
-    fn save_point(&mut self, folder: &Path) -> Result<(), Error> {
+    /// A save point: see the top of this module. `log` is the log of the
+    /// table, which is started again, empty, when everything else is
+    /// done.
+    fn save_point(&mut self, folder: &Path, log: &mut LogWriter<u64>) -> Result<(), Error> {
         for projection in &mut self.projections {
             projection.write_open(folder, &mut self.next_file)?;
         }
@@ -202,6 +318,8 @@ impl State {
         write_table_list(folder, &self.list())?;
         sync_folder(folder)?;
         self.next_file_at_save_point = self.next_file;
+        // Every row of the log is in a column file of the list now.
+        log.clear()?;
         Ok(())
     }
 
@@ -216,12 +334,19 @@ impl State {
     /// then the buckets it filled are written. Returns its row number.
     fn insert(&mut self, folder: &Path, values: &[Value]) -> Result<u64, Error> {
         let row_number = self.next_row;
+        self.put(folder, row_number, values)?;
+        Ok(row_number)
+    }
+
+    /// Puts a row that was checked into every projection, with the row
+    /// number `row_number`, and then writes the buckets it filled. The
+    /// next row number is above `row_number` after it.
+    fn put(&mut self, folder: &Path, row_number: u64, values: &[Value]) -> Result<(), Error> {
         for projection in &mut self.projections {
             projection.add(row_number, values);
         }
-        self.next_row += 1;
-        self.write_full(folder)?;
-        Ok(row_number)
+        self.next_row = self.next_row.max(row_number.saturating_add(1));
+        self.write_full(folder)
     }
 }
 
@@ -241,9 +366,9 @@ impl Table {
     /// `options`. The settings are not written into the folder: they hold
     /// for this table until it is closed.
     ///
-    /// Fails with [`Error::ZeroBucketRows`] or
-    /// [`Error::ZeroMaxOpenBuckets`] when one of the two settings is 0,
-    /// before anything is read or changed.
+    /// Fails with [`Error::ZeroBucketRows`],
+    /// [`Error::ZeroMaxOpenBuckets`] or [`Error::ZeroMaxLogBytes`] when
+    /// one of these settings is 0, before anything is read or changed.
     pub fn create_with(
         folder: impl AsRef<Path>,
         description: Description,
@@ -267,25 +392,39 @@ impl Table {
         // counts.
         check_empty(fs::read_dir(folder)?, true)?;
         write_description(folder, &description)?;
+        let log = LogWriter::open(folder.join(LOG_FILE_NAME))?;
         sync_folder(folder)?;
-        Ok(Table::new(folder, description, &options, lock, None))
+        Ok(Table::new(folder, description, &options, lock, None, log))
     }
 
     /// Opens the table in `folder`, with the default [`Options`].
     ///
-    /// The table is as it was when it was last closed: it has every row,
-    /// in every projection, with its row number, its open buckets have
-    /// the starts they had, and the next row and the next column file get
-    /// the numbers they would have got. The table's list, which
-    /// [`Table::close`] wrote, says all of it, and no column file is read.
-    /// A table that was never closed is empty, and its first row gets the
-    /// row number 1.
+    /// The table has every row whose insert returned, in every
+    /// projection, with its row number, whether the table before was
+    /// closed, dropped, or its program crashed.
+    ///
+    /// First the table is made as it was at its last save point: its open
+    /// buckets have the starts they had, and the next row and the next
+    /// column file get the numbers they would have got. The table's list,
+    /// which the save point wrote, says all of it, and no column file is
+    /// read. A table that never made a save point is empty, and its first
+    /// row gets the row number 1.
     ///
     /// What a crash can leave in the folder is removed: a file with a
     /// temporary name, which is `table-list.tmp`, `table-description.tmp`
     /// or the name of a column file with `.tmp` at the end, and a column
     /// file that the list does not name. A file with any other name
     /// stays, and so does every folder.
+    ///
+    /// Then every row of the log, the file `log`, is put into every
+    /// projection, with the row number of its record, and the next row
+    /// number is one above the highest there is. Buckets that fill are
+    /// written as column files, as an insert writes them. A damaged or
+    /// half-written end of the log is left out and cut off, and a record
+    /// with a row number below the next row number of the list is left
+    /// out: its row is in the column files of the list.
+    /// [`Counts::rows_from_log`] says how many rows were put back. The log
+    /// is not emptied: the next save point does that.
     ///
     /// Fails with [`Error::NoTable`] on a folder that is missing or holds
     /// no table, and creates nothing. Fails with [`Error::InUse`] when a
@@ -294,7 +433,11 @@ impl Table {
     /// [`Error::TableList`] when the table's list cannot be used or does
     /// not fit the description, and with [`Error::MissingColumnFile`],
     /// which names the file, when the list names a column file that is not
-    /// in the folder. Nothing in the folder is changed then.
+    /// in the folder. Fails with [`Error::Log`] when the log cannot be
+    /// used: its marker is wrong, its version is unknown, or it holds keys
+    /// of another key type than `u64`. Fails with [`Error::LogRecord`],
+    /// which names the row number, when a record of the log is not a row
+    /// of the table's description. Nothing in the folder is changed then.
     pub fn open(folder: impl AsRef<Path>) -> Result<Table, Error> {
         Table::open_with(folder, Options::default())
     }
@@ -302,9 +445,14 @@ impl Table {
     /// Opens the table in `folder` as [`Table::open`] does, with the
     /// settings `options`.
     ///
-    /// Fails with [`Error::ZeroBucketRows`] or
-    /// [`Error::ZeroMaxOpenBuckets`] when one of the two settings is 0,
-    /// before anything is read or changed.
+    /// Fails with [`Error::ZeroBucketRows`],
+    /// [`Error::ZeroMaxOpenBuckets`] or [`Error::ZeroMaxLogBytes`] when
+    /// one of these settings is 0, before anything is read or changed.
+    ///
+    /// With [`Options::sync_writes`] the log and the folder are forced to
+    /// disk before the table takes a row: the records of the table before
+    /// may never have reached the disk, and a new record behind them
+    /// would be lost with them.
     pub fn open_with(folder: impl AsRef<Path>, options: Options) -> Result<Table, Error> {
         check_options(&options)?;
         let folder = folder.as_ref();
@@ -348,21 +496,60 @@ impl Table {
                 return Err(Error::MissingColumnFile(name));
             }
         }
+        // The rows of the log, each with its row number, in the order of
+        // the log. A folder with no log has none.
+        let log_path = folder.join(LOG_FILE_NAME);
+        let records = match read_log::<u64>(&log_path) {
+            Ok(contents) => contents.records,
+            Err(LogError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let indexed = indexed_columns(&description);
+        let mut logged = Vec::with_capacity(records.len());
+        for record in &records {
+            let row = row_number_of(record);
+            let values = row_of_record(&description, record)
+                .and_then(|values| {
+                    check_row(&description, &indexed, &values).map_err(LogRecordError::Row)?;
+                    Ok(values)
+                })
+                .map_err(|error| Error::LogRecord { row, error })?;
+            logged.push((row, values));
+        }
         // The folder is sound. Only now is anything in it changed.
         remove_leftover_files(folder, &named)?;
-        Ok(Table::new(folder, description, &options, lock, list))
+        // This cuts a damaged end off the log, and makes a log when there
+        // is none.
+        let log = LogWriter::open(&log_path)?;
+        if options.sync_writes {
+            log.sync()?;
+            sync_folder(folder)?;
+        }
+        let mut table = Table::new(folder, description, &options, lock, list, log);
+        let state = table.state.get_mut().expect(LOCK_POISONED);
+        // A row below the next row number of the list is in the column
+        // files of the list: the log was not emptied after that save
+        // point.
+        let saved = state.next_row;
+        for (row, values) in logged.iter().filter(|(row, _)| *row >= saved) {
+            state.put(folder, *row, values)?;
+            table.rows_from_log += 1;
+        }
+        Ok(table)
     }
 
     /// A table on `folder`, whose lock is held through `lock`, as `list`
     /// says it was at its last save point, and empty with no list. The
     /// list was read with `description`. The kind of every projection is
-    /// chosen here, from the description.
+    /// chosen here, from the description. `log` is the open log of the
+    /// table: its rows are not put into the table here.
     fn new(
         folder: &Path,
         description: Description,
         options: &Options,
         lock: File,
         list: Option<TableList>,
+        log: LogWriter<u64>,
     ) -> Table {
         let (next_row, next_file, of_projections) = match list {
             Some(list) => (
@@ -381,16 +568,7 @@ impl Table {
                 None => ProjectionRows::new(&description, projection, options),
             })
             .collect();
-        let indexed = description
-            .columns()
-            .iter()
-            .map(|column| {
-                description
-                    .projections()
-                    .iter()
-                    .any(|projection| projection.indexed() == column.name())
-            })
-            .collect();
+        let indexed = indexed_columns(&description);
         Table {
             description,
             folder: folder.to_path_buf(),
@@ -402,6 +580,10 @@ impl Table {
                 next_file_at_save_point: next_file,
                 select_counts: SelectCounts::default(),
             }),
+            log: Mutex::new(Log::new(log)),
+            max_log_bytes: options.max_log_bytes,
+            sync_writes: options.sync_writes,
+            rows_from_log: 0,
             _lock: lock,
         }
     }
@@ -422,16 +604,73 @@ impl Table {
     /// is [`Value::Missing`]; and when a [`Value::Float`] is "not a
     /// number". A column that is not indexed takes [`Value::Missing`].
     ///
-    /// Fails with [`Error::Io`] when a bucket the row filled cannot be
-    /// written as a column file. The row is in the table then, in every
-    /// projection, with the next row number, and the bucket stays in
-    /// memory: the next insert writes it before it does anything else, and
-    /// fails, with the table unchanged, when it still cannot.
+    /// The row is added to the log of the table, as one record, before it
+    /// goes into any projection and before this returns, and with
+    /// [`Options::sync_writes`] the log is forced to disk too. So a table
+    /// that is dropped or whose program crashes after this returned has
+    /// the row when it is opened again. When the write took the log past
+    /// [`Options::max_log_bytes`], a save point is made before this
+    /// returns.
+    ///
+    /// Fails with [`Error::Io`] when the record cannot be added to the
+    /// log: the table is unchanged then. Fails with [`Error::Io`] when a
+    /// bucket the row filled cannot be written as a column file, or when
+    /// the save point cannot be made. The row is in the table then, in
+    /// every projection, with the next row number, and in the log, and
+    /// the bucket stays in memory: the next insert writes it before it
+    /// does anything else, and fails, with the table unchanged, when it
+    /// still cannot.
+    ///
+    /// With [`Options::sync_writes`], fails with [`Error::Io`] when the
+    /// log cannot be forced to disk. The row is in the table and in the
+    /// log then, and nobody knows whether it is on the disk. The table
+    /// takes no more rows after that: every later insert fails with
+    /// [`Error::LogNotForced`] and changes nothing, until the table is
+    /// opened again.
     pub fn insert(&self, values: &[Value]) -> Result<u64, Error> {
         self.check_row(values).map_err(Error::Row)?;
         let mut state = self.state();
+        let mut log = self.log();
+        if log.not_forced {
+            return Err(Error::LogNotForced);
+        }
         state.write_full(&self.folder)?;
-        state.insert(&self.folder, values)
+        log.append(&[row_record(state.next_row, values)])?;
+        // The record is in the log, so the row goes into the table too,
+        // whether the log could be forced to disk or not: the table in
+        // memory and the log must say the same.
+        let forced = self.force_log(&mut log);
+        let inserted = state.insert(&self.folder, values);
+        forced?;
+        let row_number = inserted?;
+        self.save_point_when_the_log_is_large(&mut state, &mut log)?;
+        Ok(row_number)
+    }
+
+    /// Forces the log to disk for the rows that were just added to it,
+    /// when the table was opened with [`Options::sync_writes`]. Does
+    /// nothing without it. After a forcing that failed the table takes no
+    /// more rows.
+    fn force_log(&self, log: &mut Log) -> io::Result<()> {
+        if !self.sync_writes {
+            return Ok(());
+        }
+        let forced = log.sync();
+        log.not_forced = forced.is_err();
+        forced
+    }
+
+    /// Makes a save point when the log is larger than
+    /// [`Options::max_log_bytes`].
+    fn save_point_when_the_log_is_large(
+        &self,
+        state: &mut State,
+        log: &mut Log,
+    ) -> Result<(), Error> {
+        if log.writer.file_len() > self.max_log_bytes {
+            state.save_point(&self.folder, &mut log.writer)?;
+        }
+        Ok(())
     }
 
     /// Inserts a list of rows, each as [`Table::insert`] inserts one, in
@@ -444,33 +683,85 @@ impl Table {
     /// 1 for the first, and the table is unchanged. When several rows are
     /// wrong, the error is that of the first of them.
     ///
+    /// The records of all rows of the list are added to the log of the
+    /// table with one write, before the first row goes into a projection
+    /// of the table and before this returns, and with
+    /// [`Options::sync_writes`] the log is forced to disk once. When the
+    /// write took the log past [`Options::max_log_bytes`], a save point is
+    /// made before this returns.
+    ///
     /// Fails with [`Error::Io`] when a bucket cannot be written as a
-    /// column file. All or none holds then too: no row of the list is in
-    /// the table, the column files that were written for the list are
-    /// removed, and the next row gets the row number it would have got
-    /// before the call. So the same list can be inserted again.
+    /// column file, or when the records cannot be added to the log. All or
+    /// none holds then too: no row of the list is in the table or in the
+    /// log, the column files that were written for the list are removed,
+    /// and the next row gets the row number it would have got before the
+    /// call. So the same list can be inserted again.
+    ///
+    /// Fails with [`Error::Io`] when the save point cannot be made, and,
+    /// with [`Options::sync_writes`], when the log cannot be forced to
+    /// disk. Every row of the list is in the table and in the log then,
+    /// and after a forcing that failed the table takes no more rows, as
+    /// [`Table::insert`] says.
     pub fn insert_rows(&self, rows: &[Vec<Value>]) -> Result<Vec<u64>, Error> {
         for (at, values) in rows.iter().enumerate() {
             self.check_row(values)
                 .map_err(|error| Error::RowOfList { row: at + 1, error })?;
         }
         let mut state = self.state();
+        let mut log = self.log();
+        if log.not_forced {
+            return Err(Error::LogNotForced);
+        }
         state.write_full(&self.folder)?;
-        if rows.len() < state.room() {
-            // The list fills no bucket, so no file is written and nothing
-            // can fail.
-            return rows
+        // The records of the rows, with the row numbers they get.
+        let records: Vec<_> = (state.next_row..)
+            .zip(rows)
+            .map(|(row_number, values)| row_record(row_number, values))
+            .collect();
+        let row_numbers = if rows.len() < state.room() {
+            // The list fills no bucket, so no file is written, and after
+            // the write to the log nothing can fail.
+            log.append(&records)?;
+            let inserted: Result<Vec<u64>, Error> = rows
                 .iter()
                 .map(|values| state.insert(&self.folder, values))
                 .collect();
-        }
-        // The list goes into a copy of the state, which takes the place of
-        // the state only when every file was written.
+            inserted?
+        } else {
+            self.insert_rows_with_files(&mut state, &mut log, rows, &records)?
+        };
+        // The records are in the log and the rows are in the table.
+        self.force_log(&mut log)?;
+        self.save_point_when_the_log_is_large(&mut state, &mut log)?;
+        Ok(row_numbers)
+    }
+
+    /// Inserts a list of rows that can fill a bucket, with all rows or
+    /// none, and adds `records`, the records of the rows, to the log.
+    ///
+    /// The list goes into a copy of the state first, which writes the
+    /// column files. Then the records are added to the log, and only then
+    /// does the copy take the place of the state. So the column files are
+    /// written before the log is: a write to the log cannot be taken
+    /// back, and a write of a column file can. When the program stops in
+    /// between, the column files are in no list, and the next open
+    /// removes them.
+    fn insert_rows_with_files(
+        &self,
+        state: &mut State,
+        log: &mut Log,
+        rows: &[Vec<Value>],
+        records: &[LogRecord<u64>],
+    ) -> Result<Vec<u64>, Error> {
         let mut with_the_list = state.clone();
         let inserted: Result<Vec<u64>, Error> = rows
             .iter()
             .map(|values| with_the_list.insert(&self.folder, values))
             .collect();
+        let inserted = inserted.and_then(|row_numbers| {
+            log.append(records)?;
+            Ok(row_numbers)
+        });
         match inserted {
             Ok(row_numbers) => {
                 *state = with_the_list;
@@ -526,6 +817,7 @@ impl Table {
             column_files: column_files as u64,
             files_read_by_select: state.select_counts.files,
             column_bytes_read_by_select: state.select_counts.bytes,
+            rows_from_log: self.rows_from_log,
         }
     }
 
@@ -648,35 +940,15 @@ impl Table {
         self.state.lock().expect(LOCK_POISONED)
     }
 
+    /// The log of the table, with its lock held. The caller holds the
+    /// lock of the state.
+    fn log(&self) -> MutexGuard<'_, Log> {
+        self.log.lock().expect(LOCK_POISONED)
+    }
+
     /// Checks the values of one row against the columns of the table.
     fn check_row(&self, values: &[Value]) -> Result<(), RowError> {
-        let columns = self.description.columns();
-        if values.len() != columns.len() {
-            return Err(RowError::WrongCount {
-                values: values.len(),
-                columns: columns.len(),
-            });
-        }
-        for ((column, value), &indexed) in columns.iter().zip(values).zip(&self.indexed) {
-            let name = || column.name().to_string();
-            match value.column_type() {
-                None if indexed => return Err(RowError::MissingIndexed { column: name() }),
-                None => {}
-                Some(value_type) if value_type != column.column_type() => {
-                    return Err(RowError::WrongType {
-                        column: name(),
-                        column_type: column.column_type(),
-                        value_type,
-                    })
-                }
-                Some(_) => {
-                    if matches!(value, Value::Float(number) if number.is_nan()) {
-                        return Err(RowError::NotANumber { column: name() });
-                    }
-                }
-            }
-        }
-        Ok(())
+        check_row(&self.description, &self.indexed, values)
     }
 
     /// The description of the table: the one it was made with.
@@ -684,25 +956,82 @@ impl Table {
         &self.description
     }
 
-    /// Closes the table, and gives up the lock on its folder. It is the
-    /// save point of the table: every open bucket that holds rows is
-    /// written as a column file, and then the table's list is written into
-    /// the folder as the file `table-list` and forced to disk, so that
-    /// [`Table::open`] has the table as it is now.
+    /// Closes the table, and gives up the lock on its folder. It makes a
+    /// save point: every open bucket that holds rows is written as a
+    /// column file, then the table's list is written into the folder as
+    /// the file `table-list` and forced to disk, and then the log is
+    /// started again, empty.
     ///
     /// A table that is dropped gives up the lock too, and writes nothing:
-    /// it opens as it was at its last close.
+    /// the rows since its last save point are in its log, and
+    /// [`Table::open`] puts them back.
     ///
     /// Fails with [`Error::Io`] when a file cannot be written. The table is
-    /// closed then too, and opens as it was at its last close.
+    /// closed then too, and opens with every row it had: the log was not
+    /// emptied.
     pub fn close(self) -> Result<(), Error> {
         let mut state = self.state();
-        state.save_point(&self.folder)
+        let mut log = self.log();
+        state.save_point(&self.folder, &mut log.writer)
     }
 }
 
-/// Checks the settings of a table: neither of the two is 0.
+/// For every column of the table, whether it is the indexed column of its
+/// projection.
+fn indexed_columns(description: &Description) -> Vec<bool> {
+    description
+        .columns()
+        .iter()
+        .map(|column| {
+            description
+                .projections()
+                .iter()
+                .any(|projection| projection.indexed() == column.name())
+        })
+        .collect()
+}
+
+/// Checks the values of one row against the columns of a table.
+/// `indexed` is what [`indexed_columns`] gives for the description.
+fn check_row(
+    description: &Description,
+    indexed: &[bool],
+    values: &[Value],
+) -> Result<(), RowError> {
+    let columns = description.columns();
+    if values.len() != columns.len() {
+        return Err(RowError::WrongCount {
+            values: values.len(),
+            columns: columns.len(),
+        });
+    }
+    for ((column, value), &indexed) in columns.iter().zip(values).zip(indexed) {
+        let name = || column.name().to_string();
+        match value.column_type() {
+            None if indexed => return Err(RowError::MissingIndexed { column: name() }),
+            None => {}
+            Some(value_type) if value_type != column.column_type() => {
+                return Err(RowError::WrongType {
+                    column: name(),
+                    column_type: column.column_type(),
+                    value_type,
+                })
+            }
+            Some(_) => {
+                if matches!(value, Value::Float(number) if number.is_nan()) {
+                    return Err(RowError::NotANumber { column: name() });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks the settings of a table: none of the three is 0.
 fn check_options(options: &Options) -> Result<(), Error> {
+    if options.max_log_bytes == 0 {
+        return Err(Error::ZeroMaxLogBytes);
+    }
     if options.bucket_rows == 0 {
         return Err(Error::ZeroBucketRows);
     }
@@ -831,6 +1160,7 @@ mod tests {
             column_files,
             files_read_by_select: 0,
             column_bytes_read_by_select: 0,
+            rows_from_log: 0,
         }
     }
 
@@ -870,7 +1200,7 @@ mod tests {
         let path = folder.path().join("above").join("table");
         let table = Table::create(&path, three_projections()).expect("create");
         assert_eq!(table.description(), &three_projections());
-        assert_eq!(names(&path), ["lock", "table-description"]);
+        assert_eq!(names(&path), ["lock", "log", "table-description"]);
         table.close().expect("close");
         // The lock file is empty, and it stays.
         assert_eq!(fs::metadata(path.join("lock")).expect("the lock").len(), 0);
@@ -1182,6 +1512,7 @@ mod tests {
         let options = Options {
             bucket_rows,
             max_open_buckets,
+            ..Options::default()
         };
         Table::create_with(folder, typed(), options).expect("create")
     }
@@ -1241,7 +1572,7 @@ mod tests {
             [row(1, [text("seven")])]
         );
         assert_eq!(table.counts(), no_select(0));
-        assert_eq!(names(folder.path()), ["lock", "table-description"]);
+        assert_eq!(names(folder.path()), ["lock", "log", "table-description"]);
     }
 
     #[test]
@@ -1645,6 +1976,7 @@ mod tests {
             let options = Options {
                 bucket_rows,
                 max_open_buckets: 2,
+                ..Options::default()
             };
             let table = Table::create_with(folder.path(), description, options).expect("create");
             table
@@ -1693,7 +2025,7 @@ mod tests {
             table.insert(&typed_row(id, "a", 1.0)).expect("insert");
         }
         assert_eq!(table.counts(), no_select(0));
-        assert_eq!(names(folder.path()), ["lock", "table-description"]);
+        assert_eq!(names(folder.path()), ["lock", "log", "table-description"]);
 
         // The fourth row fills the one open bucket of every projection.
         // The files get their numbers in the order of the projections.
@@ -1706,6 +2038,7 @@ mod tests {
                 "columns-000002",
                 "columns-000003",
                 "lock",
+                "log",
                 "table-description"
             ]
         );
@@ -1952,6 +2285,7 @@ mod tests {
         let options = Options {
             bucket_rows,
             max_open_buckets,
+            ..Options::default()
         };
         Table::open_with(folder, options).expect("open")
     }
@@ -1996,7 +2330,7 @@ mod tests {
         typed_table(folder.path(), 2, 4).close().expect("close");
         assert_eq!(
             names(folder.path()),
-            ["lock", "table-description", "table-list"]
+            ["lock", "log", "table-description", "table-list"]
         );
         let list = list_in(folder.path());
         assert_eq!((list.next_row, list.next_file), (1, 1));
@@ -2033,7 +2367,7 @@ mod tests {
         // in the order of the projections, and no file is left under a
         // temporary name.
         let mut expected: Vec<String> = (1..=9).map(column_file_name).collect();
-        expected.extend(["lock", "table-description", "table-list"].map(String::from));
+        expected.extend(["lock", "log", "table-description", "table-list"].map(String::from));
         assert_eq!(names(folder.path()), expected);
         assert_eq!(
             rows_of_file(&folder.path().join("columns-000004")),
@@ -2202,62 +2536,88 @@ mod tests {
     }
 
     #[test]
-    fn a_table_that_was_never_closed_is_opened_empty_and_its_column_files_are_removed() {
+    fn a_table_that_was_never_closed_is_opened_with_the_rows_of_its_log() {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let table = typed_table(folder.path(), 2, 4);
         for id in 1..=5 {
             table.insert(&typed_row(id, "a", 1.0)).expect("insert");
         }
         assert_eq!(table.counts(), no_select(6));
+        let rows = typed_rows(&table);
         drop(table);
         // A column file that was being written, and a file of another kind.
         fs::write(folder.path().join("columns-000007.tmp"), b"half").expect("write");
         fs::write(folder.path().join("notes.txt"), b"kept").expect("write");
-        assert_eq!(names(folder.path()).len(), 10);
+        assert_eq!(names(folder.path()).len(), 11);
+        // The column files are in no list. The open removes them, and
+        // writes them again from the rows of the log. This one it would
+        // not write again.
+        fs::write(folder.path().join("columns-000009"), b"in no list").expect("write");
 
-        // A description and no list: an empty table.
+        // A description and no list: an empty table, and then the five
+        // rows of the log, each in every projection.
         let table = typed_reopened(folder.path(), 2, 4);
+        let mut expected: Vec<String> = (1..=6).map(column_file_name).collect();
+        expected.extend(["lock", "log", "notes.txt", "table-description"].map(String::from));
+        assert_eq!(names(folder.path()), expected);
         assert_eq!(
-            names(folder.path()),
-            ["lock", "notes.txt", "table-description"]
+            table.counts(),
+            Counts {
+                rows_from_log: 5,
+                ..no_select(6)
+            }
         );
-        assert_eq!(table.counts(), no_select(0));
-        assert_eq!(typed_rows(&table), [vec![], vec![], vec![]]);
-        // The row numbers and the numbers of the files start at 1.
-        assert_eq!(table.insert(&typed_row(1, "a", 1.0)).expect("insert"), 1);
-        assert_eq!(table.insert(&typed_row(2, "a", 1.0)).expect("insert"), 2);
-        assert!(folder.path().join("columns-000001").exists());
-        assert_eq!(table.rows_of("by_id").expect("rows").len(), 2);
+        assert_eq!(typed_rows(&table), rows);
+        // The row numbers go on above the highest of the log.
+        assert_eq!(table.insert(&typed_row(6, "a", 1.0)).expect("insert"), 6);
+        assert!(folder.path().join("columns-000007").exists());
+        assert_eq!(table.rows_of("by_id").expect("rows").len(), 6);
     }
 
     #[test]
-    fn a_table_dropped_without_a_close_opens_as_it_was_at_its_last_close() {
+    fn a_table_dropped_without_a_close_opens_with_the_rows_since_its_last_close() {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let table = typed_table(folder.path(), 2, 4);
         for id in 1..=5 {
             table.insert(&typed_row(id, "a", 1.0)).expect("insert");
         }
-        let rows = typed_rows(&table);
         table.close().expect("close");
-        let closed = files(folder.path());
+        let closed = names(folder.path());
+        let list = fs::read(folder.path().join("table-list")).expect("read");
 
         // Five rows more: four of them in new column files, one in memory.
         let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(table.counts().rows_from_log, 0);
         for id in 6..=10 {
             table.insert(&typed_row(id, "b", 2.0)).expect("insert");
         }
         assert!(names(folder.path()).len() > closed.len());
-        assert_eq!(table.rows_of("by_id").expect("rows").len(), 10);
+        let rows = typed_rows(&table);
+        assert_eq!(rows[0].len(), 10);
+        let counts = table.counts();
         drop(table);
 
+        // The rows of the first close are in the column files of the list,
+        // and the five rows after it come back from the log, each in every
+        // projection, with its row number.
+        for _ in 0..2 {
+            let table = typed_reopened(folder.path(), 2, 4);
+            assert_eq!(typed_rows(&table), rows);
+            assert_eq!(table.counts().rows_from_log, 5);
+            assert_eq!(table.counts().column_files, counts.column_files);
+            // The drop wrote nothing, and neither did the open: the list
+            // is the one of the close.
+            assert_eq!(
+                fs::read(folder.path().join("table-list")).expect("read"),
+                list
+            );
+        }
         let table = typed_reopened(folder.path(), 2, 4);
-        assert_eq!(typed_rows(&table), rows);
-        // The column files that were written after the close are gone,
-        // and the next row and the next file get their numbers again.
-        assert_eq!(table.insert(&typed_row(6, "c", 3.0)).expect("insert"), 6);
-        drop(table);
-        drop(typed_reopened(folder.path(), 2, 4));
-        assert_eq!(files(folder.path()), closed);
+        assert_eq!(table.insert(&typed_row(11, "c", 3.0)).expect("insert"), 11);
+        table.close().expect("close");
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(table.counts().rows_from_log, 0);
+        assert_eq!(table.rows_of("by_name").expect("rows").len(), 11);
     }
 
     /// A folder of a table `typed` that was closed with rows in six column
@@ -2516,6 +2876,7 @@ mod tests {
                 "columns-000005",
                 "columns-000006",
                 "lock",
+                "log",
                 "notes.txt",
                 "table-description",
                 "table-list"
@@ -2576,7 +2937,7 @@ mod tests {
         let mut expected: Vec<String> = kept
             .iter()
             .chain(&folders)
-            .chain(&["lock", "table-description", "table-list"])
+            .chain(&["lock", "log", "table-description", "table-list"])
             .map(|name| name.to_string())
             .collect();
         expected.sort();
@@ -2596,7 +2957,8 @@ mod tests {
         let table = typed_table(folder.path(), 1, 1);
         table.insert(&typed_row(1, "a", 1.0)).expect("insert");
         let before = names(folder.path());
-        assert_eq!(before.len(), 5);
+        // Three column files, the lock, the log and the description.
+        assert_eq!(before.len(), 6);
         let error = Table::open(folder.path()).expect_err("the table is open");
         assert!(matches!(error, Error::InUse), "{error:?}");
         assert_eq!(names(folder.path()), before);
@@ -3178,6 +3540,7 @@ mod tests {
         let options = Options {
             bucket_rows: 4,
             max_open_buckets: 1,
+            ..Options::default()
         };
         let table = Table::create_with(folder, description, options).expect("create");
         for id in 1..=14 {
@@ -3336,5 +3699,762 @@ mod tests {
         // A query that does not need the file is answered.
         let query = Query::new("id").high(End::Included(Value::Int(3)));
         assert_eq!(table.select(&query).expect("select").len(), 3);
+    }
+
+    /// The length of an empty log: its header.
+    const EMPTY_LOG_LEN: u64 = 13;
+
+    /// The records in the log of a table folder.
+    fn logged(folder: &Path) -> Vec<LogRecord<u64>> {
+        let contents = read_log::<u64>(folder.join("log")).expect("read the log");
+        assert!(!contents.damaged_end);
+        contents.records
+    }
+
+    /// The length of the log file of a table folder.
+    fn log_len(folder: &Path) -> u64 {
+        fs::metadata(folder.join("log")).expect("the log").len()
+    }
+
+    /// A table `typed` with buckets of `bucket_rows` rows and these
+    /// settings of the log, made when `create` is set and opened
+    /// otherwise.
+    fn typed_with_log(
+        folder: &Path,
+        create: bool,
+        bucket_rows: usize,
+        max_log_bytes: u64,
+        sync_writes: bool,
+    ) -> Table {
+        let options = Options {
+            bucket_rows,
+            max_open_buckets: 4,
+            max_log_bytes,
+            sync_writes,
+        };
+        if create {
+            Table::create_with(folder, typed(), options).expect("create")
+        } else {
+            Table::open_with(folder, options).expect("open")
+        }
+    }
+
+    #[test]
+    fn a_new_table_has_an_empty_log_of_u64_keys() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        let bytes = fs::read(folder.path().join("log")).expect("read the log");
+        // The marker, the version 2 and the key type 1, which is u64.
+        assert_eq!(bytes, b"PLILOGFL\x02\0\0\0\x01");
+        assert_eq!(bytes.len() as u64, EMPTY_LOG_LEN);
+        assert_eq!(table.counts().rows_from_log, 0);
+    }
+
+    #[test]
+    fn insert_adds_the_row_to_the_log_as_one_record_before_it_returns() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 1000, 4);
+        let rows = [
+            typed_row(5, "e", 0.5),
+            vec![
+                Value::Int(-3),
+                text(""),
+                Value::Float(-0.0),
+                Value::Missing,
+                Value::Missing,
+            ],
+            typed_row(5, "e", 0.5),
+        ];
+        for (at, values) in rows.iter().enumerate() {
+            let number = table.insert(values).expect("insert");
+            assert_eq!(number, at as u64 + 1);
+            // The record is in the file when the insert has returned: a
+            // put with the row number as its key, the sequence number 0
+            // and the values of all columns of the row.
+            let records = logged(folder.path());
+            assert_eq!(records.len(), at + 1);
+            assert_eq!(
+                records[at],
+                LogRecord::Put {
+                    key: number,
+                    sequence: 0,
+                    value: crate::row_bytes::row_to_bytes(values),
+                }
+            );
+            assert_eq!(row_of_record(&typed(), &records[at]).as_ref(), Ok(values));
+        }
+        assert_eq!(table.log().writes, 3);
+        // A refused row is not in the log.
+        table
+            .insert(&[Value::Int(1)])
+            .expect_err("a row with one value");
+        assert_eq!(logged(folder.path()).len(), 3);
+        assert_eq!(table.log().writes, 3);
+    }
+
+    #[test]
+    fn insert_rows_adds_the_records_of_all_its_rows_in_one_write() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 4, 4);
+        // A list that fills no bucket.
+        let few: Vec<Vec<Value>> = (1..=3).map(|id| typed_row(id, "a", 1.0)).collect();
+        assert_eq!(table.insert_rows(&few).expect("insert"), [1, 2, 3]);
+        assert_eq!(table.log().writes, 1);
+        assert_eq!(logged(folder.path()).len(), 3);
+        assert_eq!(table.counts().column_files, 0);
+        // A list that fills buckets, which are written as column files.
+        let many: Vec<Vec<Value>> = (4..=20).map(|id| typed_row(id, "b", 2.0)).collect();
+        let numbers = table.insert_rows(&many).expect("insert");
+        assert_eq!(numbers, (4..=20).collect::<Vec<u64>>());
+        assert_eq!(table.log().writes, 2);
+        assert!(table.counts().column_files >= 12);
+
+        let expected: Vec<LogRecord<u64>> = (1..)
+            .zip(few.iter().chain(&many))
+            .map(|(number, values)| row_record(number, values))
+            .collect();
+        assert_eq!(logged(folder.path()), expected);
+        // A refused list and an empty one write nothing.
+        table
+            .insert_rows(&[typed_row(21, "c", 3.0), vec![Value::Int(1)]])
+            .expect_err("a row with one value");
+        assert_eq!(table.insert_rows(&[]).expect("insert"), []);
+        assert_eq!(logged(folder.path()), expected);
+
+        // And the rows come back from the log, each in every projection.
+        let rows = typed_rows(&table);
+        drop(table);
+        let table = typed_reopened(folder.path(), 4, 4);
+        assert_eq!(typed_rows(&table), rows);
+        assert_eq!(table.counts().rows_from_log, 20);
+    }
+
+    #[test]
+    fn insert_rows_adds_nothing_to_the_log_when_a_column_file_cannot_be_written() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        table.insert(&typed_row(1, "a", 1.0)).expect("insert");
+        let blocker = folder.path().join("columns-000005");
+        fs::create_dir(&blocker).expect("make a folder");
+        let rows: Vec<Vec<Value>> = (2..=9).map(|id| typed_row(id, "b", id as f64)).collect();
+        let error = table.insert_rows(&rows).expect_err("a failed write");
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+        // No row of the list is in the table, and none is in the log: a
+        // table that is dropped now does not get them back.
+        assert_eq!(
+            logged(folder.path()),
+            [row_record(1, &typed_row(1, "a", 1.0))]
+        );
+        drop(table);
+        fs::remove_dir(&blocker).expect("remove the folder");
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(table.counts().rows_from_log, 1);
+        for rows in typed_rows(&table) {
+            assert_eq!(rows.len(), 1);
+        }
+        assert_eq!(table.insert_rows(&rows).expect("insert").len(), 8);
+    }
+
+    #[test]
+    fn a_table_dropped_with_rows_only_in_its_log_opens_with_every_row() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 1000, 4);
+        for id in 1..=30 {
+            let name = format!("name {}", id % 7);
+            table
+                .insert(&typed_row(id % 11, &name, id as f64 / 4.0))
+                .expect("insert");
+        }
+        table
+            .insert_rows(&[typed_row(40, "x", 0.25), typed_row(41, "y", 0.5)])
+            .expect("insert");
+        let rows = typed_rows(&table);
+        assert_eq!(table.counts(), no_select(0));
+        drop(table);
+        assert_eq!(names(folder.path()), ["lock", "log", "table-description"]);
+
+        let table = typed_reopened(folder.path(), 1000, 4);
+        assert_eq!(typed_rows(&table), rows);
+        assert_eq!(
+            table.counts(),
+            Counts {
+                rows_from_log: 32,
+                ..no_select(0)
+            }
+        );
+        // The open wrote nothing: the rows are in the log still, and the
+        // next row follows them.
+        assert_eq!(logged(folder.path()).len(), 32);
+        assert_eq!(table.insert(&typed_row(50, "z", 9.0)).expect("insert"), 33);
+        drop(table);
+        let table = typed_reopened(folder.path(), 1000, 4);
+        assert_eq!(table.counts().rows_from_log, 33);
+        assert_eq!(table.rows_of("by_price").expect("rows").len(), 33);
+    }
+
+    #[test]
+    fn close_makes_a_save_point_and_starts_the_log_again_empty() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        for id in 1..=5 {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        assert_eq!(logged(folder.path()).len(), 5);
+        let rows = typed_rows(&table);
+        table.close().expect("close");
+        assert_eq!(log_len(folder.path()), EMPTY_LOG_LEN);
+        assert_eq!(logged(folder.path()), []);
+        assert_eq!(list_in(folder.path()).next_row, 6);
+
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(table.counts().rows_from_log, 0);
+        assert_eq!(typed_rows(&table), rows);
+    }
+
+    #[test]
+    fn an_insert_that_takes_the_log_past_its_limit_makes_a_save_point() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_with_log(folder.path(), true, 1000, 300, false);
+        // One record of these rows has 77 bytes: the length and the
+        // checksum, the kind, the key, the sequence number and the row.
+        // Three fit below the limit.
+        let record_len =
+            8 + 1 + 8 + 8 + crate::row_bytes::row_to_bytes(&typed_row(1, "a", 1.0)).len() as u64;
+        assert_eq!(record_len, 77);
+        for id in 1..=3 {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+            assert_eq!(
+                log_len(folder.path()),
+                EMPTY_LOG_LEN + id as u64 * record_len
+            );
+        }
+        assert!(!folder.path().join("table-list").exists());
+        assert_eq!(table.counts(), no_select(0));
+        // The fourth write takes the log to 321 bytes, past the 300.
+        table.insert(&typed_row(4, "a", 1.0)).expect("insert");
+        assert_eq!(log_len(folder.path()), EMPTY_LOG_LEN);
+        // The save point wrote the open bucket of every projection as a
+        // column file, with its four rows, and the table's list.
+        assert_eq!(table.counts(), no_select(3));
+        let mut expected: Vec<String> = (1..=3).map(column_file_name).collect();
+        expected.extend(["lock", "log", "table-description", "table-list"].map(String::from));
+        assert_eq!(names(folder.path()), expected);
+        let list = list_in(folder.path());
+        assert_eq!((list.next_row, list.next_file), (5, 4));
+        for projection in &list.projections {
+            assert_eq!(projection.file_numbers().len(), 1);
+        }
+
+        // The table goes on, and the log holds the rows after the save
+        // point only.
+        for id in 5..=6 {
+            assert_eq!(
+                table.insert(&typed_row(id, "b", 2.0)).expect("insert"),
+                id as u64
+            );
+        }
+        assert_eq!(
+            logged(folder.path()),
+            [
+                row_record(5, &typed_row(5, "b", 2.0)),
+                row_record(6, &typed_row(6, "b", 2.0)),
+            ]
+        );
+        let rows = typed_rows(&table);
+        assert_eq!(rows[0].len(), 6);
+        drop(table);
+
+        // Four rows come from the column files of the list, and two from
+        // the log.
+        let table = typed_with_log(folder.path(), false, 1000, 300, false);
+        assert_eq!(
+            table.counts(),
+            Counts {
+                rows_from_log: 2,
+                ..no_select(3)
+            }
+        );
+        assert_eq!(typed_rows(&table), rows);
+        assert_eq!(table.insert(&typed_row(7, "c", 3.0)).expect("insert"), 7);
+    }
+
+    #[test]
+    fn insert_rows_makes_one_save_point_after_its_write_when_the_log_is_past_its_limit() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_with_log(folder.path(), true, 4, 300, false);
+        let rows: Vec<Vec<Value>> = (1..=30).map(|id| typed_row(id, "a", id as f64)).collect();
+        assert_eq!(table.insert_rows(&rows).expect("insert").len(), 30);
+        // All thirty records went into the log with one write, far past
+        // the limit, and then the save point emptied it.
+        assert_eq!(table.log().writes, 1);
+        assert_eq!(log_len(folder.path()), EMPTY_LOG_LEN);
+        let list = list_in(folder.path());
+        assert_eq!(list.next_row, 31);
+        let in_the_list: usize = list
+            .projections
+            .iter()
+            .map(|projection| projection.file_numbers().len())
+            .sum();
+        assert_eq!(table.counts().column_files as usize, in_the_list);
+        let all = typed_rows(&table);
+        drop(table);
+
+        let table = typed_with_log(folder.path(), false, 4, 300, false);
+        assert_eq!(table.counts().rows_from_log, 0);
+        assert_eq!(typed_rows(&table), all);
+        // A small list stays below the limit and makes no save point.
+        table
+            .insert_rows(&[typed_row(31, "b", 0.5), typed_row(32, "b", 0.5)])
+            .expect("insert");
+        assert_eq!(logged(folder.path()).len(), 2);
+        assert_eq!(list_in(folder.path()).next_row, 31);
+    }
+
+    #[test]
+    fn many_save_points_by_the_size_of_the_log_keep_the_log_small_and_every_row() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_with_log(folder.path(), true, 8, 1000, false);
+        let mut largest = 0;
+        for id in 1..=500 {
+            let name = format!("name {}", id % 13);
+            table
+                .insert(&typed_row(id % 50, &name, (id % 17) as f64))
+                .expect("insert");
+            largest = largest.max(log_len(folder.path()));
+        }
+        // No insert left the log past the limit.
+        assert!(largest <= 1000, "{largest}");
+        assert!(list_in(folder.path()).next_row > 400);
+        let rows = typed_rows(&table);
+        assert_eq!(rows[2].len(), 500);
+        drop(table);
+
+        let table = typed_with_log(folder.path(), false, 8, 1000, false);
+        assert_eq!(typed_rows(&table), rows);
+        let from_log = table.counts().rows_from_log;
+        assert_eq!(from_log, 501 - list_in(folder.path()).next_row);
+        assert_eq!(table.insert(&typed_row(1, "a", 1.0)).expect("insert"), 501);
+    }
+
+    #[test]
+    fn a_zero_in_max_log_bytes_is_refused_and_nothing_is_changed() {
+        let zero = Options {
+            max_log_bytes: 0,
+            ..Options::default()
+        };
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let path = folder.path().join("table");
+        let error = Table::create_with(&path, typed(), zero).expect_err("no log");
+        assert!(matches!(error, Error::ZeroMaxLogBytes), "{error:?}");
+        assert!(!path.exists());
+
+        Table::create(&path, typed())
+            .expect("create")
+            .close()
+            .expect("close");
+        let before = files(&path);
+        let error = Table::open_with(&path, zero).expect_err("no log");
+        assert!(matches!(error, Error::ZeroMaxLogBytes), "{error:?}");
+        assert_eq!(files(&path), before);
+        // One byte is a limit: every insert makes a save point.
+        let one = Options {
+            max_log_bytes: 1,
+            ..Options::default()
+        };
+        let table = Table::open_with(&path, one).expect("open");
+        table.insert(&typed_row(1, "a", 1.0)).expect("insert");
+        assert_eq!(log_len(&path), EMPTY_LOG_LEN);
+        assert_eq!(table.counts().column_files, 3);
+    }
+
+    #[test]
+    fn a_log_cut_inside_its_last_record_loses_that_row_whole_and_no_other() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        for id in 1..=4 {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        let four = typed_rows(&table);
+        let with_four = log_len(folder.path());
+        table.insert(&typed_row(5, "b", 2.0)).expect("insert");
+        let with_five = log_len(folder.path());
+        drop(table);
+
+        // Every cut inside the record of the fifth row: in its length, in
+        // its checksum and in its content.
+        for cut_at in [with_four + 1, with_four + 6, with_five - 20, with_five - 1] {
+            let copy = tempfile::tempdir().expect("a temporary folder");
+            for (name, bytes) in files(folder.path()) {
+                fs::write(copy.path().join(name), bytes).expect("write");
+            }
+            let log = OpenOptions::new()
+                .write(true)
+                .open(copy.path().join("log"))
+                .expect("open the log");
+            log.set_len(cut_at).expect("cut the log");
+            drop(log);
+
+            let table = typed_reopened(copy.path(), 2, 4);
+            // The first four rows are in every projection, and the fifth
+            // is in none.
+            assert_eq!(typed_rows(&table), four, "cut at {cut_at}");
+            assert_eq!(table.counts().rows_from_log, 4);
+            // The half of a record is cut off, and the next row takes the
+            // number of the lost one and follows the fourth in the log.
+            assert_eq!(log_len(copy.path()), with_four);
+            assert_eq!(table.insert(&typed_row(6, "c", 3.0)).expect("insert"), 5);
+            let records = logged(copy.path());
+            assert_eq!(records.len(), 5);
+            assert_eq!(records[4], row_record(5, &typed_row(6, "c", 3.0)));
+            drop(table);
+            let table = typed_reopened(copy.path(), 2, 4);
+            assert_eq!(table.rows_of("by_name").expect("rows").len(), 5);
+        }
+    }
+
+    #[test]
+    fn a_log_with_a_damaged_record_in_the_middle_ends_there() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 1000, 4);
+        table.insert(&typed_row(1, "a", 1.0)).expect("insert");
+        let with_one = log_len(folder.path());
+        table.insert(&typed_row(2, "b", 2.0)).expect("insert");
+        table.insert(&typed_row(3, "c", 3.0)).expect("insert");
+        drop(table);
+        let mut bytes = fs::read(folder.path().join("log")).expect("read");
+        bytes[with_one as usize + 12] ^= 0xff;
+        fs::write(folder.path().join("log"), bytes).expect("write");
+
+        let table = typed_reopened(folder.path(), 1000, 4);
+        assert_eq!(table.counts().rows_from_log, 1);
+        for rows in typed_rows(&table) {
+            assert_eq!(rows.len(), 1);
+        }
+        assert_eq!(log_len(folder.path()), with_one);
+    }
+
+    /// A folder of a table `typed` that was dropped with three rows in
+    /// its log, two of them in column files that are in no list, and a
+    /// leftover temporary file.
+    fn dropped_with_a_log(folder: &Path) {
+        let table = typed_table(folder, 2, 4);
+        for id in 1..=3 {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        assert_eq!(table.counts().column_files, 3);
+        drop(table);
+        fs::write(folder.join("table-list.tmp"), b"half").expect("write");
+    }
+
+    #[test]
+    fn a_log_of_another_key_type_is_refused_and_nothing_is_changed() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        dropped_with_a_log(folder.path());
+        fs::remove_file(folder.path().join("log")).expect("remove the log");
+        let mut log = LogWriter::<String>::open(folder.path().join("log")).expect("a log");
+        log.append(&[LogRecord::Put {
+            key: "1".to_string(),
+            sequence: 0,
+            value: crate::row_bytes::row_to_bytes(&typed_row(1, "a", 1.0)),
+        }])
+        .expect("append");
+        drop(log);
+        let before = files(folder.path());
+
+        for _ in 0..2 {
+            let error = Table::open(folder.path()).expect_err("a log of text keys");
+            assert!(
+                matches!(
+                    error,
+                    Error::Log(LogError::WrongKeyType {
+                        file: pli_engine::KeyType::Text,
+                        expected: pli_engine::KeyType::U64,
+                    })
+                ),
+                "{error:?}"
+            );
+            assert_eq!(files(folder.path()), before);
+        }
+    }
+
+    #[test]
+    fn a_log_with_a_wrong_marker_or_an_unknown_version_is_refused_and_nothing_is_changed() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        dropped_with_a_log(folder.path());
+        let sound = fs::read(folder.path().join("log")).expect("read");
+
+        let mut wrong_marker = sound.clone();
+        wrong_marker[0] = b'X';
+        let mut unknown_version = sound.clone();
+        unknown_version[8] = 3;
+        let mut unknown_key_type = sound.clone();
+        unknown_key_type[12] = 9;
+        /// Which of the three errors an error is.
+        fn kind(error: &Error) -> &'static str {
+            match error {
+                Error::Log(LogError::BadMarker) => "marker",
+                Error::Log(LogError::UnknownVersion(3)) => "version",
+                Error::Log(LogError::UnknownKeyType(9)) => "key type",
+                _ => "another error",
+            }
+        }
+        let cases = [
+            (wrong_marker, "marker"),
+            (unknown_version, "version"),
+            (unknown_key_type, "key type"),
+        ];
+        for (bytes, expected) in cases {
+            fs::write(folder.path().join("log"), bytes).expect("write");
+            let before = files(folder.path());
+            let error = Table::open(folder.path()).expect_err("a log that cannot be used");
+            assert_eq!(kind(&error), expected, "{error:?}");
+            // The leftovers are there still, and the log is as it was.
+            assert_eq!(files(folder.path()), before);
+            assert!(folder.path().join("table-list.tmp").exists());
+        }
+
+        // With its own log the table opens, with its three rows.
+        fs::write(folder.path().join("log"), sound).expect("write");
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(table.counts().rows_from_log, 3);
+        assert!(!folder.path().join("table-list.tmp").exists());
+    }
+
+    #[test]
+    fn a_record_that_is_not_a_row_is_refused_with_its_row_number_and_nothing_is_changed() {
+        let put = |value: Vec<u8>| LogRecord::Put {
+            key: 4,
+            sequence: 0,
+            value,
+        };
+        let sound = crate::row_bytes::row_to_bytes(&typed_row(4, "d", 4.0));
+        let mut too_long = sound.clone();
+        too_long.push(0);
+        let mut other_type = sound.clone();
+        other_type[0] = 3;
+        // A row of a table with other columns.
+        let other_table = crate::row_bytes::row_to_bytes(&[text("a"), Value::Int(1)]);
+        // Rows the table does not take: no value in an indexed column,
+        // and a float that is "not a number".
+        let mut missing_indexed = typed_row(4, "d", 4.0);
+        missing_indexed[1] = Value::Missing;
+        let mut not_a_number = typed_row(4, "d", 4.0);
+        not_a_number[2] = Value::Float(f64::NAN);
+        let cases = [
+            (
+                put(sound[..sound.len() - 1].to_vec()),
+                LogRecordError::Truncated,
+            ),
+            (put(Vec::new()), LogRecordError::Truncated),
+            (put(too_long), LogRecordError::TooLong),
+            (
+                put(other_type),
+                LogRecordError::WrongType {
+                    column: "id".to_string(),
+                    tag: 3,
+                },
+            ),
+            (
+                put(other_table),
+                LogRecordError::WrongType {
+                    column: "id".to_string(),
+                    tag: 3,
+                },
+            ),
+            (
+                put(crate::row_bytes::row_to_bytes(&missing_indexed)),
+                LogRecordError::Row(RowError::MissingIndexed {
+                    column: "name".to_string(),
+                }),
+            ),
+            (
+                put(crate::row_bytes::row_to_bytes(&not_a_number)),
+                LogRecordError::Row(RowError::NotANumber {
+                    column: "price".to_string(),
+                }),
+            ),
+            (
+                LogRecord::Delete {
+                    key: 4,
+                    sequence: 0,
+                },
+                LogRecordError::Delete,
+            ),
+        ];
+        for (record, expected) in cases {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            dropped_with_a_log(folder.path());
+            let mut log = LogWriter::<u64>::open(folder.path().join("log")).expect("the log");
+            // A sound row follows the record that is none.
+            log.append(&[record, row_record(5, &typed_row(5, "e", 5.0))])
+                .expect("append");
+            drop(log);
+            let before = files(folder.path());
+
+            let error = Table::open(folder.path()).expect_err("a record that is no row");
+            match &error {
+                Error::LogRecord { row, error } => {
+                    assert_eq!(*row, 4);
+                    assert_eq!(error, &expected);
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(error.to_string().contains("row 4"), "{error}");
+            assert_eq!(files(folder.path()), before);
+        }
+    }
+
+    #[test]
+    fn a_folder_with_no_log_opens_and_gets_one() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        for id in 1..=3 {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        let rows = typed_rows(&table);
+        table.close().expect("close");
+        fs::remove_file(folder.path().join("log")).expect("remove the log");
+
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(typed_rows(&table), rows);
+        assert_eq!(table.counts().rows_from_log, 0);
+        assert_eq!(log_len(folder.path()), EMPTY_LOG_LEN);
+        assert_eq!(table.insert(&typed_row(4, "b", 2.0)).expect("insert"), 4);
+        assert_eq!(logged(folder.path()).len(), 1);
+    }
+
+    #[test]
+    fn the_rows_of_a_log_that_was_not_emptied_after_a_save_point_are_not_put_back_twice() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        for id in 1..=5 {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        let rows = typed_rows(&table);
+        let log = fs::read(folder.path().join("log")).expect("read");
+        table.close().expect("close");
+        // As after a crash between the writing of the list and the
+        // emptying of the log: the list has the five rows, and so has the
+        // log.
+        fs::write(folder.path().join("log"), &log).expect("write");
+
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(table.counts().rows_from_log, 0);
+        assert_eq!(typed_rows(&table), rows);
+        assert_eq!(table.insert(&typed_row(6, "b", 2.0)).expect("insert"), 6);
+        let with_six = typed_rows(&table);
+        drop(table);
+        // The sixth row is behind the five in the log, and is put back.
+        let table = typed_reopened(folder.path(), 2, 4);
+        assert_eq!(table.counts().rows_from_log, 1);
+        assert_eq!(typed_rows(&table), with_six);
+    }
+
+    #[test]
+    fn without_sync_writes_no_insert_forces_the_log_to_disk() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        for id in 1..=5 {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+        }
+        table
+            .insert_rows(&[typed_row(6, "a", 1.0), typed_row(7, "a", 1.0)])
+            .expect("insert");
+        assert_eq!(table.log().writes, 6);
+        assert_eq!(table.log().forcings, 0);
+    }
+
+    #[test]
+    fn with_sync_writes_every_insert_forces_the_log_to_disk_once_before_it_returns() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_with_log(folder.path(), true, 2, 1 << 20, true);
+        for id in 1..=5 {
+            table.insert(&typed_row(id, "a", 1.0)).expect("insert");
+            assert_eq!(table.log().forcings, id as u64);
+        }
+        // A list is one write and one forcing, with files or without.
+        table
+            .insert_rows(&[typed_row(6, "a", 1.0), typed_row(7, "a", 1.0)])
+            .expect("insert");
+        assert_eq!(table.log().forcings, 6);
+        table
+            .insert_rows(&[typed_row(8, "a", 1.0)])
+            .expect("insert");
+        assert_eq!(table.log().forcings, 7);
+        // A refused row forces nothing.
+        table.insert(&[Value::Int(1)]).expect_err("one value");
+        assert_eq!(table.log().forcings, 7);
+        assert_eq!(table.log().writes, 7);
+        let rows = typed_rows(&table);
+        drop(table);
+
+        // The same rows as without the option, after a drop too.
+        let table = typed_with_log(folder.path(), false, 2, 1 << 20, true);
+        assert_eq!(typed_rows(&table), rows);
+        assert_eq!(table.counts().rows_from_log, 8);
+        assert_eq!(table.insert(&typed_row(9, "b", 2.0)).expect("insert"), 9);
+        assert_eq!(table.log().forcings, 1);
+    }
+
+    #[test]
+    fn after_a_forcing_that_failed_the_table_takes_no_rows_until_it_is_opened_again() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_with_log(folder.path(), true, 1000, 1 << 20, true);
+        table.insert(&typed_row(1, "a", 1.0)).expect("insert");
+        table.log().fail_next_sync = true;
+        let error = table
+            .insert(&typed_row(2, "b", 2.0))
+            .expect_err("a forcing that failed");
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+        // The record is in the log, and so the row is in the table.
+        assert_eq!(logged(folder.path()).len(), 2);
+        let with_two = everything(&table, folder.path());
+        assert_eq!(with_two.0[0].len(), 2);
+        let log = fs::read(folder.path().join("log")).expect("read");
+
+        // The forcing itself would work again, and still no row is
+        // taken: the log on disk may have a hole where the second record
+        // is.
+        for _ in 0..2 {
+            let error = table.insert(&typed_row(3, "c", 3.0)).expect_err("no rows");
+            assert!(matches!(error, Error::LogNotForced), "{error:?}");
+            let error = table
+                .insert_rows(&[typed_row(3, "c", 3.0), typed_row(4, "d", 4.0)])
+                .expect_err("no rows");
+            assert!(matches!(error, Error::LogNotForced), "{error:?}");
+            assert_eq!(everything(&table, folder.path()), with_two);
+            assert_eq!(fs::read(folder.path().join("log")).expect("read"), log);
+        }
+        assert_eq!(table.log().forcings, 1);
+        // Reading goes on.
+        assert_eq!(table.select(&Query::new("id")).expect("select").len(), 2);
+        drop(table);
+
+        // Opened again, the table has both rows and takes rows.
+        let table = typed_with_log(folder.path(), false, 1000, 1 << 20, true);
+        assert_eq!(table.counts().rows_from_log, 2);
+        assert_eq!(table.insert(&typed_row(3, "c", 3.0)).expect("insert"), 3);
+    }
+
+    #[test]
+    fn a_forcing_that_failed_for_a_list_leaves_the_list_in_the_table_and_stops_the_writes() {
+        for bucket_rows in [2, 1000] {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let table = typed_with_log(folder.path(), true, bucket_rows, 1 << 20, true);
+            table.log().fail_next_sync = true;
+            let rows: Vec<Vec<Value>> = (1..=5).map(|id| typed_row(id, "a", 1.0)).collect();
+            let error = table.insert_rows(&rows).expect_err("a forcing that failed");
+            assert!(matches!(error, Error::Io(_)), "{error:?}");
+            assert_eq!(logged(folder.path()).len(), 5);
+            assert_eq!(table.rows_of("by_id").expect("rows").len(), 5);
+            let error = table.insert(&typed_row(6, "b", 2.0)).expect_err("no rows");
+            assert!(matches!(error, Error::LogNotForced), "{error:?}");
+            // A close still makes its save point, with every row.
+            table.close().expect("close");
+            let table = typed_with_log(folder.path(), false, bucket_rows, 1 << 20, true);
+            assert_eq!(table.counts().rows_from_log, 0);
+            assert_eq!(table.rows_of("by_name").expect("rows").len(), 5);
+            assert_eq!(table.insert(&typed_row(6, "b", 2.0)).expect("insert"), 6);
+        }
     }
 }

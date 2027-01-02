@@ -31,20 +31,26 @@ buckets as column files, under the names in the list of a table folder below.
 
 The columnar database, `pli-columnar`, keeps a table in one folder: its
 description, its rows as column files, and the table's list, which says
-which column files belong to which projection. The three files so far are
-`table-description`, version 1, `table-list`, version 1, and the column
-files, version 1. A full bucket is written as a column file when it fills.
-The rows of the open buckets are in memory until `Table::close` writes them
-as column files too, and the list after them. `Table::open` reads the list
-and has the table as it was closed. A table that is dropped without a close
-opens as it was at its last close: the log of a table is still to come.
+which column files belong to which projection, and its log. The four files
+so far are `table-description`, version 1, `table-list`, version 1, the
+column files, version 1, and `log`, a log of the engine of version 2. A
+full bucket is written as a column file when it fills. The rows of the open
+buckets are in memory until a save point writes them as column files too,
+and the list after them, and starts the log again, empty. `Table::close`
+makes a save point, and the table makes one by itself when the log has
+grown past `Options::max_log_bytes`. Every row is added to the log, whole,
+before its insert is confirmed. `Table::open` reads the list, has the table
+as it was at its last save point, and then puts every row of the log into
+every projection. So a table that is dropped without a close, or whose
+program crashed, opens with every row whose insert was confirmed.
 
 | File | What it holds | Format version | Described in |
 | ---- | ------------- | -------------- | ------------ |
 | `table-description` | The description the table was made with: after the marker `PLITABLE` and the format version, the columns in their order, each with its name and the number of its type, and the projections, each with its name, the names of its columns and the name of its indexed column. A name is its length, a `u32`, and its bytes in UTF-8. A CRC-32 of every byte before it is at the end. It is written once, by `Table::create`, and never changed. | 1 is written and read. | `columnar/src/description_file.rs` (`pli_columnar::description_file`) |
-| `table-list` | The table's list, the state of the table when it was last closed: after the marker `PLITLIST` and the format version, the next row number, the number of the next column file, and for every projection, in the order of the description, its column files, each with its number and its lowest and highest indexed value, and the starts of its open buckets, the lowest value of every open bucket but the first. Every number is little-endian, and an indexed value is the bytes `Key::write_to` of the engine writes: 8 bytes for an `int` or a `float`, and the length, a `u32`, and the bytes of a `text`. A CRC-32 of every byte before it is at the end. `Table::close` writes it, in place of the list of the close before. A table that was never closed has none, and is empty. | 1 is written and read. | `columnar/src/table_list.rs` (`pli_columnar::table_list`) |
+| `table-list` | The table's list, the state of the table when it was last closed: after the marker `PLITLIST` and the format version, the next row number, the number of the next column file, and for every projection, in the order of the description, its column files, each with its number and its lowest and highest indexed value, and the starts of its open buckets, the lowest value of every open bucket but the first. Every number is little-endian, and an indexed value is the bytes `Key::write_to` of the engine writes: 8 bytes for an `int` or a `float`, and the length, a `u32`, and the bytes of a `text`. A CRC-32 of every byte before it is at the end. A save point writes it, in place of the list of the save point before: `Table::close` makes one, and the table makes one by itself when its log has grown large. A table that never made a save point has none: its rows are in its log. | 1 is written and read. | `columnar/src/table_list.rs` (`pli_columnar::table_list`) |
+| `log` | The log of the table: one record for every row that was inserted since the last save point, added to its end before the insert is confirmed. It is a log of the engine with `u64` keys. A record is a put: its key is the row number, its sequence number is not used and is 0, and its value is the values of all columns of the row, in the order of the columns of the description. One value is one byte, 0 for a missing value or the number of its column type, 1 for `int`, 2 for `float` and 3 for `text`, and then the value: 8 bytes for an `int`, the `i64`; 8 bytes for a `float`, its bits as a `u64`; and for a `text` its length in bytes, a `u64`, and its bytes in UTF-8. Every number is little-endian. A row is one record, so a row that a crash cut short is left out whole. A list of rows given to `Table::insert_rows` is added with one write. A save point starts the log again, empty, so a table that was closed has a log with no record. `Table::create` makes the file, and so does a `Table::open` that finds none. | 2 is written, with the key type `u64`. The log of a table was never written in version 1. | `engine/src/log.rs` for the file and its records, and `columnar/src/row_bytes.rs` (`pli_columnar::row_bytes`) for the row in a record |
 | `lock` | Nothing. The file is empty: the table holds a lock of the operating system on it while it is open, so that one program at a time uses the folder. | None: it has no bytes. | `columnar/src/table.rs` (`pli_columnar::table`) |
-| `columns-000001`, `columns-000002`, ... | A column file of the engine, as above: the rows of one bucket of one projection, a full one or one that held rows when the table was closed, with the row numbers and every column of the projection in its order, the rows in the order of their indexed value and then of their row numbers. The number has six digits and goes up by one for every file of the table, whichever projection it belongs to. The table's list says which projection that is. A column file that the list does not name was written after the last close: it is removed when the table is opened, and is never read. | 1 is written and read. | `engine/src/column_file.rs`, and `columnar/src/projection_rows.rs` for what a table puts into it |
+| `columns-000001`, `columns-000002`, ... | A column file of the engine, as above: the rows of one bucket of one projection, a full one or one that held rows at a save point, with the row numbers and every column of the projection in its order, the rows in the order of their indexed value and then of their row numbers. The number has six digits and goes up by one for every file of the table, whichever projection it belongs to. The table's list says which projection that is. A column file that the list does not name was written after the last save point: it is removed when the table is opened, and is never read. Its rows are in the log, which holds every row since that save point, and come back from there. | 1 is written and read. | `engine/src/column_file.rs`, and `columnar/src/projection_rows.rs` for what a table puts into it |
 | `columns-000001.tmp`, ... | A column file that is being written. It gets its real name when it is complete. One that a crash left is removed when the table is opened, and is never read. | That of the file it becomes. | `engine/src/column_file.rs` |
 | `table-list.tmp` | A table's list that is being written. It gets its real name when it is complete. One that a crash left is removed when the table is opened, and is never read. | That of the file it becomes. | `columnar/src/table_list.rs` |
 | `table-description.tmp` | A description that is being written. It gets its real name when it is complete. One that is next to a description is removed when the table is opened. | That of the file it becomes. | `columnar/src/description_file.rs` |
@@ -53,9 +59,13 @@ opens as it was at its last close: the log of a table is still to come.
 written when, and what `Table::open` does with each. `Table::open` fails,
 and changes nothing in the folder, on a list it cannot use, with a
 `TableListError` for a wrong marker, an unknown version, a wrong checksum, a
-cut end, or a content that does not fit the description, and on a column
+cut end, or a content that does not fit the description, on a column
 file that the list names and that is not in the folder, with an error that
-names the file.
+names the file, on a log it cannot use, with the `LogError` of the engine
+for a wrong marker, an unknown version or another key type than `u64`, and
+on a record of the log that is not a row of the table's description, with
+an error that names the row number. A damaged or half-written end of the
+log is no error: it is left out and cut off, as the log of a store is.
 
 ## On every machine
 
