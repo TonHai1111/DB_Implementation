@@ -892,18 +892,19 @@ fn a_small_run_counts_the_same_for_each_key_type_in_each_pattern() {
             let setting = ("setting".to_string(), name.to_string());
             assert_eq!(row(&table, "key type"), setting, "{pattern}");
 
-            // Every count but the two that count bytes is that of the u64
-            // run.
+            // Every count but `bytes on disk` is that of the u64 run, `log
+            // bytes at close` too: this run has no reader threads, so its
+            // log holds only the header at the close, for every key type.
             let rows = count_rows(&table);
             assert_eq!(rows.len(), u64_rows.len(), "{pattern} {name}");
-            let counts_bytes =
-                |row: &str| row.contains("bytes on disk") || row.contains("log bytes at close");
-            assert_eq!(rows.iter().filter(|row| counts_bytes(row)).count(), 2);
+            let on_disk = |row: &str| row.contains("bytes on disk");
+            assert_eq!(rows.iter().filter(|row| on_disk(row)).count(), 1);
             for (of_type, of_u64) in rows.iter().zip(&u64_rows) {
-                if !counts_bytes(of_type) {
+                if !on_disk(of_type) {
                     assert_eq!(of_type, of_u64, "{pattern} {name}");
                 }
             }
+            assert_eq!(row(&table, "log bytes at close"), count(13), "{name}");
 
             let (kind, bytes) = row(&table, "bytes on disk");
             assert_eq!(kind, "count", "{pattern} {name}");
@@ -953,6 +954,12 @@ fn a_small_run_counts_the_same_for_each_key_type_in_each_pattern() {
             let table = with_readers(key_type);
             let rows = count_rows(&table);
             assert_eq!(rows.len(), u64_rows.len(), "{pattern} {name}");
+            // With reader threads the log holds keys at the close, so here
+            // both rows that count bytes are left out and held to their
+            // own numbers.
+            let counts_bytes =
+                |row: &str| row.contains("bytes on disk") || row.contains("log bytes at close");
+            assert_eq!(rows.iter().filter(|row| counts_bytes(row)).count(), 2);
             for (of_type, of_u64) in rows.iter().zip(&u64_rows) {
                 if !counts_bytes(of_type) {
                     assert_eq!(of_type, of_u64, "{pattern} {name}");
