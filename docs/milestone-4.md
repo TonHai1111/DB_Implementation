@@ -5,12 +5,12 @@ from a voice call with Hai that day. The choices marked "Hai" below are the
 ones he made on that call. The ones marked "Claude proposes" were put to
 him as a list afterwards, and he had the page merged with them the same day.
 
-State: in progress since 2027-01-01. The first two stages are built: the
-engine takes keys of any type (#106 to #112), and so does the key-value
-store, with `pli` and `pli-bench` (#122 to #127). The issues of the third
-stage, #135 to #138, are written. The issues of each later stage are written
-when the stage before it is built, and its rows get their GitHub numbers
-then.
+State: in progress since 2027-01-01. The first three stages are built: the
+engine takes keys of any type (#106 to #112), so does the key-value store,
+with `pli` and `pli-bench` (#122 to #127), and the key-value store has the
+nearest search (#135 to #138). The first six issues of the fourth stage, the
+table, are written, #144 to #149. The other issues are written when what
+they build on is built, and their rows get their GitHub numbers then.
 
 ## The goal
 
@@ -187,43 +187,49 @@ each.
 
 ### The table
 
-| # | Issue | What it adds | End-to-end test |
-| - | ----- | ------------ | --------------- |
-| 18 | A table and its description | The crate `pli-columnar`. A table is made on a folder from a description: the columns with their types, the projections, the indexed column of each. The rules of the model are checked. The description is a file in the folder; the folder has a lock. | Make a table, close it, open it: the description is back. Every broken rule is refused with its own message. |
-| 19 | The column file | In the engine: the rows of one bucket written column by column, with the row numbers, a table of where each column starts, and a checksum for each column. Chosen columns are read without reading the others. | A file of 29 columns: written, two columns read back, and the bytes read are counted; a damaged column is refused, and the others are still read. |
-| 20 | Insert rows | A row gets a row number and goes into every projection, into the open bucket that owns its indexed value. Rows with equal indexed values are all kept. Full buckets become column files. A projection can be read whole. | Rows from a fixed seed, many with equal indexed values: every projection read whole equals the rows that were inserted. |
-| 21 | A range query | The rows of one projection whose indexed value is in a range, with chosen columns, in the fixed order. The index picks the files, and only the needed columns are read. The table counts the files and the column bytes it reads. | Queries of many ranges checked against a sorted list; a narrow query reads few files, and a query for 2 of 29 columns reads a small part of the bytes. |
-| 22 | Close and open again | The table's list: the column files of each projection with their ranges, the owned ranges, the next row number. Files are written under a temporary name first, and leftovers are removed. | Write, close, open, query everything; write more and open again; a damaged list is refused. |
-| 23 | The log of a table | Every insert is in the log before it is confirmed. Save points. A table that was dropped without a close comes back with every confirmed row, in every projection or in none. The option to force each write to disk. | Rounds of inserts, a drop without a close and a reopen, checked against a list; one round with the end of the log cut off. |
-| 24 | Delete rows | Rows are deleted by their numbers or by a range on an indexed column. The list of deleted rows is in the log and in a file of its own. Every query skips them. A row that was deleted and inserted again is a new row. | Inserts and deletes from a fixed seed: every query is checked against a list, also after a crash and a reopen; no column file changes. |
-| 25 | Missing values | A column that is not indexed may have rows with no value. | A table with missing values: queries return them as missing, also after a reopen; a missing indexed value is refused. |
-| 26 | Conditions on other columns | A query may add conditions on other columns of the same projection, checked row by row. | Queries with one and with two more conditions, checked against a list. |
-| 27 | Count, sum, lowest, highest, average | Over the rows of a range query, with its conditions. | Every one of the five, over many ranges, checked against a direct computation. |
-| 28 | The nearest rows | The k rows of a projection whose indexed value is nearest to a value, for number columns. | Answers checked against a sorted list, with ties and deleted rows; fewer files are read than there are. |
-| 29 | Several threads | Any number of threads query while one writes. A query sees the table of one moment. | One thread inserts and deletes while four query; every answer is the table after some number of the writes. |
-| 30 | The check of a table folder | Reads every file of the folder and reports damage, without changing anything. | A sound table has no problem; every kind of damage is reported. |
-| 31 | Real crashes | Nothing new in the table. | The test program is started as a child that writes to a table, and is killed at many moments; the table opens each time with the confirmed rows. |
-| 32 | Kept tables, and the formats page | A small table folder is committed and read by every later build. `docs/file-formats.md` lists the files of a table folder. The check of portable bytes covers the new code. | The kept table is opened and queried on Linux, macOS and Windows. |
+| # | GitHub | Issue | What it adds | End-to-end test |
+| - | ------ | ----- | ------------ | --------------- |
+| 18 | #144 | The column file | In the engine: the rows of one bucket written column by column, with the row numbers, a table of where each column starts, and a checksum for each column. Chosen columns are read without reading the others. | A file of 29 columns: written, two columns read back, and the bytes read are counted; a damaged column is refused, and the others are still read. |
+| 19 | #145 | A table and its description | The crate `pli-columnar`. A table is made on a folder from a description: the columns with their types, the projections, the indexed column of each. The rules of the model are checked. The description is a file in the folder; the folder has a lock. | Make a table, close it, open it: the description is back. Every broken rule is refused with its own message. |
+| 20 | #146 | Insert rows | A row gets a row number and goes into every projection, into the open bucket that owns its indexed value. Rows with equal indexed values are all kept. A column that is not indexed may have no value for a row. Full buckets become column files. A projection can be read whole. | Rows from a fixed seed, many with equal indexed values: every projection read whole equals the rows that were inserted. |
+| 21 | #147 | A range query | The rows of one projection whose indexed value is in a range, with chosen columns, in the fixed order. The index picks the files, and only the needed columns are read. The table counts the files and the column bytes it reads. | Queries of many ranges checked against a sorted list; a narrow query reads few files, and a query for 2 of 29 columns reads a small part of the bytes. |
+| 22 | #148 | A table closed and opened again | The table's list: the column files of each projection with their ranges, the owned ranges, the next row number. Files are written under a temporary name first, and leftovers are removed. | Write, close, open, query everything; write more and open again; a damaged list is refused. |
+| 23 | #149 | The log of a table | Every insert is in the log before it is confirmed. Save points. A table that was dropped without a close comes back with every confirmed row, in every projection or in none. The option to force each write to disk. | Rounds of inserts, a drop without a close and a reopen, checked against a list; one round with the end of the log cut off. |
+| 24 |  | Delete rows | Rows are deleted by their numbers or by a range on an indexed column. The list of deleted rows is in the log and in a file of its own. Every query skips them. A row that was deleted and inserted again is a new row. | Inserts and deletes from a fixed seed: every query is checked against a list, also after a crash and a reopen; no column file changes. |
+| 25 |  | Conditions on other columns | A query may add conditions on other columns of the same projection, checked row by row. | Queries with one and with two more conditions, checked against a list. |
+| 26 |  | Count, sum, lowest, highest, average | Over the rows of a range query, with its conditions. | Every one of the five, over many ranges, checked against a direct computation. |
+| 27 |  | The nearest rows | The k rows of a projection whose indexed value is nearest to a value, for number columns. | Answers checked against a sorted list, with ties and deleted rows; fewer files are read than there are. |
+| 28 |  | Several threads | Any number of threads query while one writes. A query sees the table of one moment. | One thread inserts and deletes while four query; every answer is the table after some number of the writes. |
+| 29 |  | The check of a table folder | Reads every file of the folder and reports damage, without changing anything. | A sound table has no problem; every kind of damage is reported. |
+| 30 |  | Real crashes | Nothing new in the table. | The test program is started as a child that writes to a table, and is killed at many moments; the table opens each time with the confirmed rows. |
+| 31 |  | Kept tables, and the formats page | A small table folder is committed and read by every later build. `docs/file-formats.md` lists the files of a table folder. The check of portable bytes covers the new code. | The kept table is opened and queried on Linux, macOS and Windows. |
+
+The first six rows have their issues. The others are written when those six
+are built. Two things differ from the page Hai agreed to. The column file
+comes first, since the table is built on it. And "Missing values" is no row
+of its own: the column file has them from its first version, so that the
+format needs no second one, and insert, the queries and the sums each say
+what they do with a missing value.
 
 ### Using it
 
 | # | Issue | What it adds | End-to-end test |
 | - | ----- | ------------ | --------------- |
-| 33 | `pli table`: make a table and look at it | Commands to make a table from a description and to print what it holds. | A session of the program. |
-| 34 | Load a CSV file | `pli table load`: the first line names the columns. A line that cannot be read is reported with its number, and nothing of the file is loaded. | A file of a few thousand rows is loaded and queried; a file with a bad line changes nothing. |
-| 35 | Queries and deletes from `pli` | Commands for a range query, a nearest search, the five sums, and a delete. Answers are printed as CSV. | A session with each command, and its output checked line by line. |
-| 36 | SQL: `SELECT` | The crate `pli-sql`: a `SELECT` is read and run on a table. A statement that is wrong gets a message that names the place. | Statements checked against the same query made through the library; wrong statements and their messages. |
-| 37 | SQL: `NEAREST` | The nearest search in a `SELECT`. | As above. |
-| 38 | SQL: `CREATE TABLE`, `INSERT`, `DELETE` | The other three statements. | A table made, filled, queried and emptied in SQL alone. |
-| 39 | `pli sql` | The command that runs one statement on a table folder. | A session of the program in SQL. |
+| 32 | `pli table`: make a table and look at it | Commands to make a table from a description and to print what it holds. | A session of the program. |
+| 33 | Load a CSV file | `pli table load`: the first line names the columns. A line that cannot be read is reported with its number, and nothing of the file is loaded. | A file of a few thousand rows is loaded and queried; a file with a bad line changes nothing. |
+| 34 | Queries and deletes from `pli` | Commands for a range query, a nearest search, the five sums, and a delete. Answers are printed as CSV. | A session with each command, and its output checked line by line. |
+| 35 | SQL: `SELECT` | The crate `pli-sql`: a `SELECT` is read and run on a table. A statement that is wrong gets a message that names the place. | Statements checked against the same query made through the library; wrong statements and their messages. |
+| 36 | SQL: `NEAREST` | The nearest search in a `SELECT`. | As above. |
+| 37 | SQL: `CREATE TABLE`, `INSERT`, `DELETE` | The other three statements. | A table made, filled, queried and emptied in SQL alone. |
+| 38 | `pli sql` | The command that runs one statement on a table folder. | A session of the program in SQL. |
 
 ### Measuring it
 
 | # | Issue | What it adds | End-to-end test | Who |
 | - | ----- | ------------ | --------------- | --- |
-| 40 | The performance program with a table | `pli-bench` makes the taxi-shaped table in three projections, loads it, and runs range queries of the papers' widths and nearest searches. It reports rows a second, files read and column bytes read. The skill `run-bench` is brought up to date. | A small run; every exact count is checked against a value worked out in the test. | Factory |
-| 41 | The table in the job `perf` | CI runs the table workload on every pull request, next to the three runs of today. | None: it changes CI. | Claude writes, Hai merges |
-| 42 | First numbers | The numbers of the table and of the nearest search in this page, and `milestones.md`, the roadmap and `README.md` brought up to date. | None: it is a page. | Claude writes, Hai merges |
+| 39 | The performance program with a table | `pli-bench` makes the taxi-shaped table in three projections, loads it, and runs range queries of the papers' widths and nearest searches. It reports rows a second, files read and column bytes read. The skill `run-bench` is brought up to date. | A small run; every exact count is checked against a value worked out in the test. | Factory |
+| 40 | The table in the job `perf` | CI runs the table workload on every pull request, next to the three runs of today. | None: it changes CI. | Claude writes, Hai merges |
+| 41 | First numbers | The numbers of the table and of the nearest search in this page, and `milestones.md`, the roadmap and `README.md` brought up to date. | None: it is a page. | Claude writes, Hai merges |
 
 Rules that apply to every issue come from [`code-layout.md`](code-layout.md).
 No crate gets a dependency from outside the workspace.
@@ -280,6 +286,31 @@ bytes and a length.
   key of the file. For the table, the column file of this milestone is
   written so that a query compares the bytes of a text key in place and
   builds a `String` only for the rows of its answer.
+
+### The nearest search, after the third stage
+
+`pli-bench --keys 200000`, with `u64` keys, on 2027-01-01, in the factory's
+container on a Mac, with nothing else running. 100 searches for the 10
+nearest keys in each pattern. The counts are exact; the timings are the
+average of one run, and a second run gave the same picture.
+
+| Pattern | Bucket files | Files read for a search | For a scan of 100 keys | A search | A scan |
+| ------- | ------------ | ----------------------- | ---------------------- | -------- | ------ |
+| sequential | 200 | 1.02 | 1.12 | 201 µs | 78 µs |
+| random | 207 | 16.17 | 16.14 | 4,831 µs | 1,033 µs |
+| drifting | 200 | 1.02 | 1.14 | 213 µs | 77 µs |
+
+- **A search reads as few files as a narrow scan.** On keys that arrive in
+  order it reads one file of 200, and stops. On random keys the ranges of
+  the files overlap, so it reads about 16, as a lookup and a scan do; the
+  tuning of milestone 6 is what narrows them.
+- **A search takes 2.5 to 5 times as long as a scan that reads the same
+  files.** The time is not in reading files. The likely cause, read from the
+  code and not yet measured: a search keeps every entry of every file it
+  reads as a candidate, and works out the distance of the k-th candidate
+  again before each file, where a scan keeps only the entries in its range.
+  It goes on the list of the tuning milestone, and the nearest rows of the
+  table are written with it in mind.
 
 ## Left for later
 
