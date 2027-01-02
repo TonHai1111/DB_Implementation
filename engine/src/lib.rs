@@ -14,7 +14,7 @@ pub use bucket_file::{
     BUCKET_FILE_TEMPORARY_SUFFIX,
 };
 pub use interval::Interval;
-pub use interval_index::{BucketId, IntervalIndex};
-pub use key::{FloatKey, Key, KeyError, KeyType};
+pub use interval_index::{BucketId, IntervalIndex, NearestFirst};
+pub use key::{FloatKey, Key, KeyError, KeyType, NumberKey};
 pub use log::{read_log, LogContents, LogError, LogRecord, LogWriter};
 pub use open_buckets::OpenBuckets;

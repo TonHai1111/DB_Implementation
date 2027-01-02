@@ -7,7 +7,9 @@ Agreed 2026-12-27. Built so far: the workspace, the `engine` crate with seven
 modules, `interval`, `bucket`, `bucket_file`, `interval_index`, `log`,
 `open_buckets`, the open buckets with their owned ranges, which the store
 keeps its open buckets in, and
-`key`, the key types of milestone 4, which the other six use, the `local`
+`key`, the key types of milestone 4, which the other six use, with the
+distance between two number keys and the buckets of the range index nearest
+first, which nothing uses yet, the `local`
 crate with a `Store` that takes a key type, has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 counts the bucket files it reads, keeps its data across a clean close, writes
@@ -204,7 +206,9 @@ engine/
                    Interval<K>, a range of keys of any type K that is a
                    Key, closed at both ends; Interval alone is
                    Interval<u64>; low and high return a reference to
-                   the key, and contains takes one
+                   the key, and contains takes one; for a K that is
+                   a NumberKey, distance_to takes a key and gives the
+                   least distance a key of the interval can have to it
     bucket.rs      Bucket<K>: entries in arrival order, up to a capacity,
                    with keys of any type K that is a Key; an Entry<K>
                    is a put with a value or a delete with no value;
@@ -240,7 +244,15 @@ engine/
                    search a reference to an Interval<K>; inside it is
                    the IB-Tree, an interval B-tree in memory, with its
                    nodes, which hold keys of type K, and the constant
-                   NODE_CAPACITY in this same file
+                   NODE_CAPACITY in this same file; for a K that is a
+                   NumberKey, nearest_first takes a key and returns
+                   NearestFirst, an iterator over every bucket as its
+                   id with the distance_to of its interval, nearest
+                   first and at the same distance the lower id first,
+                   a bucket with several intervals once; it works
+                   through the tree from the top and puts off the
+                   children that are further away, and a comment says
+                   why the order is right
     log.rs         the log: LogRecord<K>, a put or a delete with a key of
                    any type K that is a Key; LogRecord alone is
                    LogRecord<u64>, and LogWriter and LogContents take
@@ -282,7 +294,11 @@ engine/
                    gives for the f64 of a FloatKey, with inf and -inf,
                    "not a number" refused and -0 read as 0, and the key
                    itself for String; check of pli-local uses the text
-                   for Problem::KeyOutsideRange;
+                   for Problem::KeyOutsideRange; the trait NumberKey,
+                   a Key with a type Distance and a function distance,
+                   for u64 and i64, the exact difference as a u64, and
+                   for FloatKey, the difference as a FloatKey, never
+                   below zero, and not for String;
                    interval.rs, bucket.rs, interval_index.rs,
                    bucket_file.rs, log.rs and open_buckets.rs use it
     open_buckets.rs  OpenBuckets<K>: the open buckets, in the order of
@@ -883,7 +899,11 @@ e2e/
                        against a direct comparison of every range; and
                        50,000 ranges each of i64 keys, of FloatKey keys
                        and of String keys from a fixed seed, checked the
-                       same way
+                       same way; and the buckets nearest first: 30,000
+                       ranges each of u64, of i64 and of FloatKey keys
+                       from a fixed seed, the whole order for many keys
+                       checked against every range with its distance_to,
+                       sorted by distance and then by id
     store_put_get.rs   the portable store: put keys, get them back
     store_flush.rs     the portable store with a small bucket capacity:
                        10,000 keys, bucket files in the folder, every key

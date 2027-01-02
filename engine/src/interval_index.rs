@@ -8,9 +8,18 @@
 //! high end is below the searched range, and stops once the low ends are
 //! above it. A node that grows past `NODE_CAPACITY` is split in two, so all
 //! leaves stay at the same depth.
+//!
+//! For keys that are numbers the index also gives its buckets nearest
+//! first: in the order of the least distance a key of their interval can
+//! have to a given key. It works through the tree from the top and puts
+//! off the children that are further away, so a search that needs only the
+//! nearest buckets looks into a small part of the tree.
 
-use crate::interval::Interval;
-use crate::key::Key;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashSet};
+
+use crate::interval::{least_distance, Interval};
+use crate::key::{Key, NumberKey};
 
 /// The highest number of entries in a leaf, and of children in a node above
 /// the leaves. A node that gets one more is split in two halves.
@@ -201,6 +210,135 @@ impl<K: Key> IntervalIndex<K> {
     /// True when no interval is recorded.
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+
+impl<K: NumberKey> IntervalIndex<K> {
+    /// Every bucket of the index, each as its id with the least distance a
+    /// key of its interval can have to `key`, the `distance_to` of the
+    /// interval, in ascending order of that distance. Buckets at the same
+    /// distance come in ascending order of id. A bucket that was inserted
+    /// with several intervals is given once, with the least of their
+    /// distances.
+    pub fn nearest_first(&self, key: &K) -> NearestFirst<'_, K> {
+        let mut nearest = NearestFirst {
+            key: key.clone(),
+            waiting: BinaryHeap::new(),
+            given: HashSet::new(),
+            visited: 0,
+        };
+        nearest.look_into(&self.root);
+        nearest
+    }
+}
+
+/// The buckets of an index in the order of their distance to a key, which
+/// [`IntervalIndex::nearest_first`] returns.
+///
+/// Why the order is right. `waiting` holds buckets with their distance, and
+/// nodes that were not looked into yet, each with the distance of the key
+/// to the range from the node's lowest low end to its highest high end.
+/// Every interval below the node lies inside that range, and a key further
+/// away never has a lower distance, so no bucket below the node is nearer
+/// than that. Every bucket not given yet is in `waiting` itself or below a
+/// node in `waiting`. The iterator always takes the lowest distance out of
+/// `waiting`, and of two that are equal a node before a bucket. So when it
+/// takes a bucket, every other bucket in `waiting` is as far or further,
+/// and every node in `waiting`, with all below it, is strictly further:
+/// nothing not given yet is nearer than the bucket. And every bucket at the
+/// same distance is in `waiting` already, because nodes at that distance
+/// were looked into first, so the lowest id among them comes first. A node
+/// is looked into only when nothing in `waiting` is nearer than the node's
+/// distance, which is after every nearer bucket was given.
+pub struct NearestFirst<'a, K: NumberKey> {
+    key: K,
+    /// The buckets found and the nodes put off, the nearest on top.
+    waiting: BinaryHeap<Reverse<Waiting<'a, K>>>,
+    /// The ids given so far. An id inserted with several intervals is in
+    /// `waiting` once for each, and is given for the nearest only.
+    given: HashSet<BucketId>,
+    /// The number of nodes looked into so far.
+    visited: usize,
+}
+
+/// A bucket or a node that waits in a [`NearestFirst`].
+struct Waiting<'a, K: NumberKey> {
+    /// For a bucket the distance of its interval to the key, for a node a
+    /// distance that no bucket below it is nearer than.
+    distance: K::Distance,
+    /// What breaks a tie in the distance: a node comes before a bucket, and
+    /// of two buckets the lower id first. For a node `(0, 0)`, and for a
+    /// bucket `(1, id)`. Two nodes at the same distance come in any order.
+    order: (u8, u64),
+    /// The node, or `None` for a bucket.
+    node: Option<&'a Node<K>>,
+}
+
+impl<K: NumberKey> Ord for Waiting<'_, K> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (&self.distance, self.order).cmp(&(&other.distance, other.order))
+    }
+}
+
+impl<K: NumberKey> PartialOrd for Waiting<'_, K> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<K: NumberKey> PartialEq for Waiting<'_, K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl<K: NumberKey> Eq for Waiting<'_, K> {}
+
+impl<'a, K: NumberKey> NearestFirst<'a, K> {
+    /// Puts what is in `node` into `waiting`: the buckets of a leaf, each
+    /// with its distance, and the children of a node above the leaves,
+    /// which are not looked into yet.
+    fn look_into(&mut self, node: &'a Node<K>) {
+        self.visited += 1;
+        match node {
+            Node::Leaf(entries) => {
+                for (held, id) in entries {
+                    self.waiting.push(Reverse(Waiting {
+                        distance: held.distance_to(&self.key),
+                        order: (1, id.0),
+                        node: None,
+                    }));
+                }
+            }
+            Node::Inner(children) => {
+                for child in children {
+                    self.waiting.push(Reverse(Waiting {
+                        distance: least_distance(&child.low, &child.max_high, &self.key),
+                        order: (0, 0),
+                        node: Some(&child.node),
+                    }));
+                }
+            }
+        }
+    }
+}
+
+impl<K: NumberKey> Iterator for NearestFirst<'_, K> {
+    type Item = (BucketId, K::Distance);
+
+    fn next(&mut self) -> Option<(BucketId, K::Distance)> {
+        while let Some(Reverse(nearest)) = self.waiting.pop() {
+            match nearest.node {
+                Some(node) => self.look_into(node),
+                None => {
+                    let id = BucketId(nearest.order.1);
+                    if self.given.insert(id) {
+                        return Some((id, nearest.distance));
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -761,5 +899,364 @@ mod tests {
         index.insert(interval(3, 9), BucketId(1));
         let same: IntervalIndex<u64> = index;
         assert_eq!(same.search(&interval(9, 12)), ids(&[1]));
+    }
+
+    // The buckets nearest first
+
+    /// The whole order `nearest_first` gives for the key at `place`, with
+    /// the number of nodes it looked into.
+    fn nearest<K: NumberKey>(
+        index: &IntervalIndex<K>,
+        key: &impl Fn(u64) -> K,
+        place: u64,
+    ) -> (Vec<(BucketId, K::Distance)>, usize) {
+        let mut nearest = index.nearest_first(&key(place));
+        let order: Vec<_> = nearest.by_ref().collect();
+        assert!(nearest.next().is_none(), "the iterator stays at its end");
+        (order, nearest.visited)
+    }
+
+    /// The order `nearest_first` has to give, worked out from every range:
+    /// each id once with the least distance of its ranges, sorted by the
+    /// distance and then by the id.
+    fn direct_nearest<K: NumberKey>(
+        key: &impl Fn(u64) -> K,
+        ranges: &[(u64, u64, u64)],
+        place: u64,
+    ) -> Vec<(BucketId, K::Distance)> {
+        let searched = key(place);
+        let mut all: Vec<(K::Distance, u64)> = ranges
+            .iter()
+            .map(|&(low, high, id)| {
+                let distance = if place < low {
+                    key(low).distance(&searched)
+                } else if place > high {
+                    searched.distance(&key(high))
+                } else {
+                    searched.distance(&searched)
+                };
+                (distance, id)
+            })
+            .collect();
+        all.sort();
+        let mut seen = HashSet::new();
+        all.retain(|&(_, id)| seen.insert(id));
+        all.into_iter()
+            .map(|(distance, id)| (BucketId(id), distance))
+            .collect()
+    }
+
+    /// The ids of an order, without the distances.
+    fn ids_of<D>(order: &[(BucketId, D)]) -> Vec<u64> {
+        order.iter().map(|(id, _)| id.0).collect()
+    }
+
+    /// `nearest_first` for one key type. `key` gives the key at a place
+    /// from 0 to 1,000,000, and a higher place has a higher key; the
+    /// distance of two keys rises with the distance of their places.
+    fn check_nearest_first<K: NumberKey>(key: impl Fn(u64) -> K) {
+        let zero = key(5).distance(&key(5));
+        let check = |ranges: &[(u64, u64, u64)], place: u64, wanted: &[u64]| {
+            let index = index_of_places(&key, ranges);
+            let (order, _) = nearest(&index, &key, place);
+            assert_eq!(order, direct_nearest(&key, ranges, place), "{place}");
+            assert_eq!(ids_of(&order), wanted, "{ranges:?}, key at {place}");
+            assert!(order.windows(2).all(|two| two[0].1 <= two[1].1));
+            order
+        };
+
+        // An empty index.
+        let empty: IntervalIndex<K> = IntervalIndex::new();
+        assert!(empty.nearest_first(&key(7)).next().is_none());
+
+        // One bucket: the key below it, at its ends, inside and above it.
+        let one = [(100, 200, 4)];
+        assert_eq!(
+            check(&one, 40, &[4]),
+            [(BucketId(4), key(40).distance(&key(100)))]
+        );
+        assert_eq!(check(&one, 100, &[4]), [(BucketId(4), zero.clone())]);
+        assert_eq!(check(&one, 150, &[4]), [(BucketId(4), zero.clone())]);
+        assert_eq!(check(&one, 200, &[4]), [(BucketId(4), zero.clone())]);
+        assert_eq!(
+            check(&one, 260, &[4]),
+            [(BucketId(4), key(200).distance(&key(260)))]
+        );
+
+        // Buckets that lie apart.
+        let apart = [(100, 200, 3), (300, 400, 1), (600, 700, 2)];
+        check(&apart, 0, &[3, 1, 2]);
+        check(&apart, 1_000, &[2, 1, 3]);
+        check(&apart, 350, &[1, 3, 2]);
+        check(&apart, 280, &[1, 3, 2]);
+        check(&apart, 510, &[2, 1, 3]);
+        check(&apart, 480, &[1, 2, 3]);
+        let order = check(&apart, 210, &[3, 1, 2]);
+        assert_eq!(order[0].1, key(200).distance(&key(210)));
+        assert_eq!(order[1].1, key(210).distance(&key(300)));
+        assert_eq!(order[2].1, key(210).distance(&key(600)));
+
+        // Buckets that nest.
+        let nested = [(100, 900, 5), (300, 600, 2), (400, 500, 7), (450, 460, 1)];
+        check(&nested, 0, &[5, 2, 7, 1]);
+        check(&nested, 1_000, &[5, 2, 7, 1]);
+        let order = check(&nested, 455, &[1, 2, 5, 7]);
+        assert!(order.iter().all(|(_, distance)| distance == &zero));
+        check(&nested, 420, &[2, 5, 7, 1]);
+        check(&nested, 350, &[2, 5, 7, 1]);
+        check(&nested, 700, &[5, 2, 7, 1]);
+
+        // Buckets that are equal: always a tie, so in the order of the ids.
+        let equal = [(100, 200, 9), (100, 200, 2), (100, 200, 6)];
+        for place in [0, 100, 150, 200, 500] {
+            let order = check(&equal, place, &[2, 6, 9]);
+            assert!(order.iter().all(|(_, distance)| distance == &order[0].1));
+        }
+
+        // Ties: two buckets as far below the key as two others are above
+        // it, whatever the order they were inserted in.
+        let ties = [
+            (310, 400, 8),
+            (100, 290, 6),
+            (0, 290, 3),
+            (310, 350, 1),
+            (305, 309, 5),
+        ];
+        check(&ties, 300, &[5, 1, 3, 6, 8]);
+        let ties = [(0, 10, 4), (30, 40, 2), (20, 20, 7)];
+        check(&ties, 20, &[7, 2, 4]);
+
+        // A bucket inserted with several intervals is given once, with the
+        // least of their distances.
+        let several = [(0, 100, 5), (400, 500, 5), (200, 250, 3), (800, 900, 5)];
+        let order = check(&several, 390, &[5, 3]);
+        assert_eq!(order[0].1, key(390).distance(&key(400)));
+        check(&several, 190, &[3, 5]);
+        let order = check(&several, 50, &[5, 3]);
+        assert_eq!(order[0].1, zero);
+        check(&several, 1_000, &[5, 3]);
+    }
+
+    fn float_at(place: u64) -> FloatKey {
+        FloatKey::new((place as f64 - 500.0) / 8.0).expect("a number")
+    }
+
+    #[test]
+    fn nearest_first_of_u64_keys() {
+        check_nearest_first::<u64>(|place| place);
+        check_nearest_first::<u64>(|place| u64::MAX - 1_000_000 + place);
+    }
+
+    #[test]
+    fn nearest_first_of_i64_keys() {
+        check_nearest_first::<i64>(|place| place as i64 - 500);
+        check_nearest_first::<i64>(|place| i64::MIN + place as i64);
+    }
+
+    #[test]
+    fn nearest_first_of_float_keys() {
+        check_nearest_first(float_at);
+    }
+
+    #[test]
+    fn nearest_first_gives_the_distance_of_each_bucket() {
+        let index = index_of(&[(10, 20, 1), (40, 50, 2), (0, 100, 3), (60, 60, 4)]);
+        let order: Vec<(BucketId, u64)> = index.nearest_first(&30).collect();
+        let wanted = [(3, 0), (1, 10), (2, 10), (4, 30)];
+        assert_eq!(order, wanted.map(|(id, distance)| (BucketId(id), distance)));
+    }
+
+    #[test]
+    fn nearest_first_with_infinite_float_keys() {
+        let float = |number: f64| FloatKey::new(number).expect("a number");
+        let mut index = IntervalIndex::new();
+        let ranges = [
+            (f64::NEG_INFINITY, -5.0, 1),
+            (-1.0, 1.0, 2),
+            (3.0, f64::INFINITY, 3),
+            (f64::INFINITY, f64::INFINITY, 4),
+        ];
+        for (low, high, id) in ranges {
+            let range = Interval::new(float(low), float(high)).expect("low <= high");
+            index.insert(range, BucketId(id));
+        }
+        let order = |number: f64| -> Vec<(u64, f64)> {
+            index
+                .nearest_first(&float(number))
+                .map(|(id, distance)| (id.0, distance.get()))
+                .collect()
+        };
+        let far = f64::INFINITY;
+        assert_eq!(order(2.0), [(2, 1.0), (3, 1.0), (1, 7.0), (4, far)]);
+        assert_eq!(order(far), [(3, 0.0), (4, 0.0), (1, far), (2, far)]);
+        assert_eq!(order(-far), [(1, 0.0), (2, far), (3, far), (4, far)]);
+    }
+
+    /// Ranges from a seed, in a key space of `places` places: some equal
+    /// to one before, some nested in one, some one key wide, and some ids
+    /// with two ranges.
+    fn mixed_ranges(numbers: &mut Numbers, count: u64, places: u64) -> Vec<(u64, u64, u64)> {
+        let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
+        for n in 0..count {
+            let id = if n % 7 == 6 { n - 1 } else { n };
+            let range = match numbers.below(5) {
+                0 if !ranges.is_empty() => {
+                    let (low, high, _) = ranges[numbers.below(ranges.len() as u64) as usize];
+                    (low, high, id)
+                }
+                1 if !ranges.is_empty() => {
+                    let (low, high, _) = ranges[numbers.below(ranges.len() as u64) as usize];
+                    let inner_low = low + numbers.below(high - low + 1);
+                    (
+                        inner_low,
+                        inner_low + numbers.below(high - inner_low + 1),
+                        id,
+                    )
+                }
+                2 => {
+                    let place = numbers.below(places);
+                    (place, place, id)
+                }
+                _ => {
+                    let low = numbers.below(places);
+                    (low, low + numbers.below(places / 40 + 1), id)
+                }
+            };
+            ranges.push(range);
+        }
+        ranges
+    }
+
+    /// An index with nodes on several levels: the whole order for keys
+    /// below all ranges, above all and among them matches the direct one.
+    fn check_nearest_first_on_several_levels<K: NumberKey>(seed: u64, key: impl Fn(u64) -> K) {
+        const PLACES: u64 = 100_000;
+        let mut numbers = Numbers(seed);
+        let count = (NODE_CAPACITY * NODE_CAPACITY * 3) as u64;
+        let ranges: Vec<(u64, u64, u64)> = mixed_ranges(&mut numbers, count, PLACES)
+            .into_iter()
+            .map(|(low, high, id)| (low + 1_000, high + 1_000, id))
+            .collect();
+        let index = index_of_places(&key, &ranges);
+        let shape = checked_shape(&index);
+        assert!(shape.levels >= 3, "{} levels", shape.levels);
+
+        let mut places = vec![0, 999, 1_000, PLACES * 2, PLACES * 3];
+        places.extend((0..20).map(|_| numbers.below(PLACES + 2_000)));
+        for place in places {
+            let (order, visited) = nearest(&index, &key, place);
+            assert_eq!(order, direct_nearest(&key, &ranges, place), "{place}");
+            assert_eq!(visited, shape.nodes, "the whole order looks into all");
+        }
+    }
+
+    #[test]
+    fn nearest_first_on_several_levels_of_u64_keys() {
+        check_nearest_first_on_several_levels::<u64>(31, |place| place);
+    }
+
+    #[test]
+    fn nearest_first_on_several_levels_of_i64_keys() {
+        check_nearest_first_on_several_levels::<i64>(32, |place| place as i64 - 60_000);
+    }
+
+    #[test]
+    fn nearest_first_on_several_levels_of_float_keys() {
+        check_nearest_first_on_several_levels(33, |place| {
+            FloatKey::new((place as f64 - 60_000.0) / 8.0).expect("a number")
+        });
+    }
+
+    #[test]
+    fn random_sets_match_a_direct_computation_of_the_nearest_first() {
+        for seed in 1..=30u64 {
+            let mut numbers = Numbers(seed);
+            let count = 1 + numbers.below(600);
+            let places = [50, 1_000, 1_000_000][(seed % 3) as usize];
+            let ranges = mixed_ranges(&mut numbers, count, places);
+            let key = |place: u64| place;
+            let index = index_of_places(&key, &ranges);
+            for _ in 0..20 {
+                let place = numbers.below(places + places / 4 + 2);
+                let (order, _) = nearest(&index, &key, place);
+                let wanted = direct_nearest(&key, &ranges, place);
+                assert_eq!(order, wanted, "seed {seed}, key {place}");
+            }
+        }
+    }
+
+    /// The first few buckets of a large index of ranges apart: they are
+    /// the right ones, and few of the nodes were looked into for them.
+    fn check_the_first_few_look_into_few_nodes<K: NumberKey>(key: impl Fn(u64) -> K) {
+        const BUCKETS: u64 = 20_000;
+        let ranges: Vec<(u64, u64, u64)> = (0..BUCKETS).map(|n| (n * 10, n * 10 + 5, n)).collect();
+        let index = index_of_places(&key, &ranges);
+        let shape = checked_shape(&index);
+        assert!(shape.levels >= 3);
+
+        for place in [0, 7, 99_998, 100_003, BUCKETS * 10 + 500] {
+            let wanted = direct_nearest(&key, &ranges, place);
+            let mut nearest = index.nearest_first(&key(place));
+            assert!(
+                nearest.visited <= 1,
+                "nothing but the root before a bucket is asked for"
+            );
+            let first: Vec<_> = nearest.by_ref().take(5).collect();
+            assert_eq!(first, wanted[..5], "key at {place}");
+            let visited = nearest.visited;
+            assert!(visited >= shape.levels, "a bucket is in a leaf");
+            assert!(visited < shape.nodes, "{visited} of {} nodes", shape.nodes);
+            assert!(
+                visited * 50 < shape.nodes,
+                "{visited} of {} nodes",
+                shape.nodes
+            );
+
+            // The rest of the order is still right, and looks into all.
+            let rest: Vec<_> = nearest.by_ref().collect();
+            assert_eq!(rest, wanted[5..], "key at {place}");
+            assert_eq!(nearest.visited, shape.nodes);
+        }
+    }
+
+    #[test]
+    fn the_first_few_of_a_large_index_look_into_few_nodes() {
+        check_the_first_few_look_into_few_nodes::<u64>(|place| place);
+        check_the_first_few_look_into_few_nodes::<i64>(|place| place as i64 - 100_000);
+        check_the_first_few_look_into_few_nodes(|place| {
+            FloatKey::new((place as f64 - 100_000.0) / 8.0).expect("a number")
+        });
+    }
+
+    #[test]
+    fn a_child_is_not_looked_into_before_every_nearer_bucket_was_given() {
+        // Buckets apart, on several levels. Whenever a bucket is given,
+        // the nodes looked into so far are few: only those that can hold a
+        // bucket as near as that one.
+        let ranges: Vec<(u64, u64, u64)> = (0..5_000).map(|n| (n * 10, n * 10 + 5, n)).collect();
+        let index = index_of(&ranges);
+        let shape = checked_shape(&index);
+        let mut nearest = index.nearest_first(&25_002);
+        let mut visited_before = nearest.visited;
+        let mut given = 0;
+        while let Some((_, distance)) = nearest.next() {
+            given += 1;
+            // Each node looked into holds at least one bucket that is not
+            // further than a leaf's width beyond the one given now.
+            let reach = distance + 10 * (NODE_CAPACITY as u64 + 1);
+            let near = ranges
+                .iter()
+                .filter(|&&(low, high, _)| interval(low, high).distance_to(&25_002) <= reach)
+                .count();
+            let leaves_near = near / (NODE_CAPACITY / 2) + 2;
+            assert!(
+                nearest.visited <= leaves_near + 2 * shape.levels + leaves_near / 8,
+                "{} nodes for {given} buckets",
+                nearest.visited
+            );
+            assert!(nearest.visited >= visited_before);
+            visited_before = nearest.visited;
+        }
+        assert_eq!(given, ranges.len());
     }
 }

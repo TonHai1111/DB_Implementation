@@ -1,6 +1,6 @@
 //! A range of keys, closed at both ends.
 
-use crate::key::Key;
+use crate::key::{Key, NumberKey};
 
 /// The keys from `low` to `high`, both included. The keys are of any type
 /// that is a [`Key`]; an `Interval` that names no key type is one of `u64`.
@@ -37,6 +37,26 @@ impl<K: Key> Interval<K> {
     /// True when the two intervals share at least one key.
     pub fn overlaps(&self, other: &Interval<K>) -> bool {
         self.low <= other.high && other.low <= self.high
+    }
+}
+
+impl<K: NumberKey> Interval<K> {
+    /// The least distance a key of the interval can have to `key`: the
+    /// distance of `key` to itself when the interval contains it, and
+    /// otherwise its distance to the nearer end.
+    pub fn distance_to(&self, key: &K) -> K::Distance {
+        least_distance(&self.low, &self.high, key)
+    }
+}
+
+/// The least distance a key from `low` to `high` can have to `key`.
+pub(crate) fn least_distance<K: NumberKey>(low: &K, high: &K, key: &K) -> K::Distance {
+    if key < low {
+        key.distance(low)
+    } else if key > high {
+        key.distance(high)
+    } else {
+        key.distance(key)
     }
 }
 
@@ -230,5 +250,93 @@ mod tests {
         let range: Interval = Interval::new(3, 9).expect("low <= high");
         let same: Interval<u64> = range;
         assert_eq!(same, range);
+    }
+
+    /// `distance_to` on five keys in rising order, for a key inside an
+    /// interval, at its ends, below it and above it.
+    fn check_distance_to<K: NumberKey>(keys: [K; 5]) {
+        let [a, b, c, d, e] = keys;
+        let zero = c.distance(&c);
+        let middle = Interval::new(b.clone(), d.clone()).expect("low <= high");
+        assert_eq!(middle.distance_to(&c), zero, "inside");
+        assert_eq!(middle.distance_to(&b), zero, "at the low end");
+        assert_eq!(middle.distance_to(&d), zero, "at the high end");
+        assert_eq!(middle.distance_to(&a), a.distance(&b), "below");
+        assert_eq!(middle.distance_to(&e), e.distance(&d), "above");
+        assert!(middle.distance_to(&a) > zero);
+        assert!(middle.distance_to(&e) > zero);
+
+        // An interval of one key.
+        let point = Interval::new(c.clone(), c.clone()).expect("low <= high");
+        assert_eq!(point.distance_to(&c), zero);
+        assert_eq!(point.distance_to(&a), a.distance(&c));
+        assert_eq!(point.distance_to(&e), e.distance(&c));
+
+        // An interval of all five keys contains each of them.
+        let all = Interval::new(a.clone(), e.clone()).expect("low <= high");
+        for key in [&a, &b, &c, &d, &e] {
+            assert_eq!(all.distance_to(key), zero);
+        }
+    }
+
+    #[test]
+    fn distance_to_of_u64_keys() {
+        let range = interval(10, 20);
+        assert_eq!(range.distance_to(&15), 0);
+        assert_eq!(range.distance_to(&10), 0);
+        assert_eq!(range.distance_to(&20), 0);
+        assert_eq!(range.distance_to(&4), 6);
+        assert_eq!(range.distance_to(&9), 1);
+        assert_eq!(range.distance_to(&21), 1);
+        assert_eq!(range.distance_to(&u64::MAX), u64::MAX - 20);
+        assert_eq!(interval(u64::MAX, u64::MAX).distance_to(&0), u64::MAX);
+        check_distance_to::<u64>([0, 1, 2, 3, 4]);
+        check_distance_to::<u64>([0, 1, 1 << 40, u64::MAX - 1, u64::MAX]);
+    }
+
+    #[test]
+    fn distance_to_of_i64_keys() {
+        let range = Interval::<i64>::new(-10, 20).expect("low <= high");
+        assert_eq!(range.distance_to(&0), 0);
+        assert_eq!(range.distance_to(&-10), 0);
+        assert_eq!(range.distance_to(&20), 0);
+        assert_eq!(range.distance_to(&-14), 4);
+        assert_eq!(range.distance_to(&25), 5);
+        let top = Interval::new(i64::MAX, i64::MAX).expect("low <= high");
+        assert_eq!(top.distance_to(&i64::MIN), u64::MAX);
+        check_distance_to::<i64>([-2, -1, 0, 1, 2]);
+        check_distance_to::<i64>([i64::MIN, i64::MIN + 1, 0, i64::MAX - 1, i64::MAX]);
+    }
+
+    #[test]
+    fn distance_to_of_float_keys() {
+        let range = Interval::new(float(-1.5), float(2.0)).expect("low <= high");
+        assert_eq!(range.distance_to(&float(0.25)), float(0.0));
+        assert_eq!(range.distance_to(&float(-1.5)), float(0.0));
+        assert_eq!(range.distance_to(&float(2.0)), float(0.0));
+        assert_eq!(range.distance_to(&float(-2.0)), float(0.5));
+        assert_eq!(range.distance_to(&float(4.5)), float(2.5));
+        assert_eq!(
+            range.distance_to(&float(f64::INFINITY)),
+            float(f64::INFINITY)
+        );
+        // An interval up to infinity contains infinity.
+        let up = Interval::new(float(0.0), float(f64::INFINITY)).expect("low <= high");
+        assert_eq!(up.distance_to(&float(f64::INFINITY)), float(0.0));
+        assert_eq!(up.distance_to(&float(-3.0)), float(3.0));
+        check_distance_to([
+            float(-1.5),
+            float(-0.0),
+            float(0.25),
+            float(0.5),
+            float(7.0),
+        ]);
+        check_distance_to([
+            float(f64::NEG_INFINITY),
+            float(f64::MIN),
+            float(0.0),
+            float(f64::MAX),
+            float(f64::INFINITY),
+        ]);
     }
 }

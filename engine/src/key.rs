@@ -21,6 +21,10 @@
 //! decimal digits, a `FloatKey` is the shortest digits that give the same
 //! number back, with `inf` and `-inf` for the infinities, and a text key is
 //! the key itself. The text is never written into a file.
+//!
+//! The three key types that are numbers are also a [`NumberKey`]: two of
+//! their keys have a distance, which a nearest search orders by. Text keys
+//! have none.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -127,6 +131,19 @@ pub trait Key: Ord + Clone + fmt::Debug + Send + Sync + 'static {
     fn from_text(text: &str) -> Option<Self>;
 }
 
+/// A key that is a number, so that two keys have a distance. `u64`, `i64`
+/// and `FloatKey` are; `String` is not, because two texts have no natural
+/// distance.
+pub trait NumberKey: Key {
+    /// How far apart two keys are.
+    type Distance: Ord + Clone + fmt::Debug;
+
+    /// The distance between this key and `other`. The distance of a key to
+    /// itself is the lowest there is, the distance to `other` is the one
+    /// from `other`, and a key further away never has a lower distance.
+    fn distance(&self, other: &Self) -> Self::Distance;
+}
+
 /// The first eight bytes of `bytes`, or `Truncated` when there are fewer.
 fn first_eight(bytes: &[u8]) -> Result<[u8; 8], KeyError> {
     let eight = bytes.get(..8).ok_or(KeyError::Truncated)?;
@@ -172,6 +189,26 @@ impl Key for i64 {
 
     fn from_text(text: &str) -> Option<i64> {
         text.parse().ok()
+    }
+}
+
+impl NumberKey for u64 {
+    type Distance = u64;
+
+    /// The exact difference of the two numbers.
+    fn distance(&self, other: &u64) -> u64 {
+        self.abs_diff(*other)
+    }
+}
+
+impl NumberKey for i64 {
+    /// A `u64`, because the difference of two `i64` can be above the
+    /// highest `i64`.
+    type Distance = u64;
+
+    /// The exact difference of the two numbers.
+    fn distance(&self, other: &i64) -> u64 {
+        self.abs_diff(*other)
     }
 }
 
@@ -247,6 +284,23 @@ impl Key for FloatKey {
     /// `-0` is read as the key `0.0`, and "not a number" is no key.
     fn from_text(text: &str) -> Option<FloatKey> {
         FloatKey::new(text.parse().ok()?)
+    }
+}
+
+impl NumberKey for FloatKey {
+    type Distance = FloatKey;
+
+    /// The difference of the two numbers, never below zero, rounded as a
+    /// subtraction of `f64` rounds. Two equal keys have the distance 0,
+    /// two equal infinities too, and an infinity has an infinite distance
+    /// to every other key.
+    fn distance(&self, other: &FloatKey) -> FloatKey {
+        // Equal keys first: an infinity minus itself is "not a number".
+        // Two different numbers never have "not a number" as difference.
+        if self == other {
+            return FloatKey(0.0);
+        }
+        FloatKey((self.0 - other.0).abs())
     }
 }
 
@@ -882,5 +936,137 @@ mod tests {
             text_and_back(text(key), key);
             assert_eq!(String::from_text(key), Some(text(key)));
         }
+    }
+
+    // The distance of the number keys
+
+    /// What every distance promises, on keys in rising order: zero to
+    /// itself, the same in both directions, and never lower further away.
+    fn check_distances<K: NumberKey>(keys: &[K], zero: K::Distance) {
+        for (at, key) in keys.iter().enumerate() {
+            assert_eq!(key.distance(key), zero, "{key:?} to itself");
+            for (other_at, other) in keys.iter().enumerate() {
+                let distance = key.distance(other);
+                assert_eq!(distance, other.distance(key), "{key:?} and {other:?}");
+                assert!(distance >= zero);
+                assert_eq!(distance == zero, at == other_at, "{key:?} and {other:?}");
+            }
+            // Going away from the key, upwards and downwards.
+            for two in keys[at..].windows(2) {
+                assert!(key.distance(&two[0]) <= key.distance(&two[1]));
+            }
+            for two in keys[..=at].windows(2) {
+                assert!(key.distance(&two[0]) >= key.distance(&two[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn the_distance_of_u64_keys_is_the_exact_difference() {
+        assert_eq!(7u64.distance(&7), 0);
+        assert_eq!(3u64.distance(&10), 7);
+        assert_eq!(10u64.distance(&3), 7);
+        assert_eq!(u64::MIN.distance(&u64::MIN), 0);
+        assert_eq!(u64::MAX.distance(&u64::MAX), 0);
+        assert_eq!(u64::MIN.distance(&u64::MAX), u64::MAX);
+        assert_eq!(u64::MAX.distance(&u64::MIN), u64::MAX);
+        assert_eq!(u64::MAX.distance(&(u64::MAX - 1)), 1);
+        check_distances::<u64>(&[0, 1, 2, 1 << 40, u64::MAX - 1, u64::MAX], 0);
+    }
+
+    #[test]
+    fn the_distance_of_i64_keys_is_the_exact_difference_as_a_u64() {
+        assert_eq!((-7i64).distance(&-7), 0);
+        assert_eq!((-3i64).distance(&4), 7);
+        assert_eq!(4i64.distance(&-3), 7);
+        assert_eq!((-10i64).distance(&-3), 7);
+        assert_eq!(i64::MIN.distance(&i64::MIN), 0);
+        assert_eq!(i64::MAX.distance(&i64::MAX), 0);
+        assert_eq!(i64::MIN.distance(&i64::MAX), u64::MAX);
+        assert_eq!(i64::MAX.distance(&i64::MIN), u64::MAX);
+        assert_eq!(i64::MIN.distance(&0), 1 << 63);
+        assert_eq!(0i64.distance(&i64::MAX), (1 << 63) - 1);
+        let keys = [i64::MIN, i64::MIN + 1, -2, 0, 1, i64::MAX - 1, i64::MAX];
+        check_distances::<i64>(&keys, 0);
+    }
+
+    #[test]
+    fn the_distance_of_float_keys_is_the_difference_never_below_zero() {
+        assert_eq!(float(2.5).distance(&float(2.5)), float(0.0));
+        assert_eq!(float(-1.5).distance(&float(2.0)), float(3.5));
+        assert_eq!(float(2.0).distance(&float(-1.5)), float(3.5));
+        assert_eq!(float(-4.0).distance(&float(-1.0)), float(3.0));
+        // The distance is the key 0.0, not -0.0.
+        assert_eq!(bytes_of(&float(2.5).distance(&float(2.5))), [0; 8]);
+        assert_eq!(
+            bytes_of(&float(1.0).distance(&float(3.0))),
+            bytes_of(&float(2.0))
+        );
+    }
+
+    #[test]
+    fn the_distance_of_float_keys_at_the_lowest_and_highest_number() {
+        let (lowest, highest) = (float(f64::MIN), float(f64::MAX));
+        assert_eq!(lowest.distance(&lowest), float(0.0));
+        assert_eq!(highest.distance(&highest), float(0.0));
+        assert_eq!(float(0.0).distance(&highest), highest);
+        assert_eq!(lowest.distance(&float(0.0)), highest);
+        // Further apart than an `f64` can say: infinite, in both directions.
+        assert_eq!(lowest.distance(&highest), float(f64::INFINITY));
+        assert_eq!(highest.distance(&lowest), float(f64::INFINITY));
+    }
+
+    #[test]
+    fn the_distance_of_float_keys_with_the_infinities() {
+        let (below, above) = (float(f64::NEG_INFINITY), float(f64::INFINITY));
+        assert_eq!(above.distance(&above), float(0.0));
+        assert_eq!(below.distance(&below), float(0.0));
+        assert_eq!(above.distance(&below), above);
+        assert_eq!(below.distance(&above), above);
+        for number in [f64::MIN, -1.0, 0.0, 5e-324, 1.0, f64::MAX] {
+            let key = float(number);
+            assert_eq!(above.distance(&key), above, "{number}");
+            assert_eq!(key.distance(&above), above, "{number}");
+            assert_eq!(below.distance(&key), above, "{number}");
+            assert_eq!(key.distance(&below), above, "{number}");
+        }
+    }
+
+    #[test]
+    fn the_distance_of_float_keys_with_the_two_zeros() {
+        let (plus, minus) = (float(0.0), float(-0.0));
+        assert_eq!(plus.distance(&minus), float(0.0));
+        assert_eq!(minus.distance(&plus), float(0.0));
+        assert_eq!(minus.distance(&minus), float(0.0));
+        assert_eq!(bytes_of(&minus.distance(&minus)), [0; 8]);
+        assert_eq!(minus.distance(&float(1.5)), float(1.5));
+        assert_eq!(float(-1.5).distance(&minus), float(1.5));
+    }
+
+    #[test]
+    fn the_distances_of_float_keys_keep_their_promises() {
+        let keys = [
+            f64::NEG_INFINITY,
+            f64::MIN,
+            -1.5,
+            -5e-324,
+            0.0,
+            5e-324,
+            0.1,
+            0.25,
+            1e300,
+            f64::MAX,
+            f64::INFINITY,
+        ]
+        .map(float);
+        check_distances(&keys, float(0.0));
+    }
+
+    #[test]
+    fn the_number_keys_name_their_distance() {
+        fn distance_of<K: NumberKey<Distance = D>, D: Ord + Clone + fmt::Debug>() {}
+        distance_of::<u64, u64>();
+        distance_of::<i64, u64>();
+        distance_of::<FloatKey, FloatKey>();
     }
 }
