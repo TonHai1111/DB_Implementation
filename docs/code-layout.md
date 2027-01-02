@@ -749,9 +749,15 @@ columnar/
                    ProjectionRows of every projection, is behind one
                    Mutex; open gives an empty table and removes the
                    column files it finds, since a table does not
-                   remember its rows yet; when a full bucket cannot be
-                   written, the insert fails, the bucket stays in
-                   memory, and the next insert writes it first;
+                   remember its rows yet: only a regular file with
+                   exactly the name of a column file, with or without
+                   .tmp, is removed; when a full bucket cannot be
+                   written, insert fails, the row and the bucket stay
+                   in memory, and the next insert writes it first;
+                   insert_rows puts its list into a copy of the state
+                   when the list can fill a bucket, so that a failed
+                   write leaves none of the list in the table and
+                   none of its column files in the folder;
                    close closes the table; the lock on
                    the folder, an exclusive lock of the operating system
                    on the empty file lock, taken with File::try_lock and

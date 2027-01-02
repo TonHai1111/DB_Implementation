@@ -40,18 +40,31 @@ use std::path::Path;
 
 use pli_engine::{
     open_column_file, write_column_file, BucketId, Column, ColumnType, ColumnValue, FloatKey,
-    IntervalIndex, Key, OpenBuckets,
+    IntervalIndex, Key, OpenBuckets, COLUMN_FILE_TEMPORARY_SUFFIX,
 };
 
 use crate::{Description, Error, Options, Projection, Row, Value};
 
 /// What the name of every column file of a table starts with.
-pub(crate) const COLUMN_FILE_PREFIX: &str = "columns-";
+const COLUMN_FILE_PREFIX: &str = "columns-";
 
 /// The name of the column file with the number `number`: `columns-` and
 /// the number in six digits.
 pub(crate) fn column_file_name(number: u64) -> String {
     format!("{COLUMN_FILE_PREFIX}{number:06}")
+}
+
+/// Whether `name` is the name of a column file, or the name a column file
+/// has while it is written: exactly what [`column_file_name`] gives for a
+/// number, with or without `.tmp` at the end.
+pub(crate) fn is_column_file_name(name: &str) -> bool {
+    let name = name
+        .strip_suffix(COLUMN_FILE_TEMPORARY_SUFFIX)
+        .unwrap_or(name);
+    name.strip_prefix(COLUMN_FILE_PREFIX)
+        .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok())
+        .is_some_and(|number| column_file_name(number) == name)
 }
 
 /// A key type of the engine that is the value of an indexed column.
@@ -104,7 +117,7 @@ impl IndexedKey for String {
 }
 
 /// The columns of a projection: their types, and which one is indexed.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Layout {
     /// The type of every column of the projection, in its order.
     types: Vec<ColumnType>,
@@ -225,7 +238,7 @@ impl Layout {
 
 /// The open buckets and the range index of a projection whose indexed
 /// column has the key type `K`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Keyed<K: Key> {
     open: OpenBuckets<K>,
     /// The lowest and the highest indexed value of every column file of
@@ -259,6 +272,15 @@ impl<K: IndexedKey> Keyed<K> {
                 values: layout.decode(entry.key().to_value(), others),
             });
         }
+    }
+
+    /// The number of rows that fills the open bucket with the least room.
+    fn room(&self) -> usize {
+        let buckets = self.open.buckets().iter();
+        buckets
+            .map(|bucket| bucket.capacity().saturating_sub(bucket.len()))
+            .min()
+            .unwrap_or(0)
     }
 
     /// The rows of every open bucket, in no order.
@@ -304,7 +326,7 @@ impl<K: IndexedKey> Keyed<K> {
 }
 
 /// The kind of a projection: the key type of its indexed column.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Kind {
     Int(Keyed<i64>),
     Float(Keyed<FloatKey>),
@@ -323,7 +345,7 @@ macro_rules! with_keyed {
 }
 
 /// The rows of one projection. See the top of this module.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ProjectionRows {
     /// The position in the table of every column of the projection, in the
     /// order of the projection.
@@ -394,6 +416,12 @@ impl ProjectionRows {
         with_keyed!(&mut self.kind, keyed => keyed.write_full(layout, folder, files, next_file))
     }
 
+    /// The number of rows that fills the open bucket with the least room:
+    /// fewer rows than this fill no bucket, so no file is written for them.
+    pub(crate) fn room(&self) -> usize {
+        with_keyed!(&self.kind, keyed => keyed.room())
+    }
+
     /// The number of column files of the projection.
     pub(crate) fn file_count(&self) -> usize {
         self.files.len()
@@ -457,6 +485,43 @@ impl ProjectionRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_name_of_a_column_file_with_or_without_tmp_is_one() {
+        for name in [
+            "columns-000000",
+            "columns-000001",
+            "columns-000001.tmp",
+            "columns-999999",
+            "columns-1000000",
+            "columns-1234567.tmp",
+            "columns-18446744073709551615",
+        ] {
+            assert!(is_column_file_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "columns-",
+            "columns-.tmp",
+            "columns-1",
+            "columns-00001",
+            "columns-0000001",
+            "columns-+00001",
+            "columns--00001",
+            "columns-000001 ",
+            "columns-000001.bak",
+            "columns-000001.tmp.tmp",
+            "columns-00000a",
+            "columns-notes.txt",
+            "columns-backup",
+            "columns-18446744073709551616",
+            "Columns-000001",
+            "xcolumns-000001",
+            "000001",
+        ] {
+            assert!(!is_column_file_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_column_file_has_columns_and_a_number_of_six_digits_as_its_name() {

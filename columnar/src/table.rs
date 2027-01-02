@@ -41,7 +41,8 @@
 //! nothing in the folder says which column file belongs to which
 //! projection, and the rows of the open buckets are in memory only. So
 //! `open` gives an empty table, and removes the column files it finds in
-//! the folder.
+//! the folder: the files with exactly the name of a column file, with or
+//! without `.tmp` at the end. Any other file, and every folder, stays.
 //!
 //! # Several threads
 //!
@@ -74,7 +75,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::description_file::{self, read_description, write_description};
-use crate::projection_rows::{ProjectionRows, COLUMN_FILE_PREFIX};
+use crate::projection_rows::{column_file_name, is_column_file_name, ProjectionRows};
 use crate::{Description, Error, Options, Row, RowError, Value};
 
 /// The name of the lock file in the table's folder.
@@ -107,7 +108,7 @@ pub struct Table {
 }
 
 /// What changes in a table that is open.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct State {
     /// The row number of the next row.
     next_row: u64,
@@ -124,6 +125,13 @@ impl State {
             projection.write_full(folder, &mut self.next_file)?;
         }
         Ok(())
+    }
+
+    /// The number of rows that fills the open bucket with the least room,
+    /// of all projections: fewer rows than this fill no bucket.
+    fn room(&self) -> usize {
+        let projections = self.projections.iter();
+        projections.map(ProjectionRows::room).min().unwrap_or(0)
     }
 
     /// Inserts a row that was checked: into every projection first, and
@@ -189,9 +197,12 @@ impl Table {
     ///
     /// For now a table does not remember its rows when it is opened again:
     /// `open` gives an empty table, whose first row gets the row number 1
-    /// again, and removes the column files it finds in the folder, the
-    /// files whose names start with `columns-`. The table's list and the
-    /// log, which let a table be opened with its rows, are still to come.
+    /// again, and removes the column files it finds in the folder: the
+    /// files with exactly the name of a column file, `columns-` and a
+    /// number of six digits, with or without `.tmp` at the end. A file
+    /// with any other name stays, and so does every folder. The table's
+    /// list and the log, which let a table be opened with its rows, are
+    /// still to come.
     ///
     /// Fails with [`Error::NoTable`] on a folder that is missing or holds
     /// no table, and creates nothing. Fails with [`Error::InUse`] when a
@@ -305,9 +316,10 @@ impl Table {
     /// wrong, the error is that of the first of them.
     ///
     /// Fails with [`Error::Io`] when a bucket cannot be written as a
-    /// column file, as `insert` does. The rows of the list up to the one
-    /// that filled that bucket are in the table then, and the rows after
-    /// it are not.
+    /// column file. All or none holds then too: no row of the list is in
+    /// the table, the column files that were written for the list are
+    /// removed, and the next row gets the row number it would have got
+    /// before the call. So the same list can be inserted again.
     pub fn insert_rows(&self, rows: &[Vec<Value>]) -> Result<Vec<u64>, Error> {
         for (at, values) in rows.iter().enumerate() {
             self.check_row(values)
@@ -315,9 +327,43 @@ impl Table {
         }
         let mut state = self.state();
         state.write_full(&self.folder)?;
-        rows.iter()
-            .map(|values| state.insert(&self.folder, values))
-            .collect()
+        if rows.len() < state.room() {
+            // The list fills no bucket, so no file is written and nothing
+            // can fail.
+            return rows
+                .iter()
+                .map(|values| state.insert(&self.folder, values))
+                .collect();
+        }
+        // The list goes into a copy of the state, which takes the place of
+        // the state only when every file was written.
+        let mut with_the_list = state.clone();
+        let inserted: Result<Vec<u64>, Error> = rows
+            .iter()
+            .map(|values| with_the_list.insert(&self.folder, values))
+            .collect();
+        match inserted {
+            Ok(row_numbers) => {
+                *state = with_the_list;
+                Ok(row_numbers)
+            }
+            Err(error) => {
+                // The files that were written belong to no projection of
+                // the state that stays.
+                let written = state.next_file..with_the_list.next_file;
+                let mut all_removed = true;
+                for number in written {
+                    let removed = fs::remove_file(self.folder.join(column_file_name(number)));
+                    all_removed &= removed.is_ok();
+                }
+                if !all_removed {
+                    // A file that is still there keeps its number: no
+                    // later file gets it. `open` removes the file.
+                    state.next_file = with_the_list.next_file;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Every row of the projection with the name `projection`, from its
@@ -412,15 +458,14 @@ fn check_options(options: &Options) -> Result<(), Error> {
 }
 
 /// Removes every column file in `folder`, and every column file that was
-/// being written: the files whose names start with `columns-`.
+/// being written: the regular files with exactly the name of a column
+/// file, with or without `.tmp` at the end. A file with any other name
+/// stays, and so does every folder.
 fn remove_column_files(folder: &Path) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
-        let is_column_file = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(COLUMN_FILE_PREFIX));
-        if is_column_file {
+        let has_the_name = entry.file_name().to_str().is_some_and(is_column_file_name);
+        if has_the_name && entry.file_type()?.is_file() {
             fs::remove_file(entry.path())?;
         }
     }
@@ -1129,6 +1174,126 @@ mod tests {
         assert_eq!(numbers, [3, 4]);
     }
 
+    /// The names of the column files in `folder`, sorted.
+    fn column_files(folder: &Path) -> Vec<String> {
+        let mut names = names(folder);
+        names.retain(|name| name.starts_with("columns-"));
+        names
+    }
+
+    #[test]
+    fn insert_rows_inserts_none_when_a_column_file_cannot_be_written() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        table.insert(&typed_row(1, "a", 1.0)).expect("insert");
+        // Rows 2 and 4 each fill a bucket of every projection: the files 1
+        // to 3 and 4 to 6. A folder has the name of the fifth, so that one
+        // cannot be written, in the middle of the list.
+        let blocker = folder.path().join("columns-000005");
+        fs::create_dir(&blocker).expect("make a folder");
+        let before = everything(&table, folder.path());
+        assert_eq!(before.1, Counts { column_files: 0 });
+        let rows: Vec<Vec<Value>> = (2..=9)
+            .map(|id| typed_row(id, &format!("name {id}"), id as f64))
+            .collect();
+
+        for _ in 0..2 {
+            let error = table.insert_rows(&rows).expect_err("a failed write");
+            assert!(matches!(error, Error::Io(_)), "{error:?}");
+            // None of the list is in the table, and the files that were
+            // written for it are gone.
+            assert_eq!(everything(&table, folder.path()), before);
+        }
+
+        // With the file writable, the same list goes in once, with the row
+        // numbers and the file numbers a table gives that never failed.
+        fs::remove_dir(&blocker).expect("remove the folder");
+        let numbers = table.insert_rows(&rows).expect("insert");
+        assert_eq!(numbers, [2, 3, 4, 5, 6, 7, 8, 9]);
+        for name in ["by_id", "by_price", "by_name"] {
+            let rows = table.rows_of(name).expect("rows");
+            let mut numbers: Vec<u64> = rows.iter().map(|row| row.number).collect();
+            numbers.sort();
+            assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9], "{name}");
+        }
+        let written = column_files(folder.path());
+        assert_eq!(table.counts().column_files, written.len() as u64);
+        let expected: Vec<String> = (1..=written.len())
+            .map(|number| format!("columns-{number:06}"))
+            .collect();
+        assert_eq!(written, expected);
+        assert!(written.len() >= 6, "{written:?}");
+    }
+
+    #[test]
+    fn insert_rows_that_fills_no_bucket_inserts_all_while_no_file_can_be_written() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 4, 4);
+        fs::create_dir(folder.path().join("columns-000001")).expect("make a folder");
+        let numbers = table
+            .insert_rows(&[typed_row(1, "a", 1.0), typed_row(2, "b", 2.0)])
+            .expect("insert");
+        assert_eq!(numbers, [1, 2]);
+        assert_eq!(table.insert(&typed_row(3, "c", 3.0)).expect("insert"), 3);
+        assert_eq!(table.rows_of("by_id").expect("rows").len(), 3);
+        assert_eq!(table.counts(), Counts { column_files: 0 });
+    }
+
+    #[test]
+    fn insert_keeps_the_row_that_filled_a_bucket_which_cannot_be_written() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let table = typed_table(folder.path(), 2, 4);
+        assert_eq!(table.insert(&typed_row(1, "a", 1.0)).expect("insert"), 1);
+        let blocker = folder.path().join("columns-000001");
+        fs::create_dir(&blocker).expect("make a folder");
+
+        // The row fills a bucket of every projection, and none is written.
+        // The row is in the table, with the next row number.
+        let error = table
+            .insert(&typed_row(2, "b", 2.0))
+            .expect_err("a failed write");
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+        let with_the_row = everything(&table, folder.path());
+        assert_eq!(with_the_row.1, Counts { column_files: 0 });
+        assert_eq!(
+            with_the_row.0[0],
+            [
+                row(1, [Value::Int(1), text("note 1")]),
+                row(2, [Value::Int(2), text("note 2")]),
+            ]
+        );
+        for rows in &with_the_row.0 {
+            assert_eq!(rows.len(), 2);
+        }
+
+        // The next insert writes the bucket first: it fails while it
+        // cannot, and the table is unchanged.
+        for _ in 0..2 {
+            let error = table
+                .insert(&typed_row(3, "c", 3.0))
+                .expect_err("a failed write");
+            assert!(matches!(error, Error::Io(_)), "{error:?}");
+            assert_eq!(everything(&table, folder.path()), with_the_row);
+        }
+        let error = table
+            .insert_rows(&[typed_row(3, "c", 3.0)])
+            .expect_err("a failed write");
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+        assert_eq!(everything(&table, folder.path()), with_the_row);
+
+        // When it can, the row after it gets the number after it.
+        fs::remove_dir(&blocker).expect("remove the folder");
+        assert_eq!(table.insert(&typed_row(3, "c", 3.0)).expect("insert"), 3);
+        assert_eq!(table.counts(), Counts { column_files: 3 });
+        assert_eq!(
+            column_files(folder.path()),
+            ["columns-000001", "columns-000002", "columns-000003"]
+        );
+        for name in ["by_id", "by_price", "by_name"] {
+            assert_eq!(table.rows_of(name).expect("rows").len(), 3, "{name}");
+        }
+    }
+
     #[test]
     fn a_column_that_is_not_indexed_takes_a_missing_value() {
         // In an open bucket, and in a column file.
@@ -1535,6 +1700,58 @@ mod tests {
         assert_eq!(table.insert(&typed_row(2, "a", 1.0)).expect("insert"), 2);
         assert!(folder.path().join("columns-000001").exists());
         assert_eq!(table.rows_of("by_id").expect("rows").len(), 2);
+    }
+
+    #[test]
+    fn open_removes_only_column_files_and_no_file_with_a_near_name() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        typed_table(folder.path(), 2, 4).close().expect("close");
+        // Column files, and column files that were being written.
+        let removed = [
+            "columns-000001",
+            "columns-000002.tmp",
+            "columns-123456",
+            "columns-1234567",
+            "columns-1234567.tmp",
+        ];
+        // Files that are no column files, whatever their names start with.
+        let kept = [
+            "columns-",
+            "columns-+00004",
+            "columns-0000001",
+            "columns-000001.bak",
+            "columns-000001.tmp.tmp",
+            "columns-00001",
+            "columns-notes.txt",
+            "columns-٠٠٠٠٠١",
+            "xcolumns-000001",
+        ];
+        for name in removed.iter().chain(&kept) {
+            fs::write(folder.path().join(name), b"a file").expect("write");
+        }
+        // Folders stay, with the name of a column file too.
+        let folders = ["columns-000003", "columns-000005.tmp", "columns-backup"];
+        for name in folders {
+            fs::create_dir(folder.path().join(name)).expect("make a folder");
+            fs::write(folder.path().join(name).join("inside"), b"kept").expect("write");
+        }
+
+        let table = Table::open(folder.path()).expect("open");
+        let mut expected: Vec<String> = kept
+            .iter()
+            .chain(&folders)
+            .chain(&["lock", "table-description"])
+            .map(|name| name.to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(names(folder.path()), expected);
+        for name in kept {
+            assert_eq!(fs::read(folder.path().join(name)).expect("read"), b"a file");
+        }
+        for name in folders {
+            assert!(folder.path().join(name).join("inside").exists(), "{name}");
+        }
+        assert_eq!(table.counts(), Counts { column_files: 0 });
     }
 
     #[test]

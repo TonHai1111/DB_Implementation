@@ -131,7 +131,9 @@ values than the table has columns, when a value has another type than its
 column, when the value of an indexed column is missing, and when a `Float`
 is "not a number". The error names the column and says what is wrong, for
 example `the row is refused: the column "id" is indexed, and its value is
-missing`.
+missing`. `Table::insert_rows` inserts all rows of its list or none: also
+when a column file cannot be written, a full disk for example, none of the
+list is in the table.
 
 `Table::create_with` and `Table::open_with` take `Options`: `bucket_rows`,
 the number of rows of a bucket, 1,000 by default, and `max_open_buckets`,
@@ -141,7 +143,7 @@ and so on.
 
 For now a table does not remember its rows when it is opened again:
 `Table::open` gives an empty table and removes the column files it finds in
-the folder. Queries by range, a table that is opened with its rows, and the
+the folder, and no file with another name. Queries by range, a table that is opened with its rows, and the
 log come with the next issues of [milestone 4](docs/milestone-4.md).
 
 ## How safe a confirmed write is (`sync_writes`)
