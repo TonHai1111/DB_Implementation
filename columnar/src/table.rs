@@ -221,6 +221,8 @@ mod tests {
     }
 
     /// The name and the bytes of every file in `folder`, sorted by name.
+    /// It is for a folder no table holds open: Windows does not let the
+    /// locked file `lock` be read.
     fn files(folder: &Path) -> Vec<(String, Vec<u8>)> {
         let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(folder)
             .expect("read the folder")
@@ -234,8 +236,18 @@ mod tests {
         files
     }
 
+    /// The name of every file in `folder`, sorted. It reads no file, and
+    /// so it works on a folder a table holds open too.
     fn names(folder: &Path) -> Vec<String> {
-        files(folder).into_iter().map(|(name, _)| name).collect()
+        let mut names: Vec<String> = fs::read_dir(folder)
+            .expect("read the folder")
+            .map(|entry| {
+                let entry = entry.expect("an entry");
+                entry.file_name().into_string().expect("a name")
+            })
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
