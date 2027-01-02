@@ -137,6 +137,7 @@ fn the_store_counts_the_bucket_files_it_reads_and_the_ones_on_disk() -> Result<(
     let none = Counts {
         files_read_by_get: 0,
         files_read_by_scan: 0,
+        files_read_by_nearest: 0,
         bucket_files: 0,
         log_records_applied: 0,
         log_written_to: 0,
@@ -180,6 +181,7 @@ fn the_store_counts_the_bucket_files_it_reads_and_the_ones_on_disk() -> Result<(
     let reopened = Counts {
         files_read_by_get: 0,
         files_read_by_scan: 0,
+        files_read_by_nearest: 0,
         bucket_files: 3,
         log_records_applied: 0,
         log_written_to: 0,
