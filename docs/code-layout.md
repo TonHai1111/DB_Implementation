@@ -11,7 +11,7 @@ keeps its open buckets in, and
 distance between two number keys and the buckets of the range index nearest
 first, which the store's search for the nearest keys uses, and `column` and
 `column_file`, the columns of a table and the column file, the second kind
-of bucket file, which nothing uses yet, the `local`
+of bucket file, which the table writes its full buckets as, the `local`
 crate with a `Store` that takes a key type, has several open buckets, each owning a part of the
 key space, writes full buckets to disk, deletes a key, scans a key range,
 gives the k keys nearest to a key when its keys are numbers,
@@ -30,8 +30,11 @@ type of its store, its
 `Options` and its store list, the `columnar` crate with a `Table` that is
 made on a folder from a `Description`, its columns and its projections,
 checked against the rules of the model, written into the folder as the
-file `table-description`, closed and opened again, and that holds a lock
-on its folder and no rows yet, and
+file `table-description`, closed and opened again, that holds a lock
+on its folder, takes rows, each into every projection, keeps them in open
+buckets of the engine, writes a full bucket as a column file, gives a
+projection back whole, and does not remember its rows yet when it is opened
+again, and
 the `e2e` crate with a smoke test of the engine, a test of the bucket, a test
 of the bucket file, a test of the range index, a put-and-get test of the store,
 a test of the store writing full buckets to disk, a test of keys that are
@@ -63,6 +66,7 @@ and a test of the k nearest keys of a store, for the three key types that
 are numbers,
 and a test of the column file with 29 columns,
 and a test of a table and its description,
+and a test of rows inserted into a table,
 and the
 `bench` crate
 with the performance program `pli-bench`, which has the options
@@ -119,10 +123,13 @@ local/         crate pli-local: the portable store: several open buckets
                delete goes into a log first, and a store whose program
                crashed is opened again with everything it had confirmed
 columnar/      crate pli-columnar: the portable columnar database, so
-               far a table and its description: a table is made on a
-               folder from a description of its columns and its
-               projections, closed, and opened again; it holds a lock
-               on its folder, and no rows yet
+               far a table, its description and its rows: a table is
+               made on a folder from a description of its columns and
+               its projections, closed, and opened again; it holds a
+               lock on its folder; rows are inserted into it, each
+               into every projection, and a projection is read back
+               whole; it does not remember its rows yet when it is
+               opened again
 cloud/         crate pli-cloud: the distributed layer       (later)
 e2e/           crate pli-e2e: end-to-end tests only
 bench/         crate pli-bench: the performance program, a library
@@ -178,7 +185,8 @@ pli-e2e    ──>  all of the above
 So far `pli-e2e` uses `pli-engine`, `pli-local`, `pli-columnar`, `pli-bench`,
 `pli-cli` and `pli-compare`, the six crates there are. `pli-local` uses
 `pli-engine` for its buckets, bucket files and range index. `pli-columnar`
-uses `pli-engine` only, for the column types and the function `crc32`, and
+uses `pli-engine` only, for the column types, the function `crc32`, the
+open buckets, the key types, the range index and the column file, and
 not `pli-local`: the two stores are built on the engine side by side. `pli-bench` uses `pli-local`
 only, and so does `pli-cli`. `pli-compare` uses `pli-local` and `pli-bench`.
 Each crate that writes files in its tests uses `tempfile` as a dev-dependency:
@@ -304,8 +312,8 @@ engine/
                    column by its position, UnknownColumnType, NotUtf8
                    and WrongContent for a part whose content does not
                    fit the number of rows; a damaged part does not stop
-                   the reading of the other parts; nothing uses the
-                   column file yet: the table of milestone 4 will
+                   the reading of the other parts; the table of
+                   pli-columnar writes its full buckets as column files
     interval_index.rs  IntervalIndex<K> and BucketId: which buckets can
                    hold keys in a range, with keys of any type K that
                    is a Key; IntervalIndex alone is IntervalIndex<u64>;
@@ -662,6 +670,35 @@ columnar/
   src/
     lib.rs         declares the modules and the public API; it gives out
                    ColumnType of pli-engine too
+    value.rs       Value, the value of one column of one row: Int with
+                   an i64, Float with an f64, Text with a String, or
+                   Missing; column_type gives the type of column it
+                   goes into, and None for Missing; Row, a row of an
+                   answer: number, its row number, and values
+    options.rs     Options, the settings of a table: bucket_rows, the
+                   number of rows of a bucket, 1000 by default, and
+                   max_open_buckets, the highest number of open buckets
+                   of a projection, 16 by default
+    projection_rows.rs  ProjectionRows, the rows of one projection, used
+                   inside the crate only: an OpenBuckets and an
+                   IntervalIndex of the engine, of the key type of the
+                   indexed column, i64 for int, FloatKey for float and
+                   String for text, chosen from the description; an
+                   entry has the indexed value as its key, the row
+                   number as its sequence number, and the other columns
+                   of the projection as bytes, in a form that is only
+                   in memory and is described at the top of the file;
+                   add puts a row into the open bucket that owns its
+                   indexed value; write_full writes every full bucket
+                   as one column file, columns- and a number of six
+                   digits, with the row numbers and every column of the
+                   projection, the rows in the order of their indexed
+                   value and then of their row numbers, puts the lowest
+                   and the highest indexed value of the file into the
+                   range index, and splits the range of the bucket with
+                   OpenBuckets::take_and_split; rows reads every row,
+                   from the column files and from the open buckets,
+                   sorted the same way
     description.rs the description of a table: TableColumn, a name and a
                    ColumnType; Projection, a name, the names of its
                    columns and the name of its indexed column;
@@ -687,13 +724,41 @@ columnar/
                    content that breaks a rule of a description
     error.rs       Error, the one error type of every function of Table,
                    with a message of one line for each kind: Io, InUse,
-                   NoTable, TableExists, FolderNotEmpty and
-                   DescriptionFile
+                   NoTable, TableExists, FolderNotEmpty,
+                   DescriptionFile, ZeroBucketRows, ZeroMaxOpenBuckets,
+                   Row for a refused row, RowOfList for a refused row
+                   of a list, with its place in the list, 1 for the
+                   first, UnknownProjection and ColumnFile; RowError,
+                   what is wrong with a refused row: WrongCount,
+                   WrongType, MissingIndexed and NotANumber, the last
+                   three with the name of the column
     table.rs       Table: create makes a table on a folder that is empty
                    or missing from a Description and writes the
                    description file; open opens the table of a folder
-                   and creates nothing; description gives the
-                   description back; close closes the table; the lock on
+                   and creates nothing; create_with and open_with take
+                   Options and refuse a 0 in either; description gives
+                   the description back; insert checks one row, gives
+                   it the next row number, from 1 on, adds it to every
+                   projection and then writes the buckets it filled;
+                   insert_rows checks every row of a list before it
+                   inserts the first; rows_of gives every row of a
+                   projection by its name; counts gives Counts, with
+                   column_files, the column files on disk; every
+                   function takes &self, and the state, the next row
+                   number, the number of the next column file and the
+                   ProjectionRows of every projection, is behind one
+                   Mutex; open gives an empty table and removes the
+                   column files it finds, since a table does not
+                   remember its rows yet: only a regular file with
+                   exactly the name of a column file, with or without
+                   .tmp, is removed; when a full bucket cannot be
+                   written, insert fails, the row and the bucket stay
+                   in memory, and the next insert writes it first;
+                   insert_rows puts its list into a copy of the state
+                   when the list can fill a bucket, so that a failed
+                   write leaves none of the list in the table and
+                   none of its column files in the folder;
+                   close closes the table; the lock on
                    the folder, an exclusive lock of the operating system
                    on the empty file lock, taken with File::try_lock and
                    held from create or open until the table is closed or
@@ -705,7 +770,10 @@ columnar/
                    of an open folder fails with Error::InUse until the
                    table is closed or dropped; a folder with no table is
                    not opened, and one with a table is not made again; a
-                   description that breaks a rule is refused
+                   description that breaks a rule is refused; rows are
+                   inserted, one and a list, and read back from every
+                   projection; a refused row changes nothing; a table
+                   that is opened again is empty
 ```
 
 The `bench` crate is a library and a program. The library has the public
@@ -1340,6 +1408,18 @@ e2e/
                        its message; a second open of the folder is
                        refused while the table is open; a table dropped
                        without a close is opened again
+    table_insert.rs    rows inserted into a table: a projection indexed
+                       on an int, one on a float and one on a text
+                       column, buckets of 64 rows and up to 8 open
+                       buckets; 6000 rows from a fixed seed, one at a
+                       time and in lists, many with equal indexed
+                       values and some with missing values; rows_of of
+                       every projection equals the inserted rows,
+                       sorted by indexed value and row number; the
+                       table has written column files, named columns-
+                       and a number; each kind of refused row is
+                       refused with its message, alone and in a list,
+                       and changes nothing
     key_types.rs       the four key types, through the public interface
                        of pli-engine only: 5000 keys of each type from a
                        fixed seed are written one after the other into

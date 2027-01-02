@@ -19,8 +19,8 @@ when, and what `Store::open` does with each.
 ## The column file
 
 The engine has a second kind of bucket file, the column file. It is not a
-file of the store folder above: the table of milestone 4 will write it, and
-nothing writes it yet.
+file of the store folder above: a table of `pli-columnar` writes its full
+buckets as column files, under the names in the list of a table folder below.
 
 | File | What it holds | Format version | Described in |
 | ---- | ------------- | -------------- | ------------ |
@@ -29,13 +29,17 @@ nothing writes it yet.
 
 ## The files of a table folder
 
-The columnar database, `pli-columnar`, keeps a table in one folder. So far a
-table has its description and no rows.
+The columnar database, `pli-columnar`, keeps a table in one folder: its
+description, and the rows of its full buckets as column files. The rows of
+the open buckets are in memory only so far, and `Table::open` removes the
+column files it finds, since a table does not remember its rows yet.
 
 | File | What it holds | Format version | Described in |
 | ---- | ------------- | -------------- | ------------ |
 | `table-description` | The description the table was made with: after the marker `PLITABLE` and the format version, the columns in their order, each with its name and the number of its type, and the projections, each with its name, the names of its columns and the name of its indexed column. A name is its length, a `u32`, and its bytes in UTF-8. A CRC-32 of every byte before it is at the end. It is written once, by `Table::create`, and never changed. | 1 is written and read. | `columnar/src/description_file.rs` (`pli_columnar::description_file`) |
 | `lock` | Nothing. The file is empty: the table holds a lock of the operating system on it while it is open, so that one program at a time uses the folder. | None: it has no bytes. | `columnar/src/table.rs` (`pli_columnar::table`) |
+| `columns-000001`, `columns-000002`, ... | A column file of the engine, as above: the rows of one full bucket of one projection, with the row numbers and every column of the projection in its order, the rows in the order of their indexed value and then of their row numbers. The number has six digits and goes up by one for every file of the table, whichever projection it belongs to. | 1 | `engine/src/column_file.rs`, and `columnar/src/projection_rows.rs` for what a table puts into it |
+| `columns-000001.tmp`, ... | A column file that is being written. It gets its real name when it is complete. | That of the file it becomes. | `engine/src/column_file.rs` |
 | `table-description.tmp` | A description that is being written. It gets its real name when it is complete. | That of the file it becomes. | `columnar/src/description_file.rs` |
 
 `columnar/src/table.rs` describes the folder as a whole.

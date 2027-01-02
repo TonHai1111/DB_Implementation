@@ -1,0 +1,594 @@
+//! The rows of one projection of a table: in open buckets in memory, and
+//! in column files on disk.
+//!
+//! A projection keeps its rows in an [`OpenBuckets`] of the engine, of the
+//! key type of its indexed column: `i64` for `int`, [`FloatKey`] for
+//! `float`, `String` for `text`. The kind is chosen from the description
+//! when the table is made or opened. A row is one entry:
+//!
+//! - its key is the value of the indexed column;
+//! - its sequence number is the row number;
+//! - its value is the other columns of the projection, as the bytes below.
+//!
+//! A bucket takes every entry it is given, so rows with equal indexed
+//! values are all kept. An indexed `float` of `-0.0` is kept as `0.0`,
+//! since a [`FloatKey`] has one zero.
+//!
+//! # A full bucket
+//!
+//! A bucket that is full is written into the folder of the table as one
+//! column file, with the row numbers and every column of the projection,
+//! the indexed one too, in the order of the projection. The rows of a file
+//! are in the order of their indexed value, and rows with equal values in
+//! the order of their row numbers. The lowest and the highest indexed
+//! value of the file go into the [`IntervalIndex`] of the projection, under
+//! the number of the file, and the range of the bucket is split as
+//! [`OpenBuckets::take_and_split`] does it. The bucket stays in memory
+//! until its file is complete.
+//!
+//! # The other columns as bytes
+//!
+//! They are only in memory, never in a file. For each column of the
+//! projection but the indexed one, in the order of the projection: one
+//! byte, 0 for a missing value and 1 for a value, and after a 1 the value.
+//! An `int` is 8 bytes, the `i64` in little-endian byte order. A `float`
+//! is 8 bytes, its bits (`to_bits`) as a `u64`, so it keeps its bits. A
+//! `text` is its length in bytes, a `u64`, and its bytes in UTF-8.
+
+use std::cmp::Ordering;
+use std::path::Path;
+
+use pli_engine::{
+    open_column_file, write_column_file, BucketId, Column, ColumnType, ColumnValue, FloatKey,
+    IntervalIndex, Key, OpenBuckets, COLUMN_FILE_TEMPORARY_SUFFIX,
+};
+
+use crate::{Description, Error, Options, Projection, Row, Value};
+
+/// What the name of every column file of a table starts with.
+const COLUMN_FILE_PREFIX: &str = "columns-";
+
+/// The name of the column file with the number `number`: `columns-` and
+/// the number in six digits.
+pub(crate) fn column_file_name(number: u64) -> String {
+    format!("{COLUMN_FILE_PREFIX}{number:06}")
+}
+
+/// Whether `name` is the name of a column file, or the name a column file
+/// has while it is written: exactly what [`column_file_name`] gives for a
+/// number, with or without `.tmp` at the end.
+pub(crate) fn is_column_file_name(name: &str) -> bool {
+    let name = name
+        .strip_suffix(COLUMN_FILE_TEMPORARY_SUFFIX)
+        .unwrap_or(name);
+    name.strip_prefix(COLUMN_FILE_PREFIX)
+        .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok())
+        .is_some_and(|number| column_file_name(number) == name)
+}
+
+/// A key type of the engine that is the value of an indexed column.
+trait IndexedKey: Key {
+    /// The key of a value. `None` for a value of another type, and for a
+    /// value no key can be: a `float` that is "not a number".
+    fn of_value(value: &Value) -> Option<Self>;
+
+    /// The value of the key.
+    fn to_value(&self) -> Value;
+}
+
+impl IndexedKey for i64 {
+    fn of_value(value: &Value) -> Option<i64> {
+        match value {
+            Value::Int(number) => Some(*number),
+            _ => None,
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        Value::Int(*self)
+    }
+}
+
+impl IndexedKey for FloatKey {
+    fn of_value(value: &Value) -> Option<FloatKey> {
+        match value {
+            Value::Float(number) => FloatKey::new(*number),
+            _ => None,
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        Value::Float(self.get())
+    }
+}
+
+impl IndexedKey for String {
+    fn of_value(value: &Value) -> Option<String> {
+        match value {
+            Value::Text(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        Value::Text(self.clone())
+    }
+}
+
+/// The columns of a projection: their types, and which one is indexed.
+#[derive(Debug, Clone)]
+struct Layout {
+    /// The type of every column of the projection, in its order.
+    types: Vec<ColumnType>,
+    /// The position of the indexed column among the columns of the
+    /// projection.
+    indexed: usize,
+}
+
+impl Layout {
+    /// The bytes of the other columns of a row: see the top of this
+    /// module. `values` are the values of the projection, in its order.
+    fn encode_others(&self, values: &[&Value]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (position, value) in values.iter().enumerate() {
+            if position == self.indexed {
+                continue;
+            }
+            match value {
+                Value::Missing => bytes.push(0),
+                Value::Int(number) => {
+                    bytes.push(1);
+                    bytes.extend_from_slice(&number.to_le_bytes());
+                }
+                Value::Float(number) => {
+                    bytes.push(1);
+                    bytes.extend_from_slice(&number.to_bits().to_le_bytes());
+                }
+                Value::Text(text) => {
+                    bytes.push(1);
+                    let length = text.len() as u64;
+                    bytes.extend_from_slice(&length.to_le_bytes());
+                    bytes.extend_from_slice(text.as_bytes());
+                }
+            }
+        }
+        bytes
+    }
+
+    /// The values of a row, in the order of the projection, from the value
+    /// of its indexed column and the bytes [`Layout::encode_others`] made
+    /// of the others.
+    ///
+    /// # Panics
+    ///
+    /// When the bytes are not those of this projection. They never leave
+    /// the memory, so that is an error of this module.
+    fn decode(&self, indexed: Value, mut bytes: &[u8]) -> Vec<Value> {
+        fn take<'a>(bytes: &mut &'a [u8], length: usize) -> &'a [u8] {
+            let (taken, rest) = bytes.split_at(length);
+            *bytes = rest;
+            taken
+        }
+        fn take_8(bytes: &mut &[u8]) -> [u8; 8] {
+            take(bytes, 8).try_into().expect("8 bytes")
+        }
+        let mut indexed = Some(indexed);
+        let mut values = Vec::with_capacity(self.types.len());
+        for (position, column_type) in self.types.iter().enumerate() {
+            if position == self.indexed {
+                values.push(indexed.take().expect("one indexed column"));
+            } else if take(&mut bytes, 1)[0] == 0 {
+                values.push(Value::Missing);
+            } else {
+                values.push(match column_type {
+                    ColumnType::Int => Value::Int(i64::from_le_bytes(take_8(&mut bytes))),
+                    ColumnType::Float => {
+                        Value::Float(f64::from_bits(u64::from_le_bytes(take_8(&mut bytes))))
+                    }
+                    ColumnType::Text => {
+                        let length = u64::from_le_bytes(take_8(&mut bytes));
+                        let text = take(&mut bytes, length as usize);
+                        Value::Text(String::from_utf8(text.to_vec()).expect("a text"))
+                    }
+                });
+            }
+        }
+        values
+    }
+
+    /// The order of two rows of the projection: by the indexed value, and
+    /// rows with equal values by their row numbers.
+    fn compare(&self, one: &Row, other: &Row) -> Ordering {
+        let by_value = match (&one.values[self.indexed], &other.values[self.indexed]) {
+            (Value::Int(one), Value::Int(other)) => one.cmp(other),
+            // No indexed value is "not a number", and none is `-0.0`.
+            (Value::Float(one), Value::Float(other)) => one.total_cmp(other),
+            (Value::Text(one), Value::Text(other)) => one.cmp(other),
+            _ => unreachable!("the indexed values of a projection have its one type"),
+        };
+        by_value.then(one.number.cmp(&other.number))
+    }
+
+    /// The columns of a column file with the rows `rows`, in their order.
+    fn columns_of(&self, rows: &[Row]) -> Vec<Column> {
+        self.types
+            .iter()
+            .enumerate()
+            .map(|(position, column_type)| {
+                let values = rows.iter().map(|row| &row.values[position]);
+                match column_type {
+                    ColumnType::Int => Column::from_ints(values.map(|value| match value {
+                        Value::Int(number) => Some(*number),
+                        _ => None,
+                    })),
+                    ColumnType::Float => Column::from_floats(values.map(|value| match value {
+                        Value::Float(number) => Some(*number),
+                        _ => None,
+                    })),
+                    ColumnType::Text => Column::from_texts(values.map(|value| match value {
+                        Value::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    })),
+                }
+            })
+            .collect()
+    }
+}
+
+/// The open buckets and the range index of a projection whose indexed
+/// column has the key type `K`.
+#[derive(Debug, Clone)]
+struct Keyed<K: Key> {
+    open: OpenBuckets<K>,
+    /// The lowest and the highest indexed value of every column file of
+    /// the projection, under the number of the file.
+    index: IntervalIndex<K>,
+}
+
+impl<K: IndexedKey> Keyed<K> {
+    fn new(options: &Options) -> Keyed<K> {
+        Keyed {
+            open: OpenBuckets::new(options.max_open_buckets, options.bucket_rows),
+            index: IntervalIndex::new(),
+        }
+    }
+
+    /// Adds a row to the open bucket that owns its indexed value. A bucket
+    /// this fills stays in place until [`Keyed::write_full`] has written it.
+    fn add(&mut self, indexed: &Value, row_number: u64, others: &[u8]) {
+        let key = K::of_value(indexed).expect("the row was checked");
+        self.open
+            .add_put(key, row_number, others)
+            .expect("a full bucket is written before a row is added");
+    }
+
+    /// The rows of the open bucket at `at`, in no order.
+    fn rows_of_bucket(&self, layout: &Layout, at: usize, rows: &mut Vec<Row>) {
+        for entry in self.open.bucket(at).entries() {
+            let others = entry.value().expect("a row is a put");
+            rows.push(Row {
+                number: entry.sequence(),
+                values: layout.decode(entry.key().to_value(), others),
+            });
+        }
+    }
+
+    /// The number of rows that fills the open bucket with the least room.
+    fn room(&self) -> usize {
+        let buckets = self.open.buckets().iter();
+        buckets
+            .map(|bucket| bucket.capacity().saturating_sub(bucket.len()))
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// The rows of every open bucket, in no order.
+    fn open_rows(&self, layout: &Layout, rows: &mut Vec<Row>) {
+        for at in 0..self.open.count() {
+            self.rows_of_bucket(layout, at, rows);
+        }
+    }
+
+    /// Writes every open bucket that is full as one column file, as the
+    /// top of this module says. A file takes the number `next_file` and
+    /// counts it up, and its number is added to `files`. When a file
+    /// cannot be written, its bucket stays as it is, full.
+    fn write_full(
+        &mut self,
+        layout: &Layout,
+        folder: &Path,
+        files: &mut Vec<u64>,
+        next_file: &mut u64,
+    ) -> Result<(), Error> {
+        while let Some(at) = self.open.buckets().iter().position(|b| b.is_full()) {
+            let mut rows = Vec::with_capacity(self.open.capacity());
+            self.rows_of_bucket(layout, at, &mut rows);
+            rows.sort_by(|one, other| layout.compare(one, other));
+            let row_numbers: Vec<u64> = rows.iter().map(|row| row.number).collect();
+            write_column_file(
+                folder.join(column_file_name(*next_file)),
+                &row_numbers,
+                &layout.columns_of(&rows),
+            )?;
+            let interval = self
+                .open
+                .bucket(at)
+                .interval()
+                .expect("a full bucket holds a row");
+            self.index.insert(interval, BucketId(*next_file));
+            files.push(*next_file);
+            *next_file += 1;
+            self.open.take_and_split(at);
+        }
+        Ok(())
+    }
+}
+
+/// The kind of a projection: the key type of its indexed column.
+#[derive(Debug, Clone)]
+enum Kind {
+    Int(Keyed<i64>),
+    Float(Keyed<FloatKey>),
+    Text(Keyed<String>),
+}
+
+/// Runs `$body` on the `Keyed` of a `Kind`, whatever its key type.
+macro_rules! with_keyed {
+    ($kind:expr, $keyed:ident => $body:expr) => {
+        match $kind {
+            Kind::Int($keyed) => $body,
+            Kind::Float($keyed) => $body,
+            Kind::Text($keyed) => $body,
+        }
+    };
+}
+
+/// The rows of one projection. See the top of this module.
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectionRows {
+    /// The position in the table of every column of the projection, in the
+    /// order of the projection.
+    columns: Vec<usize>,
+    layout: Layout,
+    kind: Kind,
+    /// The numbers of the column files of the projection, in the order
+    /// they were written.
+    files: Vec<u64>,
+}
+
+impl ProjectionRows {
+    /// The rows of the projection `projection` of a table with the
+    /// description `description`: none yet.
+    pub(crate) fn new(
+        description: &Description,
+        projection: &Projection,
+        options: &Options,
+    ) -> ProjectionRows {
+        let position_in_table = |name: &str| {
+            description
+                .columns()
+                .iter()
+                .position(|column| column.name() == name)
+                .expect("a projection names columns of its table")
+        };
+        let columns: Vec<usize> = projection
+            .columns()
+            .iter()
+            .map(|name| position_in_table(name))
+            .collect();
+        let types: Vec<ColumnType> = columns
+            .iter()
+            .map(|&at| description.columns()[at].column_type())
+            .collect();
+        let indexed = projection
+            .columns()
+            .iter()
+            .position(|name| name == projection.indexed())
+            .expect("the indexed column is a column of its projection");
+        let kind = match types[indexed] {
+            ColumnType::Int => Kind::Int(Keyed::new(options)),
+            ColumnType::Float => Kind::Float(Keyed::new(options)),
+            ColumnType::Text => Kind::Text(Keyed::new(options)),
+        };
+        ProjectionRows {
+            columns,
+            layout: Layout { types, indexed },
+            kind,
+            files: Vec::new(),
+        }
+    }
+
+    /// Adds the row with the number `row_number` and the values `values`,
+    /// which are those of every column of the table and were checked. No
+    /// file is written: [`ProjectionRows::write_full`] does that.
+    pub(crate) fn add(&mut self, row_number: u64, values: &[Value]) {
+        let own: Vec<&Value> = self.columns.iter().map(|&at| &values[at]).collect();
+        let others = self.layout.encode_others(&own);
+        let indexed = own[self.layout.indexed];
+        with_keyed!(&mut self.kind, keyed => keyed.add(indexed, row_number, &others));
+    }
+
+    /// Writes every open bucket that is full into `folder` as one column
+    /// file. See [`Keyed::write_full`].
+    pub(crate) fn write_full(&mut self, folder: &Path, next_file: &mut u64) -> Result<(), Error> {
+        let (layout, files) = (&self.layout, &mut self.files);
+        with_keyed!(&mut self.kind, keyed => keyed.write_full(layout, folder, files, next_file))
+    }
+
+    /// The number of rows that fills the open bucket with the least room:
+    /// fewer rows than this fill no bucket, so no file is written for them.
+    pub(crate) fn room(&self) -> usize {
+        with_keyed!(&self.kind, keyed => keyed.room())
+    }
+
+    /// The number of column files of the projection.
+    pub(crate) fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Every row of the projection, from its column files in `folder` and
+    /// from its open buckets, with all its columns in their order, sorted
+    /// by the indexed value and then by the row number.
+    pub(crate) fn rows(&self, folder: &Path) -> Result<Vec<Row>, Error> {
+        let mut rows = Vec::new();
+        for &number in &self.files {
+            let mut file = open_column_file(folder.join(column_file_name(number)))?;
+            let row_numbers = file.read_row_numbers()?;
+            let columns = (0..file.column_count())
+                .map(|position| file.read_column(position))
+                .collect::<Result<Vec<Column>, _>>()?;
+            for (at, &number) in row_numbers.iter().enumerate() {
+                let values = columns
+                    .iter()
+                    .map(|column| match column.value(at) {
+                        None => Value::Missing,
+                        Some(ColumnValue::Int(number)) => Value::Int(number),
+                        Some(ColumnValue::Float(number)) => Value::Float(number),
+                        Some(ColumnValue::Text(text)) => Value::Text(text.to_string()),
+                    })
+                    .collect();
+                rows.push(Row { number, values });
+            }
+        }
+        with_keyed!(&self.kind, keyed => keyed.open_rows(&self.layout, &mut rows));
+        rows.sort_by(|one, other| self.layout.compare(one, other));
+        Ok(rows)
+    }
+
+    /// The number of open buckets of the projection.
+    #[cfg(test)]
+    pub(crate) fn open_bucket_count(&self) -> usize {
+        with_keyed!(&self.kind, keyed => keyed.open.count())
+    }
+
+    /// The numbers of the column files whose range of indexed values holds
+    /// `value`, in ascending order.
+    #[cfg(test)]
+    pub(crate) fn files_with(&self, value: &Value) -> Vec<u64> {
+        fn search<K: IndexedKey>(keyed: &Keyed<K>, value: &Value) -> Vec<u64> {
+            let key = K::of_value(value).expect("a value of the indexed column");
+            let interval = pli_engine::Interval::new(key.clone(), key).expect("an interval");
+            let mut files: Vec<u64> = keyed
+                .index
+                .search(&interval)
+                .into_iter()
+                .map(|id| id.0)
+                .collect();
+            files.sort_unstable();
+            files
+        }
+        with_keyed!(&self.kind, keyed => search(keyed, value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_name_of_a_column_file_with_or_without_tmp_is_one() {
+        for name in [
+            "columns-000000",
+            "columns-000001",
+            "columns-000001.tmp",
+            "columns-999999",
+            "columns-1000000",
+            "columns-1234567.tmp",
+            "columns-18446744073709551615",
+        ] {
+            assert!(is_column_file_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "columns-",
+            "columns-.tmp",
+            "columns-1",
+            "columns-00001",
+            "columns-0000001",
+            "columns-+00001",
+            "columns--00001",
+            "columns-000001 ",
+            "columns-000001.bak",
+            "columns-000001.tmp.tmp",
+            "columns-00000a",
+            "columns-notes.txt",
+            "columns-backup",
+            "columns-18446744073709551616",
+            "Columns-000001",
+            "xcolumns-000001",
+            "000001",
+        ] {
+            assert!(!is_column_file_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_column_file_has_columns_and_a_number_of_six_digits_as_its_name() {
+        assert_eq!(column_file_name(1), "columns-000001");
+        assert_eq!(column_file_name(123_456), "columns-123456");
+        assert_eq!(column_file_name(1_234_567), "columns-1234567");
+    }
+
+    #[test]
+    fn the_other_columns_come_back_from_their_bytes() {
+        let layout = Layout {
+            types: vec![
+                ColumnType::Text,
+                ColumnType::Int,
+                ColumnType::Float,
+                ColumnType::Int,
+                ColumnType::Text,
+                ColumnType::Float,
+            ],
+            indexed: 1,
+        };
+        let rows = [
+            vec![
+                Value::Text("a text, ü".to_string()),
+                Value::Int(7),
+                Value::Float(-0.0),
+                Value::Int(i64::MIN),
+                Value::Text(String::new()),
+                Value::Float(f64::NEG_INFINITY),
+            ],
+            vec![
+                Value::Missing,
+                Value::Int(-1),
+                Value::Missing,
+                Value::Missing,
+                Value::Missing,
+                Value::Missing,
+            ],
+        ];
+        for row in rows {
+            let bytes = layout.encode_others(&row.iter().collect::<Vec<_>>());
+            let back = layout.decode(row[1].clone(), &bytes);
+            assert_eq!(back, row);
+            // A float that is not indexed keeps its bits.
+            if let (Value::Float(one), Value::Float(other)) = (&back[2], &row[2]) {
+                assert_eq!(one.to_bits(), other.to_bits());
+            }
+        }
+        // A projection of its indexed column alone has no other bytes.
+        let alone = Layout {
+            types: vec![ColumnType::Float],
+            indexed: 0,
+        };
+        assert!(alone.encode_others(&[&Value::Float(1.5)]).is_empty());
+        assert_eq!(alone.decode(Value::Float(1.5), &[]), [Value::Float(1.5)]);
+    }
+
+    #[test]
+    fn the_key_of_an_indexed_float_has_one_zero_and_no_not_a_number() {
+        let key = FloatKey::of_value(&Value::Float(-0.0)).expect("a key");
+        let Value::Float(kept) = key.to_value() else {
+            panic!("a float");
+        };
+        assert_eq!(kept.to_bits(), 0.0_f64.to_bits());
+        assert!(FloatKey::of_value(&Value::Float(f64::NAN)).is_none());
+        assert!(FloatKey::of_value(&Value::Int(1)).is_none());
+        assert!(i64::of_value(&Value::Missing).is_none());
+        assert!(String::of_value(&Value::Float(1.0)).is_none());
+    }
+}
